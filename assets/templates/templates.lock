@@ -3,3 +3,7 @@ version = 1
 [[templates]]
 file = "uno-button-led.toml"
 sha256 = "094cc2ffce4cfa1fb91fda84b21ee59b85507ca8a376e75384c1b48ea11e2aae"
+
+[[templates]]
+file = "uno-plc-cell.toml"
+sha256 = "f6478b096d4cc4467525ae0064314ed88fbcbef74962ab64db71e1282baa31f9"

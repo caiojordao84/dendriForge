@@ -1,0 +1,234 @@
+[project]
+schema_version = "2.0"
+asl_version = "0.1.0"
+requires = ["asl-core@1"]
+name = "Uno + Open PLC Cell"
+
+# Board 1: Cooperative MCU (Arduino Uno R3, 5 V domain, C++)
+# Blinks D13 on a 100 ms period and counts rising edges on D2 via hardware interrupt.
+[[boards]]
+id = "uno"
+profile = "arduino-uno-r3"
+authoring_language = "cpp"
+execution = "cooperative"
+
+[boards.program]
+imports = ["std.iec.*", "std.arduino.gpio"]
+
+[[boards.program.hardware]]
+id = "n_u_btn"
+label = "BTN"
+pin = "D2"
+kind = "digital_in"
+
+[[boards.program.hardware]]
+id = "n_u_led"
+label = "STATUS_LED"
+pin = "D13"
+kind = "digital_out"
+
+[[boards.program.data]]
+id = "n_u_presses"
+name = "btn_presses"
+scope = "var"
+ty = { kind = "scalar", ty = { name = "dint" } }
+initial = "0"
+
+[[boards.program.data]]
+id = "n_u_cycles"
+name = "blink_cycles"
+scope = "var"
+ty = { kind = "scalar", ty = { name = "dint" } }
+initial = "0"
+
+[[boards.program.pous]]
+id = "n_u_main"
+name = "OB_MAIN"
+kind = { pou_kind = "ob", ob = { type = "main" } }
+body_kind = "statements"
+
+[[boards.program.pous.body]]
+kind = "call"
+id = "n_u_s1"
+callee = "DIGITAL_WRITE"
+args = [{ value = "STATUS_LED" }, { value = "true" }]
+
+[[boards.program.pous.body]]
+kind = "wait"
+id = "n_u_s2"
+duration = "T#50ms"
+
+[[boards.program.pous.body]]
+kind = "call"
+id = "n_u_s3"
+callee = "DIGITAL_WRITE"
+args = [{ value = "STATUS_LED" }, { value = "false" }]
+
+[[boards.program.pous.body]]
+kind = "wait"
+id = "n_u_s4"
+duration = "T#50ms"
+
+[[boards.program.pous.body]]
+kind = "assign"
+id = "n_u_s5"
+target = "blink_cycles"
+value = "blink_cycles + 1"
+
+[[boards.program.pous]]
+id = "n_u_hwint"
+name = "OnBtnPress"
+kind = { pou_kind = "ob", ob = { type = "hw_int", pin_label = "BTN", edge = "rising", priority = 1 } }
+body_kind = "statements"
+
+[[boards.program.pous.body]]
+kind = "assign"
+id = "n_u_h1"
+target = "btn_presses"
+value = "btn_presses + 1"
+
+# Board 2: Industrial Open PLC (PLC-1200-Open-1214, 24 V domain, 10 ms scan, Ladder)
+# Counts two rising edges on Ia.0 with CTU (PV=2) and drives the 24 V pilot lamp on Qa.0.
+[[boards]]
+id = "plc"
+profile = "plc-1200-open-1214"
+authoring_language = "ladder"
+execution = "plc_scan"
+scan_period_us = 10000
+
+[boards.program]
+imports = ["std.iec.*"]
+
+[[boards.program.hardware]]
+id = "n_p_start"
+label = "START"
+pin = "Ia.0"
+kind = "digital_in"
+
+[[boards.program.hardware]]
+id = "n_p_pilot"
+label = "PILOT"
+pin = "Qa.0"
+kind = "digital_out"
+
+[[boards.program.data]]
+id = "n_p_boot"
+name = "booted"
+scope = "var"
+ty = { kind = "scalar", ty = { name = "bool" } }
+initial = "false"
+
+[[boards.program.data]]
+id = "n_p_ctu"
+name = "start_cnt"
+scope = "var"
+ty = { kind = "fb", fb_kind = { name = "ctu" } }
+
+[[boards.program.pous]]
+id = "n_p_start_ob"
+name = "OB_STARTUP"
+kind = { pou_kind = "ob", ob = { type = "startup" } }
+body_kind = "statements"
+
+[[boards.program.pous.body]]
+kind = "assign"
+id = "n_p_b1"
+target = "booted"
+value = "true"
+
+[[boards.program.pous]]
+id = "n_p_main"
+name = "OB_MAIN"
+kind = { pou_kind = "ob", ob = { type = "main" } }
+body_kind = "network"
+
+[[boards.program.pous.network.rungs]]
+id = "n_p_r0"
+order = 0
+
+[[boards.program.pous.network.rungs.cells]]
+id = "n_p_c0"
+row = 0
+col = 0
+kind = "contact"
+contact_kind = "normally_open"
+target = "START"
+
+[[boards.program.pous.network.rungs.cells]]
+id = "n_p_c1"
+row = 0
+col = 1
+kind = "fb_box"
+fb_kind = { name = "ctu" }
+instance = "start_cnt"
+inputs = [{ name = "R", value = "false" }, { name = "PV", value = "2" }]
+
+[[boards.program.pous.network.rungs.cells]]
+id = "n_p_c2"
+row = 0
+col = 2
+kind = "coil"
+coil_kind = "normal"
+target = "PILOT"
+
+# Certified components isolated cleanly by voltage domain (5 V Uno vs 24 V PLC)
+[[components]]
+id = "r_led"
+profile = "resistor"
+params = { r_ohm = "330" }
+
+[[components]]
+id = "led_status"
+profile = "led"
+
+[[components]]
+id = "pb_start"
+profile = "cmd-pushbutton-no-start"
+
+[[components]]
+id = "lamp_pilot"
+profile = "signal-pilot-lamp"
+
+# 5 V Arduino Uno status LED circuit
+[[wires]]
+id = "w_u1"
+from = "uno.D13"
+to = "r_led.1"
+signal = "digital"
+
+[[wires]]
+id = "w_u2"
+from = "r_led.2"
+to = "led_status.A"
+signal = "digital"
+
+[[wires]]
+id = "w_u3"
+from = "led_status.K"
+to = "uno.GND"
+signal = "ground"
+
+# 24 V Industrial PLC start button & pilot lamp circuit
+[[wires]]
+id = "w_p1"
+from = "plc.24V"
+to = "pb_start.NO"
+signal = "power"
+
+[[wires]]
+id = "w_p2"
+from = "pb_start.COM"
+to = "plc.Ia.0"
+signal = "digital"
+
+[[wires]]
+id = "w_p3"
+from = "plc.Qa.0"
+to = "lamp_pilot.X1"
+signal = "digital"
+
+[[wires]]
+id = "w_p4"
+from = "lamp_pilot.X2"
+to = "plc.GND"
+signal = "ground"

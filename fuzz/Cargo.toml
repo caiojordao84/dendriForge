@@ -13,6 +13,7 @@ toml = "0.8"
 dendri-assets = { path = "../crates/dendri-assets" }
 dendri-cli = { path = "../crates/dendri-cli" }
 dendri-expr = { path = "../crates/dendri-expr" }
+dendri-files = { path = "../crates/dendri-files" }
 dendri-frontend-core = { path = "../crates/dendri-frontend-core" }
 dendri-lang-cpp = { path = "../crates/dendri-lang-cpp" }
 dendri-lang-ladder = { path = "../crates/dendri-lang-ladder" }
@@ -80,6 +81,13 @@ bench = false
 [[bin]]
 name = "wm_ops"
 path = "fuzz_targets/wm_ops.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "files_paths"
+path = "fuzz_targets/files_paths.rs"
 test = false
 doc = false
 bench = false

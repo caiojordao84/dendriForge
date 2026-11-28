@@ -18,5 +18,7 @@ serde = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+dendri-files = { workspace = true }
 dendri-project = { workspace = true }
 dendri-span = { workspace = true }
+dendri-validate = { workspace = true }

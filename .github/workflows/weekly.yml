@@ -48,3 +48,5 @@ jobs:
           cargo fuzz run lang_cpp -- -max_total_time=30
           cargo fuzz run lang_ladder -- -max_total_time=30
           cargo fuzz run lang_sfc -- -max_total_time=30
+          cargo fuzz run wm_ops -- -max_total_time=30
+          cargo fuzz run files_paths -- -max_total_time=30

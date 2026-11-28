@@ -1,4 +1,4 @@
-//! Headless project files for DEF-010.
+//! Headless project files (`docs/ui/DESIGN.md` §7, `F1–F5`).
 //!
 //! F1–F5 are ratified. Browsing starts at configured workspace roots, defaulting to
 //! `~/dendriForge/`. A project and its referenced libraries move as one bundle.

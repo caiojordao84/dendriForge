@@ -991,11 +991,16 @@ dependencies = [
  "dendri-span",
  "dendri-stdlib",
  "dendri-validate",
+ "hex",
  "libm",
+ "resvg",
  "serde",
+ "sha2",
  "tempfile",
  "thiserror 2.0.21",
+ "tiny-skia 0.12.0",
  "toml 0.8.23",
+ "usvg",
 ]
 
 [[package]]
@@ -1175,8 +1180,10 @@ name = "dendri-sim-kernel"
 version = "0.1.0"
 dependencies = [
  "dendri-ast",
+ "dendri-files",
  "dendri-project",
  "dendri-span",
+ "dendri-validate",
  "dendri-vm",
  "serde",
  "thiserror 2.0.21",

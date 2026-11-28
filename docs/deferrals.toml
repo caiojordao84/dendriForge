@@ -34,6 +34,11 @@ schema_version = "2.0"
 #   lockfile `assets/packs/checksums.toml` implemented in `crates/dendri-frontend-core/src/foreign.rs`,
 #   exercised end-to-end across C++, ST, and Ladder in `crates/dendri-sync/tests/wave1_golden_equivalence.rs`,
 #   and enforced in CI by `dendri packs-check`.
+# - DEF-010 (closed in phase-8): In-app Files project manager implemented in headless crate
+#   `crates/dendri-files/` (path confinement, bundle-aware move/rename/duplicate, hash-locked
+#   `assets/templates/`, rolling backups in user data dir, portable `.dendri-trash/`, off-thread
+#   badges, external-change conflict detection, and `fuzz/fuzz_targets/files_paths.rs`) and UI
+#   app `crates/dendri-editor/src/app/files.rs`.
 
 [[deferral]]
 id                 = "DEF-004"
@@ -56,14 +61,4 @@ reason             = "Robotic languages are non-normative in Waves 1-3; reserved
 refs               = [
     "docs/architecture/00-overview-and-adrs.md#adr-003-staged-rosetta-stone-language-rollout--robotics-horizon",
     "docs/architecture/04-frontends-visual-and-sync.md#appendix-a--non-normative-horizon-notes",
-]
-
-[[deferral]]
-id                 = "DEF-010"
-title              = "Files app (dendri-files): in-app project manager"
-owner_milestone    = "phase-7"
-deadline_milestone = "phase-8"
-reason             = "Not in the original roadmap; design closes in Phase 7 (docs/ui/DESIGN.md §7), implementation in Phase 8. Phase 7 ships working File > Open/Save/Save As via rfd instead of a placeholder."
-refs               = [
-    "docs/ui/DESIGN.md#7-files-app-dendri-files--planning",
 ]

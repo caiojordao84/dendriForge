@@ -7,6 +7,8 @@
 //! - Any asset with `ml_restricted = true` is strictly excluded from AI/ML datasets and corpora.
 
 use serde::{Deserialize, Serialize};
+use sha2::Digest;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -50,6 +52,20 @@ impl Provenance {
 #[derive(Debug, Deserialize)]
 struct ProfileProvenanceEnvelope {
     provenance: Provenance,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IconProvenanceFile {
+    files: Vec<String>,
+    provenance: Provenance,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IconReviewFile {
+    size_px: u32,
+    renders: BTreeMap<String, String>,
 }
 
 /// Single provenance or notice-file violation.
@@ -252,6 +268,29 @@ pub fn run_provenance_check(
         }
     }
 
+    // Slice 7b (`DESIGN.md` §5.1): validate runtime fonts (`assets/fonts/`) and
+    // original UI icons (`assets/icons/` + `review.toml` render hashes).
+    let mut counts = (
+        checked_profiles,
+        third_party_profiles,
+        ml_restricted_profiles,
+    );
+    check_fonts_dir(
+        workspace_root,
+        assets_dir,
+        &notices_text,
+        &mut counts,
+        &mut violations,
+    )?;
+    check_icons_dir(
+        workspace_root,
+        assets_dir,
+        &notices_text,
+        &mut counts,
+        &mut violations,
+    )?;
+    let (checked_profiles, third_party_profiles, ml_restricted_profiles) = counts;
+
     if !violations.is_empty() {
         return Err(ProvenanceError::Violations(violations));
     }
@@ -261,6 +300,337 @@ pub fn run_provenance_check(
         third_party_profiles,
         ml_restricted_profiles,
     })
+}
+
+fn check_fonts_dir(
+    workspace_root: &Path,
+    assets_dir: &Path,
+    notices_text: &str,
+    counts: &mut (usize, usize, usize),
+    violations: &mut Vec<ProvenanceViolation>,
+) -> Result<(), ProvenanceError> {
+    let fonts_dir = assets_dir.join("fonts");
+    if !fonts_dir.is_dir() {
+        return Ok(());
+    }
+    let manifest_path = fonts_dir.join("provenance.toml");
+    let rel = manifest_path
+        .strip_prefix(workspace_root)
+        .unwrap_or(&manifest_path)
+        .display()
+        .to_string();
+    if !manifest_path.is_file() {
+        violations.push(ProvenanceViolation {
+            location: rel,
+            message: "assets/fonts/ directory is missing required `provenance.toml`".to_owned(),
+        });
+        return Ok(());
+    }
+    counts.0 = counts.0.saturating_add(1);
+    let text = std::fs::read_to_string(&manifest_path).map_err(|source| ProvenanceError::Io {
+        path: manifest_path.display().to_string(),
+        source,
+    })?;
+    let prov = match parse_provenance_str(&text) {
+        Ok(prov) => prov,
+        Err(err) => {
+            violations.push(ProvenanceViolation {
+                location: rel,
+                message: err.to_string(),
+            });
+            return Ok(());
+        }
+    };
+    if prov.source == ProvenanceSource::ThirdParty {
+        counts.1 = counts.1.saturating_add(1);
+    }
+    if !prov.is_ml_corpus_allowed() {
+        counts.2 = counts.2.saturating_add(1);
+    }
+    validate_provenance(&rel, &prov, false, notices_text, violations);
+
+    let mut has_font = false;
+    let mut has_license_file = false;
+    let entries = std::fs::read_dir(&fonts_dir).map_err(|source| ProvenanceError::Io {
+        path: fonts_dir.display().to_string(),
+        source,
+    })?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|source| ProvenanceError::Io {
+            path: fonts_dir.display().to_string(),
+            source,
+        })?;
+        let path = entry.path();
+        if let Some(ext) = path.extension().and_then(|s| s.to_str())
+            && (ext.eq_ignore_ascii_case("ttf") || ext.eq_ignore_ascii_case("otf"))
+        {
+            has_font = true;
+        }
+        if let Some(name) = path.file_name().and_then(|s| s.to_str())
+            && (name == "OFL.txt" || name.starts_with("LICENSE"))
+        {
+            has_license_file = true;
+        }
+    }
+    if !has_font {
+        violations.push(ProvenanceViolation {
+            location: rel.clone(),
+            message: "assets/fonts/ contains no `.ttf` or `.otf` font files".to_owned(),
+        });
+    }
+    if prov.source == ProvenanceSource::ThirdParty && !has_license_file {
+        violations.push(ProvenanceViolation {
+            location: rel,
+            message: "third-party assets/fonts/ requires a bundled license text (e.g. `OFL.txt`)"
+                .to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn check_icons_dir(
+    workspace_root: &Path,
+    assets_dir: &Path,
+    notices_text: &str,
+    counts: &mut (usize, usize, usize),
+    violations: &mut Vec<ProvenanceViolation>,
+) -> Result<(), ProvenanceError> {
+    let icons_dir = assets_dir.join("icons");
+    if !icons_dir.is_dir() {
+        return Ok(());
+    }
+    let manifest_path = icons_dir.join("provenance.toml");
+    let rel_manifest = manifest_path
+        .strip_prefix(workspace_root)
+        .unwrap_or(&manifest_path)
+        .display()
+        .to_string();
+    if !manifest_path.is_file() {
+        violations.push(ProvenanceViolation {
+            location: rel_manifest,
+            message: "assets/icons/ directory is missing required `provenance.toml`".to_owned(),
+        });
+        return Ok(());
+    }
+    counts.0 = counts.0.saturating_add(1);
+    let manifest_text =
+        std::fs::read_to_string(&manifest_path).map_err(|source| ProvenanceError::Io {
+            path: manifest_path.display().to_string(),
+            source,
+        })?;
+    let icon_prov: IconProvenanceFile = match toml::from_str(&manifest_text) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            violations.push(ProvenanceViolation {
+                location: rel_manifest,
+                message: format!("failed to parse UI icon provenance.toml: {err}"),
+            });
+            return Ok(());
+        }
+    };
+    if icon_prov.provenance.source == ProvenanceSource::ThirdParty {
+        counts.1 = counts.1.saturating_add(1);
+    }
+    if !icon_prov.provenance.is_ml_corpus_allowed() {
+        counts.2 = counts.2.saturating_add(1);
+    }
+    validate_provenance(
+        &rel_manifest,
+        &icon_prov.provenance,
+        false,
+        notices_text,
+        violations,
+    );
+
+    let mut declared = BTreeSet::new();
+    for file in &icon_prov.files {
+        if file.contains('/')
+            || file.contains('\\')
+            || file.contains("..")
+            || !file.ends_with(".svg")
+        {
+            violations.push(ProvenanceViolation {
+                location: rel_manifest.clone(),
+                message: format!("invalid UI icon filename `{file}` in `files`"),
+            });
+            continue;
+        }
+        if !declared.insert(file.clone()) {
+            violations.push(ProvenanceViolation {
+                location: rel_manifest.clone(),
+                message: format!("duplicate UI icon filename `{file}` in `files`"),
+            });
+        }
+    }
+
+    let mut on_disk = BTreeSet::new();
+    let entries = std::fs::read_dir(&icons_dir).map_err(|source| ProvenanceError::Io {
+        path: icons_dir.display().to_string(),
+        source,
+    })?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|source| ProvenanceError::Io {
+            path: icons_dir.display().to_string(),
+            source,
+        })?;
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) == Some("svg")
+            && let Some(name) = path.file_name().and_then(|s| s.to_str())
+        {
+            on_disk.insert(name.to_owned());
+        }
+    }
+    for missing in declared.difference(&on_disk) {
+        violations.push(ProvenanceViolation {
+            location: rel_manifest.clone(),
+            message: format!("declared UI icon `{missing}` is missing from assets/icons/"),
+        });
+    }
+    for unlisted in on_disk.difference(&declared) {
+        violations.push(ProvenanceViolation {
+            location: rel_manifest.clone(),
+            message: format!(
+                "unlisted UI icon `{unlisted}` in assets/icons/ is missing from `files`"
+            ),
+        });
+    }
+
+    let review_path = icons_dir.join("review.toml");
+    let rel_review = review_path
+        .strip_prefix(workspace_root)
+        .unwrap_or(&review_path)
+        .display()
+        .to_string();
+    let review: Option<IconReviewFile> = if review_path.is_file() {
+        let review_text =
+            std::fs::read_to_string(&review_path).map_err(|source| ProvenanceError::Io {
+                path: review_path.display().to_string(),
+                source,
+            })?;
+        match toml::from_str::<IconReviewFile>(&review_text) {
+            Ok(parsed) => {
+                if parsed.size_px == 0 {
+                    violations.push(ProvenanceViolation {
+                        location: rel_review.clone(),
+                        message: "`size_px` in assets/icons/review.toml must be > 0".to_owned(),
+                    });
+                    None
+                } else {
+                    Some(parsed)
+                }
+            }
+            Err(err) => {
+                violations.push(ProvenanceViolation {
+                    location: rel_review.clone(),
+                    message: format!("failed to parse assets/icons/review.toml: {err}"),
+                });
+                None
+            }
+        }
+    } else {
+        violations.push(ProvenanceViolation {
+            location: rel_review.clone(),
+            message: "assets/icons/ is missing required `review.toml` render-hash file".to_owned(),
+        });
+        None
+    };
+
+    if let Some(rev) = &review {
+        let reviewed_keys: BTreeSet<String> = rev.renders.keys().cloned().collect();
+        for missing in declared.difference(&reviewed_keys) {
+            violations.push(ProvenanceViolation {
+                location: rel_review.clone(),
+                message: format!("UI icon `{missing}` is missing a render hash in review.toml"),
+            });
+        }
+        for extra in reviewed_keys.difference(&declared) {
+            violations.push(ProvenanceViolation {
+                location: rel_review.clone(),
+                message: format!("review.toml lists unknown UI icon `{extra}`"),
+            });
+        }
+    }
+
+    for name in &on_disk {
+        let svg_path = icons_dir.join(name);
+        let rel_svg = svg_path
+            .strip_prefix(workspace_root)
+            .unwrap_or(&svg_path)
+            .display()
+            .to_string();
+        let svg = std::fs::read_to_string(&svg_path).map_err(|source| ProvenanceError::Io {
+            path: svg_path.display().to_string(),
+            source,
+        })?;
+        check_icon_svg_sanitized(&rel_svg, &svg, violations);
+        if let Some(rev) = &review
+            && let Some(expected_hash) = rev.renders.get(name)
+        {
+            match raster_icon_sha256(&svg, rev.size_px) {
+                Some(actual) => {
+                    if !actual.eq_ignore_ascii_case(expected_hash) {
+                        violations.push(ProvenanceViolation {
+                            location: rel_svg,
+                            message: format!(
+                                "UI icon render hash mismatch (expected {expected_hash}, got {actual})"
+                            ),
+                        });
+                    }
+                }
+                None => {
+                    violations.push(ProvenanceViolation {
+                        location: rel_svg,
+                        message: "failed to rasterize UI icon SVG via usvg/resvg".to_owned(),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_icon_svg_sanitized(location: &str, svg: &str, violations: &mut Vec<ProvenanceViolation>) {
+    let lower = svg.to_ascii_lowercase();
+    for forbidden in [
+        "<script",
+        "<foreignobject",
+        "javascript:",
+        "href=\"http",
+        "href='http",
+        "url(http",
+        "onload=",
+        "onclick=",
+        "onerror=",
+    ] {
+        if lower.contains(forbidden) {
+            violations.push(ProvenanceViolation {
+                location: location.to_owned(),
+                message: format!("UI icon SVG contains forbidden unsanitized token `{forbidden}`"),
+            });
+        }
+    }
+}
+
+fn raster_icon_sha256(svg: &str, px: u32) -> Option<String> {
+    let colored = svg.replace("currentColor", "white");
+    let tree = usvg::Tree::from_str(&colored, &usvg::Options::default()).ok()?;
+    let size = tree.size();
+    let width = size.width();
+    let height = size.height();
+    if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    let side = px.max(1);
+    let mut pixmap = tiny_skia::Pixmap::new(side, side)?;
+    let scale = f32::from(u16::try_from(side).unwrap_or(u16::MAX));
+    resvg::render(
+        &tree,
+        tiny_skia::Transform::from_scale(scale / width, scale / height),
+        &mut pixmap.as_mut(),
+    );
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(pixmap.data());
+    Some(hex::encode(hasher.finalize()))
 }
 
 fn collect_profile_tomls(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), ProvenanceError> {
@@ -427,6 +797,95 @@ ml_restricted = false
         let report = run_provenance_check(dir.path(), &dir.path().join("assets")).unwrap();
         assert_eq!(report.checked_profiles, 1);
         assert_eq!(report.third_party_profiles, 0);
+        assert_eq!(report.ml_restricted_profiles, 0);
+    }
+
+    #[test]
+    fn repo_scan_verifies_third_party_fonts_and_catches_missing_notice() {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("assets/fonts")).unwrap();
+        std::fs::write(dir.path().join("assets/fonts/OFL.txt"), "SIL OFL 1.1\n").unwrap();
+        std::fs::write(
+            dir.path().join("assets/fonts/Demo.ttf"),
+            b"\x00\x01\x00\x00",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("assets/fonts/provenance.toml"),
+            r#"
+[provenance]
+source = "third-party"
+reviewed_by = "caio"
+reviewed_on = "2026-11-27"
+ml_restricted = false
+origin = "https://example.invalid/demo-font"
+license = "SIL Open Font License 1.1"
+attribution = "Demo Font Authors"
+modified = false
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(dir.path().join("THIRD_PARTY_NOTICES"), "# Empty\n").unwrap();
+        let err = run_provenance_check(dir.path(), &dir.path().join("assets")).unwrap_err();
+        assert!(matches!(err, ProvenanceError::Violations(_)));
+
+        std::fs::write(
+            dir.path().join("THIRD_PARTY_NOTICES"),
+            "Origin: https://example.invalid/demo-font\n",
+        )
+        .unwrap();
+        let ok = run_provenance_check(dir.path(), &dir.path().join("assets")).unwrap();
+        assert_eq!(ok.checked_profiles, 1);
+        assert_eq!(ok.third_party_profiles, 1);
+    }
+
+    #[test]
+    fn repo_scan_verifies_icon_provenance_sanitization_and_review_hashes() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("THIRD_PARTY_NOTICES"), "# Notices\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("assets/icons")).unwrap();
+        let svg = r#"<svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" fill="currentColor"/></svg>"#;
+        std::fs::write(dir.path().join("assets/icons/demo.svg"), svg).unwrap();
+        let digest = raster_icon_sha256(svg, 24).unwrap();
+        std::fs::write(
+            dir.path().join("assets/icons/provenance.toml"),
+            r#"
+files = ["demo.svg"]
+
+[provenance]
+source = "original"
+reviewed_by = "caio"
+reviewed_on = "2026-11-27"
+ml_restricted = false
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("assets/icons/review.toml"),
+            format!("size_px = 24\n\n[renders]\n\"demo.svg\" = \"{digest}\"\n"),
+        )
+        .unwrap();
+
+        let ok = run_provenance_check(dir.path(), &dir.path().join("assets")).unwrap();
+        assert_eq!(ok.checked_profiles, 1);
+
+        // Tampering with the SVG breaks the review render hash.
+        std::fs::write(
+            dir.path().join("assets/icons/demo.svg"),
+            r#"<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" fill="currentColor"/></svg>"#,
+        )
+        .unwrap();
+        let err = run_provenance_check(dir.path(), &dir.path().join("assets")).unwrap_err();
+        assert!(matches!(err, ProvenanceError::Violations(_)));
+    }
+
+    #[test]
+    fn live_repo_assets_pass_extended_provenance_check() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let report = run_provenance_check(&root, &root.join("assets")).unwrap();
+        assert!(report.checked_profiles >= 18);
+        assert_eq!(report.third_party_profiles, 1);
         assert_eq!(report.ml_restricted_profiles, 0);
     }
 }
