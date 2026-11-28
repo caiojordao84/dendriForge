@@ -327,6 +327,47 @@ impl Scene {
         Ok(())
     }
 
+    pub fn set_mirror(
+        &mut self,
+        part_id: &str,
+        mirror_x: bool,
+        mirror_y: bool,
+    ) -> Result<(), CanvasError> {
+        let part = self
+            .parts
+            .get_mut(part_id)
+            .ok_or_else(|| CanvasError::Missing(part_id.to_owned()))?;
+        part.mirror_x = mirror_x;
+        part.mirror_y = mirror_y;
+        Ok(())
+    }
+
+    /// Tight world-space bounding box `(min_x, min_y, max_x, max_y)` across all placed parts.
+    #[must_use]
+    pub fn world_bounds(&self) -> Option<(i32, i32, i32, i32)> {
+        let mut min_x = i32::MAX;
+        let mut min_y = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut max_y = i32::MIN;
+        let mut any = false;
+        for part in self.parts.values() {
+            if let Some(corners) = corners_of(part) {
+                any = true;
+                for (x, y) in corners {
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        if any {
+            Some((min_x, min_y, max_x, max_y))
+        } else {
+            None
+        }
+    }
+
     #[must_use]
     pub fn selection(&self) -> &Selection {
         &self.selection

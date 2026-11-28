@@ -1,10 +1,15 @@
-//! Simulation window: registry parts, orthogonal canvas, scene outline, live snapshot.
+//! Simulation window: registry parts, orthogonal canvas, interactive wiring,
+//! SPICE-backed actuators, live voltage oscilloscope, and scene outline.
 
 use super::DendriEditorApp;
+use super::live::ElectricalTelemetry;
 use crate::theme::{self, MIN_TARGET_PX, RADIUS_SM};
-use dendri_ast::Project;
-use dendri_canvas::{Camera, Hit, Ink, LogicLevel, PaintOp, PartTemplate, Scene, TemplatePin};
-use dendri_sim_kernel::SimSnapshot;
+use dendri_ast::{BoardLayout, ComponentInstance, Project, Wire, WireSignal};
+use dendri_canvas::{
+    Camera, Hit, Ink, LogicLevel, PaintOp, PartTemplate, Scene, Selection, TemplatePin, ViewMode,
+};
+use dendri_sim_kernel::{FbOverlay, SimSnapshot};
+use dendri_span::Span;
 use dendri_theme::{Color, PinClass, ThemePalette};
 use egui::{Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Vec2};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -25,14 +30,23 @@ pub(super) struct Simulation {
     scene: Scene,
     camera: Camera,
     snapshot: Option<Arc<SimSnapshot>>,
+    telemetry: Option<Arc<ElectricalTelemetry>>,
+    seen_fault_set: BTreeSet<String>,
     registry_note: Option<String>,
     loaded: bool,
     bound_generation: u64,
+    view_mode: ViewMode,
+    last_canvas_size: (f64, f64),
     dragging_part: Option<(String, (i32, i32))>,
+    wiring_from: Option<(String, String)>,
     pressed_actuators: BTreeSet<String>,
+    pot_wipers: BTreeMap<String, f32>,
+    pressure_bars: BTreeMap<String, f32>,
     probe_tab: ProbeTab,
     timebase_idx: usize,
+    ch_offset: usize,
     trace_history: VecDeque<BTreeMap<String, bool>>,
+    voltage_history: VecDeque<BTreeMap<String, f64>>,
 }
 
 impl Simulation {
@@ -42,20 +56,32 @@ impl Simulation {
             scene: Scene::new(),
             camera: Camera::default(),
             snapshot: None,
+            telemetry: None,
+            seen_fault_set: BTreeSet::new(),
             registry_note: None,
             loaded: false,
             bound_generation: u64::MAX,
+            view_mode: ViewMode::Physical,
+            last_canvas_size: (640.0, 400.0),
             dragging_part: None,
+            wiring_from: None,
             pressed_actuators: BTreeSet::new(),
+            pot_wipers: BTreeMap::new(),
+            pressure_bars: BTreeMap::new(),
             probe_tab: ProbeTab::Oscilloscope,
             timebase_idx: 0,
+            ch_offset: 0,
             trace_history: VecDeque::new(),
+            voltage_history: VecDeque::new(),
         }
     }
 
     pub(super) fn clear_snapshot(&mut self) {
         self.snapshot = None;
+        self.telemetry = None;
+        self.seen_fault_set.clear();
         self.trace_history.clear();
+        self.voltage_history.clear();
     }
 
     pub(super) fn load_registry(&mut self, assets: &Path) {
@@ -83,8 +109,12 @@ impl Simulation {
         }
         self.bound_generation = generation;
         self.dragging_part = None;
+        self.wiring_from = None;
         self.pressed_actuators.clear();
+        self.pot_wipers.clear();
+        self.pressure_bars.clear();
         self.trace_history.clear();
+        self.voltage_history.clear();
         self.scene.clear();
         let Some(project) = project else {
             return;
@@ -98,7 +128,7 @@ impl Simulation {
             let template = self
                 .templates
                 .get(&board.profile)
-                .cloned()
+                .map(|tpl| tpl.for_view(self.view_mode))
                 .unwrap_or_else(|| fallback_board_template(&board.profile, &board.id));
             let (ox, oy) = layout_origin(&board.layout, idx, 0);
             self.scene.place_with_id(&board.id, &template, ox, oy);
@@ -112,7 +142,11 @@ impl Simulation {
             );
         }
         for (idx, comp) in project.components.iter().enumerate() {
-            let Some(template) = self.templates.get(&comp.profile).cloned() else {
+            let Some(template) = self
+                .templates
+                .get(&comp.profile)
+                .map(|tpl| tpl.for_view(self.view_mode))
+            else {
                 continue;
             };
             let (ox, oy) = layout_origin(&comp.layout, idx, 384);
@@ -125,6 +159,23 @@ impl Simulation {
                 comp.layout.mirror_x,
                 comp.layout.mirror_y,
             );
+            if comp.profile == "potentiometer" {
+                let wiper = comp
+                    .params
+                    .get("wiper")
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .unwrap_or(0.5)
+                    .clamp(0.0, 1.0);
+                self.pot_wipers.insert(comp.id.clone(), wiper);
+            } else if comp.profile == "sensor-pressure-4-20ma" {
+                let bar = comp
+                    .params
+                    .get("pressure_bar")
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 10.0);
+                self.pressure_bars.insert(comp.id.clone(), bar);
+            }
         }
         for wire in &project.wires {
             let Some((a_part, a_port)) = wire.from.split_once('.') else {
@@ -153,8 +204,11 @@ impl Simulation {
         let mut sample = BTreeMap::new();
         let multi = snapshot.boards.len() > 1;
         for (id, board) in &snapshot.boards {
-            levels.insert(id.clone(), board.digital_outputs.clone());
+            let mut merged = board.digital_inputs.clone();
             for (pin, high) in &board.digital_outputs {
+                merged.insert(pin.clone(), *high);
+            }
+            for (pin, high) in &merged {
                 let key = if multi {
                     format!("{id}.{pin}")
                 } else {
@@ -162,6 +216,7 @@ impl Simulation {
                 };
                 sample.insert(key, *high);
             }
+            levels.insert(id.clone(), merged);
         }
         if !sample.is_empty() {
             if self.trace_history.len() >= MAX_TRACE_SAMPLES {
@@ -170,16 +225,81 @@ impl Simulation {
             self.trace_history.push_back(sample);
         }
         self.scene.apply_digital(&levels);
+        self.apply_component_visuals();
         self.snapshot = Some(snapshot);
         time_us
     }
 
+    /// Stores electrical/physics/display telemetry and returns the first unseen fault message.
+    pub(super) fn publish_telemetry(
+        &mut self,
+        telemetry: Arc<ElectricalTelemetry>,
+    ) -> Option<String> {
+        if !telemetry.pin_voltages.is_empty() {
+            if self.voltage_history.len() >= MAX_TRACE_SAMPLES {
+                let _ = self.voltage_history.pop_front();
+            }
+            self.voltage_history
+                .push_back(telemetry.pin_voltages.clone());
+        }
+        let mut new_fault = None;
+        for fault in &telemetry.faults {
+            if self.seen_fault_set.insert(fault.clone()) && new_fault.is_none() {
+                new_fault = Some(fault.clone());
+            }
+        }
+        self.telemetry = Some(telemetry);
+        self.apply_component_visuals();
+        new_fault
+    }
+
+    fn apply_component_visuals(&mut self) {
+        for id in &self.pressed_actuators {
+            self.scene.set_part_lit(id, true);
+        }
+        if let Some(telemetry) = &self.telemetry {
+            for (comp_id, state) in &telemetry.components {
+                if self.pressed_actuators.contains(comp_id) {
+                    continue;
+                }
+                let lit = state.energized || state.luminosity > 0.05;
+                self.scene.set_part_lit(comp_id, lit);
+            }
+        }
+    }
+
     /// Digital outputs published for one board. Empty when no snapshot names that board.
+    #[cfg(test)]
     pub(super) fn output_levels(&self, board_id: &str) -> BTreeMap<String, bool> {
         self.snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.boards.get(board_id))
             .map(|board| board.digital_outputs.clone())
+            .unwrap_or_default()
+    }
+
+    /// Digital inputs & outputs merged for one board (used for live Ladder contact energization).
+    pub(super) fn combined_io_levels(&self, board_id: &str) -> BTreeMap<String, bool> {
+        let Some(board) = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.boards.get(board_id))
+        else {
+            return BTreeMap::new();
+        };
+        let mut merged = board.digital_inputs.clone();
+        for (pin, high) in &board.digital_outputs {
+            merged.insert(pin.clone(), *high);
+        }
+        merged
+    }
+
+    /// Live Function Block runtime overlays (`.ET`, `.CV`, `.Q`) for one board.
+    pub(super) fn fb_overlays(&self, board_id: &str) -> BTreeMap<String, FbOverlay> {
+        self.snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.boards.get(board_id))
+            .map(|board| board.fb_overlays.clone())
             .unwrap_or_default()
     }
 
@@ -190,6 +310,23 @@ impl Simulation {
             .and_then(|snapshot| snapshot.boards.get(board_id))
             .map(|board| board.active_sfc_steps.clone())
             .unwrap_or_default()
+    }
+
+    /// Elapsed dwell time (`<Step>.T`, µs) for active GRAFCET steps by chart.
+    pub(super) fn step_elapsed_us(
+        &self,
+        board_id: &str,
+    ) -> BTreeMap<String, BTreeMap<String, u64>> {
+        self.snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.boards.get(board_id))
+            .map(|board| board.sfc_step_elapsed_us.clone())
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(super) fn telemetry(&self) -> Option<&ElectricalTelemetry> {
+        self.telemetry.as_deref()
     }
 
     fn readout(&self) -> (i32, i32, u32) {
@@ -210,7 +347,7 @@ impl DendriEditorApp {
         let outline = theme::outline_color(&colors);
         let full = ui.max_rect();
         let probe_h = if full.height() >= 260.0 {
-            (full.height() * 0.25).clamp(96.0, 130.0)
+            (full.height() * 0.27).clamp(100.0, 140.0)
         } else {
             0.0
         };
@@ -266,9 +403,14 @@ impl DendriEditorApp {
             let time_us = snapshot.time_us;
             let mut levels = BTreeMap::new();
             for (id, board) in &snapshot.boards {
-                levels.insert(id.clone(), board.digital_outputs.clone());
+                let mut merged = board.digital_inputs.clone();
+                for (pin, high) in &board.digital_outputs {
+                    merged.insert(pin.clone(), *high);
+                }
+                levels.insert(id.clone(), merged);
             }
             self.simulation.scene.apply_digital(&levels);
+            self.simulation.apply_component_visuals();
             self.session.set_virtual_time_us(time_us);
         }
     }
@@ -280,6 +422,13 @@ impl DendriEditorApp {
         colors: &ThemePalette,
         outline: Color,
     ) {
+        let mut place_id: Option<String> = None;
+        let mut rotate_part: Option<String> = None;
+        let mut mirror_part: Option<(String, bool, bool)> = None;
+        let mut delete_sel: Option<Selection> = None;
+        let mut next_view: Option<ViewMode> = None;
+        let mut fit_view = false;
+
         theme::clipped_pane(ui, rect, colors.bg_surface, egui::Margin::same(8), |ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
             ui.label(
@@ -330,6 +479,56 @@ impl DendriEditorApp {
                     self.simulation.scene.select_offset(-1);
                 }
             }
+
+            // View mode (Physical 48x48 px vs IEC 60617/61082 Schematic) + Zoom-to-fit.
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::splat(4.0);
+                let is_phys = self.simulation.view_mode == ViewMode::Physical;
+                if theme::toolbar_button(ui, "Physical", !is_phys, colors).clicked() && !is_phys {
+                    next_view = Some(ViewMode::Physical);
+                }
+                if theme::toolbar_button(ui, "Schematic", is_phys, colors).clicked() && is_phys {
+                    next_view = Some(ViewMode::Schematic);
+                }
+                if theme::toolbar_button(ui, "Fit", false, colors).clicked() {
+                    fit_view = true;
+                }
+            });
+
+            // Selection manipulation actions (Rotate / Mirror X / Mirror Y / Delete).
+            match self.simulation.scene.selection().clone() {
+                Selection::Part(ref id) => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::splat(4.0);
+                        if theme::toolbar_button(ui, "Rotate", false, colors).clicked() {
+                            rotate_part = Some(id.clone());
+                        }
+                        if theme::toolbar_button(ui, "Mirror X", false, colors).clicked() {
+                            mirror_part = Some((id.clone(), true, false));
+                        }
+                        if theme::toolbar_button(ui, "Mirror Y", false, colors).clicked() {
+                            mirror_part = Some((id.clone(), false, true));
+                        }
+                        if theme::toolbar_button(ui, "Delete", false, colors).clicked() {
+                            delete_sel = Some(Selection::Part(id.clone()));
+                        }
+                    });
+                }
+                Selection::Wire(ref id) => {
+                    if theme::toolbar_button(ui, "Delete wire", false, colors).clicked() {
+                        delete_sel = Some(Selection::Wire(id.clone()));
+                    }
+                }
+                Selection::Terminal { ref part, ref port } => {
+                    if self.simulation.wiring_from.is_none()
+                        && theme::toolbar_button(ui, "Start wire", false, colors).clicked()
+                    {
+                        self.simulation.wiring_from = Some((part.clone(), port.clone()));
+                    }
+                }
+                Selection::None => {}
+            }
+
             ui.add_space(2.0);
             egui::ScrollArea::vertical()
                 .id_salt("sim_outline_scroll")
@@ -396,9 +595,8 @@ impl DendriEditorApp {
                             colors,
                         )
                         .clicked()
-                            && let Some(template) = self.simulation.templates.get(&id).cloned()
                         {
-                            self.simulation.scene.place_next(&template);
+                            place_id = Some(id);
                         }
                     }
                 });
@@ -408,6 +606,283 @@ impl DendriEditorApp {
             rect.y_range(),
             Stroke::new(1.0, theme::to_color32(outline)),
         );
+
+        if let Some(mode) = next_view {
+            self.set_view_mode(mode);
+        }
+        if fit_view {
+            self.zoom_to_fit_scene();
+        }
+        if let Some(profile_id) = place_id {
+            self.place_component_from_palette(&profile_id);
+        }
+        if let Some(part_id) = rotate_part {
+            self.rotate_part_90(&part_id);
+        }
+        if let Some((part_id, fx, fy)) = mirror_part {
+            self.mirror_part(&part_id, fx, fy);
+        }
+        if let Some(target) = delete_sel {
+            self.delete_scene_selection(target);
+        }
+    }
+
+    pub(super) fn place_component_from_palette(&mut self, profile_id: &str) {
+        let Some(template) = self.simulation.templates.get(profile_id).cloned() else {
+            return;
+        };
+        let Some(mut project) = self.session.project().cloned() else {
+            self.simulation.scene.place_next(&template);
+            return;
+        };
+        let is_board_profile = profile_id.starts_with("arduino-") || profile_id.starts_with("plc-");
+        if is_board_profile {
+            // Board profiles stay canvas-only unless authored via Hardware menu.
+            self.simulation.scene.place_next(&template);
+            return;
+        }
+        let stem: String = profile_id
+            .chars()
+            .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
+            .collect();
+        let existing_ids: BTreeSet<String> = project
+            .components
+            .iter()
+            .map(|c| c.id.clone())
+            .chain(project.boards.iter().map(|b| b.id.clone()))
+            .collect();
+        let mut num: u32 = 1;
+        let id = loop {
+            let candidate = format!("{stem}_{num}");
+            if !existing_ids.contains(&candidate) {
+                break candidate;
+            }
+            num = num.saturating_add(1);
+        };
+        let slot = i32::try_from(project.components.len()).unwrap_or(0);
+        let ox = 384_i32.saturating_add((slot % 4).saturating_mul(144));
+        let oy = 48_i32.saturating_add((slot / 4).saturating_mul(120));
+        project.components.push(ComponentInstance {
+            id: id.clone(),
+            profile: profile_id.to_owned(),
+            label: template.name.clone(),
+            layout: BoardLayout {
+                x: f64::from(ox),
+                y: f64::from(oy),
+                rotation: 0,
+                mirror_x: false,
+                mirror_y: false,
+            },
+            params: BTreeMap::new(),
+            span: Span::default(),
+        });
+        self.session.install_project(project);
+        self.simulation
+            .sync_project(self.session.project(), self.session.project_generation());
+        self.simulation.scene.select(Selection::Part(id));
+    }
+
+    pub(super) fn connect_terminals(
+        &mut self,
+        a_part: &str,
+        a_port: &str,
+        b_part: &str,
+        b_port: &str,
+    ) -> bool {
+        if a_part == b_part && a_port == b_port {
+            return false;
+        }
+        let Some(mut project) = self.session.project().cloned() else {
+            return self
+                .simulation
+                .scene
+                .connect(a_part, a_port, b_part, b_port)
+                .is_ok();
+        };
+        let from = format!("{a_part}.{a_port}");
+        let to = format!("{b_part}.{b_port}");
+        if project
+            .wires
+            .iter()
+            .any(|w| (w.from == from && w.to == to) || (w.from == to && w.to == from))
+        {
+            self.push_toast("Wire already exists between these terminals");
+            return false;
+        }
+        let existing: BTreeSet<String> = project.wires.iter().map(|w| w.id.clone()).collect();
+        let mut idx: u32 = 1;
+        let wire_id = loop {
+            let candidate = format!("w_{idx}");
+            if !existing.contains(&candidate) {
+                break candidate;
+            }
+            idx = idx.saturating_add(1);
+        };
+        let pin_class = self
+            .simulation
+            .scene
+            .part(a_part)
+            .and_then(|p| p.pins.iter().find(|pin| pin.port_id == a_port))
+            .map(|pin| pin.class);
+        let signal = match pin_class {
+            Some(PinClass::Power) => WireSignal::Power,
+            Some(PinClass::Gnd) => WireSignal::Ground,
+            Some(PinClass::AcPhase) => WireSignal::AcPhase,
+            Some(PinClass::Analog) => WireSignal::Analog,
+            Some(PinClass::Comm) => WireSignal::Comm,
+            Some(PinClass::Pneumatic) => WireSignal::Pneumatic,
+            Some(PinClass::Hydraulic) => WireSignal::Hydraulic,
+            Some(
+                PinClass::Digital
+                | PinClass::Pwm
+                | PinClass::Interrupt
+                | PinClass::Reset
+                | PinClass::Passive,
+            )
+            | None => WireSignal::Digital,
+        };
+        project.wires.push(Wire {
+            id: wire_id.clone(),
+            from: from.clone(),
+            to: to.clone(),
+            signal,
+            waypoints: Vec::new(),
+            span: Span::default(),
+        });
+        self.session.install_project(project);
+        self.simulation
+            .sync_project(self.session.project(), self.session.project_generation());
+        self.simulation.scene.select(Selection::Wire(wire_id));
+        self.push_toast(&format!("Wired {from} -> {to}"));
+        true
+    }
+
+    pub(super) fn set_view_mode(&mut self, mode: ViewMode) {
+        if self.simulation.view_mode == mode {
+            return;
+        }
+        let saved_selection = self.simulation.scene.selection().clone();
+        self.simulation.view_mode = mode;
+        self.simulation.bound_generation = u64::MAX;
+        let generation = self.session.project_generation();
+        self.simulation
+            .sync_project(self.session.project(), generation);
+        self.simulation.scene.select(saved_selection);
+        self.simulation.apply_component_visuals();
+    }
+
+    pub(super) fn zoom_to_fit_scene(&mut self) {
+        let Some((min_x, min_y, max_x, max_y)) = self.simulation.scene.world_bounds() else {
+            return;
+        };
+        let (vw, vh) = self.simulation.last_canvas_size;
+        let pad = 48;
+        self.simulation.camera.zoom_to_fit(
+            min_x.saturating_sub(pad),
+            min_y.saturating_sub(pad),
+            max_x.saturating_add(pad),
+            max_y.saturating_add(pad),
+            vw.max(120.0),
+            vh.max(120.0),
+        );
+    }
+
+    pub(super) fn rotate_selected_part(&mut self) {
+        if let Selection::Part(id) = self.simulation.scene.selection().clone() {
+            self.rotate_part_90(&id);
+        }
+    }
+
+    pub(super) fn mirror_selected_part(&mut self, flip_x: bool, flip_y: bool) {
+        if let Selection::Part(id) = self.simulation.scene.selection().clone() {
+            self.mirror_part(&id, flip_x, flip_y);
+        }
+    }
+
+    pub(super) fn delete_selected_scene_item(&mut self) {
+        let sel = self.simulation.scene.selection().clone();
+        if matches!(sel, Selection::Part(_) | Selection::Wire(_)) {
+            self.delete_scene_selection(sel);
+        }
+    }
+
+    fn rotate_part_90(&mut self, part_id: &str) {
+        let Some(part) = self.simulation.scene.part(part_id).cloned() else {
+            return;
+        };
+        let next_rot = (part.rotation_deg + 90) % 360;
+        let _ = self.simulation.scene.set_rotation(part_id, next_rot);
+        let _ = self.session.update_part_layout(
+            part_id,
+            f64::from(part.origin_x),
+            f64::from(part.origin_y),
+            next_rot,
+            part.mirror_x,
+            part.mirror_y,
+        );
+    }
+
+    fn mirror_part(&mut self, part_id: &str, flip_x: bool, flip_y: bool) {
+        let Some(part) = self.simulation.scene.part(part_id).cloned() else {
+            return;
+        };
+        let mx = if flip_x {
+            !part.mirror_x
+        } else {
+            part.mirror_x
+        };
+        let my = if flip_y {
+            !part.mirror_y
+        } else {
+            part.mirror_y
+        };
+        let _ = self.simulation.scene.set_mirror(part_id, mx, my);
+        let _ = self.session.update_part_layout(
+            part_id,
+            f64::from(part.origin_x),
+            f64::from(part.origin_y),
+            part.rotation_deg,
+            mx,
+            my,
+        );
+    }
+
+    fn delete_scene_selection(&mut self, target: Selection) {
+        let Some(mut project) = self.session.project().cloned() else {
+            return;
+        };
+        match target {
+            Selection::Wire(wire_id) => {
+                let before = project.wires.len();
+                project.wires.retain(|w| w.id != wire_id);
+                if project.wires.len() < before {
+                    self.session.install_project(project);
+                    self.simulation
+                        .sync_project(self.session.project(), self.session.project_generation());
+                    self.push_toast(&format!("Deleted wire {wire_id}"));
+                }
+            }
+            Selection::Part(part_id) => {
+                let is_board = project.boards.iter().any(|b| b.id == part_id);
+                if is_board {
+                    self.push_toast("Boards cannot be deleted from the bench");
+                    return;
+                }
+                let before = project.components.len();
+                project.components.retain(|c| c.id != part_id);
+                if project.components.len() < before {
+                    let prefix = format!("{part_id}.");
+                    project
+                        .wires
+                        .retain(|w| !w.from.starts_with(&prefix) && !w.to.starts_with(&prefix));
+                    self.session.install_project(project);
+                    self.simulation
+                        .sync_project(self.session.project(), self.session.project_generation());
+                    self.push_toast(&format!("Deleted component {part_id}"));
+                }
+            }
+            Selection::None | Selection::Terminal { .. } => {}
+        }
     }
 
     fn canvas_view(
@@ -417,6 +892,10 @@ impl DendriEditorApp {
         readout: (i32, i32, u32),
         colors: &ThemePalette,
     ) {
+        self.simulation.last_canvas_size = (f64::from(rect.width()), f64::from(rect.height()));
+        if self.simulation.wiring_from.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.simulation.wiring_from = None;
+        }
         let response = ui.interact(
             rect,
             ui.make_persistent_id("sim_bench_canvas"),
@@ -439,9 +918,7 @@ impl DendriEditorApp {
                     y.saturating_sub(part.origin_y),
                 );
                 self.simulation.dragging_part = Some((id.clone(), offset));
-                self.simulation
-                    .scene
-                    .select(dendri_canvas::Selection::Part(id));
+                self.simulation.scene.select(Selection::Part(id));
             }
         }
         if response.dragged() {
@@ -467,8 +944,18 @@ impl DendriEditorApp {
                     .pan_screen(f64::from(delta.x), f64::from(delta.y));
             }
         }
-        if response.drag_stopped() {
-            self.simulation.dragging_part = None;
+        if response.drag_stopped()
+            && let Some((part_id, _)) = self.simulation.dragging_part.take()
+            && let Some(part) = self.simulation.scene.part(&part_id).cloned()
+        {
+            let _ = self.session.update_part_layout(
+                &part_id,
+                f64::from(part.origin_x),
+                f64::from(part.origin_y),
+                part.rotation_deg,
+                part.mirror_x,
+                part.mirror_y,
+            );
         }
         let scroll = ui.input(|input| input.smooth_scroll_delta.y);
         if response.hovered()
@@ -491,12 +978,43 @@ impl DendriEditorApp {
                 .screen_to_world(f64::from(local.x), f64::from(local.y));
             if let (Some(x), Some(y)) = (round_i32(world_x), round_i32(world_y)) {
                 let hit = self.simulation.scene.hit_test(x, y);
-                if let Hit::Part { ref id } = hit {
-                    self.toggle_actuator_if_applicable(id);
+                match hit.clone() {
+                    Hit::Terminal { part, port } => {
+                        if let Some((a_part, a_port)) = self.simulation.wiring_from.take() {
+                            if a_part != part || a_port != port {
+                                let _ = self.connect_terminals(&a_part, &a_port, &part, &port);
+                            }
+                        } else {
+                            self.simulation.wiring_from = Some((part.clone(), port.clone()));
+                            self.simulation
+                                .scene
+                                .select(Selection::Terminal { part, port });
+                        }
+                    }
+                    Hit::Part { id } => {
+                        self.simulation.wiring_from = None;
+                        if self
+                            .session
+                            .project()
+                            .is_some_and(|proj| proj.boards.iter().any(|b| b.id == id))
+                        {
+                            let _ = self.session.focus_board(&id);
+                        }
+                        self.toggle_actuator_if_applicable(&id);
+                        self.simulation.scene.select(Selection::Part(id));
+                    }
+                    Hit::Wire { id } => {
+                        self.simulation.wiring_from = None;
+                        self.simulation.scene.select(Selection::Wire(id));
+                    }
+                    Hit::Empty => {
+                        self.simulation.wiring_from = None;
+                        self.simulation.scene.select(Selection::None);
+                    }
                 }
-                self.simulation.scene.select(selection_of(hit));
             }
         }
+
         let view_w = round_i32(f64::from(rect.width())).unwrap_or(1).max(1);
         let view_h = round_i32(f64::from(rect.height())).unwrap_or(1).max(1);
         let ops = dendri_canvas::paint_ops(
@@ -508,9 +1026,147 @@ impl DendriEditorApp {
         let canvas = theme::canvas_palette_of(ui.ctx(), self.prefs.canvas_follows_theme);
         paint_ops(ui, rect, &self.simulation.camera, &ops, &canvas);
 
-        // Top-right subtle viewport coordinate/zoom badge.
         let painter = ui.painter_at(rect);
         let outline = theme::outline_color(&canvas);
+
+        // Live rubber-band orthogonal wire preview when wiring from a terminal.
+        if let Some((ref a_part, ref a_port)) = self.simulation.wiring_from
+            && let Some(origin_pt) = self.simulation.scene.pin_world(a_part, a_port)
+        {
+            let start_pos = screen(rect.min, &self.simulation.camera, origin_pt);
+            if let Some(cursor) = response.hover_pos() {
+                let elbow = egui::pos2(cursor.x, start_pos.y);
+                let stroke = Stroke::new(2.0, theme::to_color32(canvas.accent_cyan));
+                theme::dashed_line(&painter, start_pos, elbow, stroke, 6.0, 4.0);
+                theme::dashed_line(&painter, elbow, cursor, stroke, 6.0, 4.0);
+            }
+            paint_canvas_chip(
+                &painter,
+                egui::pos2(rect.left() + 8.0, rect.top() + 8.0),
+                &format!("Wiring {a_part}.{a_port} -> click target pin (Esc cancels)"),
+                canvas.accent_cyan,
+                &canvas,
+            );
+        }
+
+        // Live SPICE component readouts (mA / BURNED / physical plant position) on the canvas.
+        if let Some(telemetry) = &self.simulation.telemetry {
+            for (comp_id, state) in &telemetry.components {
+                if let Some(part) = self.simulation.scene.part(comp_id) {
+                    let badge = if state.burned {
+                        Some(("BURNED".to_owned(), canvas.status_fault))
+                    } else if state.luminosity > 0.05 || state.current_ma.abs() >= 0.5 {
+                        Some((
+                            format!("{:.1} mA", state.current_ma.abs()),
+                            canvas.status_running,
+                        ))
+                    } else if state.power_mw >= 10.0 {
+                        Some((format!("{:.0} mW", state.power_mw), canvas.status_paused))
+                    } else {
+                        None
+                    };
+                    if let Some((text, fg)) = badge {
+                        let pos = screen(
+                            rect.min,
+                            &self.simulation.camera,
+                            (part.origin_x, part.origin_y.saturating_sub(14)),
+                        );
+                        if rect.contains(pos) {
+                            painter.text(
+                                pos,
+                                egui::Align2::LEFT_BOTTOM,
+                                text,
+                                egui::FontId::new(10.0, egui::FontFamily::Monospace),
+                                theme::to_color32(fg),
+                            );
+                        }
+                    }
+                }
+            }
+            for (comp_id, signals) in &telemetry.physics {
+                if let Some(part) = self.simulation.scene.part(comp_id) {
+                    let summary = if let Some(mm) = signals.get("position_mm") {
+                        Some(format!("{mm:.1} mm"))
+                    } else {
+                        signals.iter().next().map(|(k, v)| format!("{k}={v:.2}"))
+                    };
+                    if let Some(text) = summary {
+                        let pos = screen(
+                            rect.min,
+                            &self.simulation.camera,
+                            (part.origin_x, part.origin_y.saturating_sub(14)),
+                        );
+                        if rect.contains(pos) {
+                            painter.text(
+                                pos,
+                                egui::Align2::LEFT_BOTTOM,
+                                text,
+                                egui::FontId::new(10.0, egui::FontFamily::Monospace),
+                                theme::to_color32(canvas.accent_cyan),
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Active electrical fault banner (top-left of canvas).
+            if let Some(first_fault) = telemetry.faults.first() {
+                let y = if self.simulation.wiring_from.is_some() {
+                    rect.top() + 34.0
+                } else {
+                    rect.top() + 8.0
+                };
+                paint_canvas_chip(
+                    &painter,
+                    egui::pos2(rect.left() + 8.0, y),
+                    first_fault,
+                    canvas.status_fault,
+                    &canvas,
+                );
+            }
+
+            // Live HD44780 LCD readout overlay (top-right below coord pill) if any display printed.
+            if let Some((disp_id, lines)) = telemetry
+                .displays
+                .iter()
+                .find(|(_, lines)| lines.iter().any(|l| !l.trim().is_empty()))
+            {
+                let lcd_rect = Rect::from_min_size(
+                    egui::pos2(rect.right() - 188.0, rect.top() + 34.0),
+                    Vec2::new(180.0, 52.0),
+                );
+                if lcd_rect.left() > rect.left() + 8.0 && lcd_rect.bottom() < rect.bottom() - 40.0 {
+                    painter.rect(
+                        lcd_rect,
+                        CornerRadius::same(RADIUS_SM),
+                        theme::to_color32(canvas.bg_low),
+                        Stroke::new(1.0, theme::to_color32(canvas.accent_cyan)),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.text(
+                        egui::pos2(lcd_rect.left() + 6.0, lcd_rect.top() + 8.0),
+                        egui::Align2::LEFT_CENTER,
+                        format!("LCD {disp_id}"),
+                        egui::FontId::new(9.5, egui::FontFamily::Monospace),
+                        theme::to_color32(canvas.text_muted),
+                    );
+                    for (idx, line) in lines.iter().take(2).enumerate() {
+                        painter.text(
+                            egui::pos2(
+                                lcd_rect.left() + 6.0,
+                                lcd_rect.top() + 22.0 + (idx as f32) * 14.0,
+                            ),
+                            egui::Align2::LEFT_CENTER,
+                            line,
+                            egui::FontId::new(11.0, egui::FontFamily::Monospace),
+                            theme::to_color32(canvas.status_running),
+                        );
+                    }
+                }
+            }
+        }
+
+        // Top-right subtle viewport coordinate/zoom badge.
         let badge_text = format!("x {} · y {} · {}%", readout.0, readout.1, readout.2);
         let galley = painter.layout_no_wrap(
             badge_text,
@@ -540,14 +1196,18 @@ impl DendriEditorApp {
             );
         }
 
-        // Bottom-left quick interactive hardware controls bar (matching SimulationWindow.tsx).
+        // Bottom-left quick interactive hardware controls bar (switches + pots + pressure sensors).
+        self.paint_actuator_bar(ui, rect, colors);
+    }
+
+    fn paint_actuator_bar(&mut self, ui: &mut egui::Ui, rect: Rect, colors: &ThemePalette) {
         let actuators: Vec<(String, bool)> = self
             .simulation
             .scene
             .outline()
             .into_iter()
             .filter_map(|entry| match entry.target {
-                dendri_canvas::Selection::Part(id) => {
+                Selection::Part(id) => {
                     let part = self.simulation.scene.part(&id)?;
                     if is_interactive_actuator(&part.asset_id) {
                         let pressed = self.simulation.pressed_actuators.contains(&id);
@@ -556,54 +1216,130 @@ impl DendriEditorApp {
                         None
                     }
                 }
-                dendri_canvas::Selection::None
-                | dendri_canvas::Selection::Terminal { .. }
-                | dendri_canvas::Selection::Wire(_) => None,
+                Selection::None | Selection::Terminal { .. } | Selection::Wire(_) => None,
             })
             .collect();
-        if !actuators.is_empty() && rect.width() >= 180.0 && rect.height() >= 80.0 {
-            let bar_rect = Rect::from_min_max(
-                egui::pos2(rect.left() + 8.0, rect.bottom() - 36.0),
-                egui::pos2(rect.right() - 8.0, rect.bottom() - 6.0),
-            );
-            let mut toggled = None;
-            ui.scope_builder(
-                egui::UiBuilder::new()
-                    .max_rect(bar_rect)
-                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                |ui| {
-                    ui.set_clip_rect(rect.intersect(ui.clip_rect()));
-                    egui::Frame::NONE
-                        .fill(theme::to_color32(colors.bg_panel))
-                        .stroke(Stroke::new(
-                            1.0,
-                            theme::to_color32(theme::outline_color(colors)),
-                        ))
-                        .corner_radius(CornerRadius::same(RADIUS_SM))
-                        .inner_margin(egui::Margin::symmetric(6, 3))
-                        .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            for (id, pressed) in &actuators {
-                                let label = if *pressed {
-                                    format!("{id}: PRESSED")
-                                } else {
-                                    format!("{id}: RELEASED")
-                                };
-                                let clicked = if *pressed {
-                                    theme::primary_button(ui, &label, colors).clicked()
-                                } else {
-                                    theme::toolbar_button(ui, &label, true, colors).clicked()
-                                };
-                                if clicked {
-                                    toggled = Some(id.clone());
-                                }
+        let pots: Vec<(String, f32)> = self
+            .simulation
+            .pot_wipers
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        let sensors: Vec<(String, f32)> = self
+            .simulation
+            .pressure_bars
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+
+        if actuators.is_empty() && pots.is_empty() && sensors.is_empty() {
+            return;
+        }
+        if rect.width() < 180.0 || rect.height() < 80.0 {
+            return;
+        }
+
+        let bar_rect = Rect::from_min_max(
+            egui::pos2(rect.left() + 8.0, rect.bottom() - 36.0),
+            egui::pos2(rect.right() - 8.0, rect.bottom() - 6.0),
+        );
+        let mut toggled = None;
+        let mut updated_pot: Option<(String, f32)> = None;
+        let mut updated_bar: Option<(String, f32)> = None;
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(bar_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            |ui| {
+                ui.set_clip_rect(rect.intersect(ui.clip_rect()));
+                egui::Frame::NONE
+                    .fill(theme::to_color32(colors.bg_panel))
+                    .stroke(Stroke::new(
+                        1.0,
+                        theme::to_color32(theme::outline_color(colors)),
+                    ))
+                    .corner_radius(CornerRadius::same(RADIUS_SM))
+                    .inner_margin(egui::Margin::symmetric(6, 3))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        for (id, pressed) in &actuators {
+                            let label = if *pressed {
+                                format!("{id}: PRESSED")
+                            } else {
+                                format!("{id}: RELEASED")
+                            };
+                            let clicked = if *pressed {
+                                theme::primary_button(ui, &label, colors).clicked()
+                            } else {
+                                theme::toolbar_button(ui, &label, true, colors).clicked()
+                            };
+                            if clicked {
+                                toggled = Some(id.clone());
                             }
-                        });
-                },
-            );
-            if let Some(id) = toggled {
-                self.toggle_actuator_if_applicable(&id);
-            }
+                        }
+                        for (id, val) in &pots {
+                            let mut wiper = *val;
+                            ui.label(
+                                egui::RichText::new(format!("{id}:"))
+                                    .size(11.0)
+                                    .family(egui::FontFamily::Monospace)
+                                    .color(theme::to_color32(colors.text_muted)),
+                            );
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut wiper, 0.0..=1.0)
+                                        .show_value(false)
+                                        .max_decimals(2),
+                                )
+                                .changed()
+                            {
+                                updated_pot = Some((id.clone(), wiper));
+                            }
+                            ui.label(
+                                egui::RichText::new(format!("{:.0}%", wiper * 100.0))
+                                    .size(11.0)
+                                    .family(egui::FontFamily::Monospace)
+                                    .color(theme::to_color32(colors.accent_cyan)),
+                            );
+                        }
+                        for (id, val) in &sensors {
+                            let mut bar = *val;
+                            ui.label(
+                                egui::RichText::new(format!("{id}:"))
+                                    .size(11.0)
+                                    .family(egui::FontFamily::Monospace)
+                                    .color(theme::to_color32(colors.text_muted)),
+                            );
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut bar, 0.0..=10.0)
+                                        .show_value(false)
+                                        .max_decimals(1),
+                                )
+                                .changed()
+                            {
+                                updated_bar = Some((id.clone(), bar));
+                            }
+                            ui.label(
+                                egui::RichText::new(format!("{bar:.1} bar"))
+                                    .size(11.0)
+                                    .family(egui::FontFamily::Monospace)
+                                    .color(theme::to_color32(colors.accent_cyan)),
+                            );
+                        }
+                    });
+            },
+        );
+        if let Some(id) = toggled {
+            self.toggle_actuator_if_applicable(&id);
+        }
+        if let Some((id, wiper)) = updated_pot {
+            self.simulation.pot_wipers.insert(id.clone(), wiper);
+            self.live.set_potentiometer(&id, f64::from(wiper));
+        }
+        if let Some((id, bar)) = updated_bar {
+            self.simulation.pressure_bars.insert(id.clone(), bar);
+            self.live.set_pressure_sensor(&id, f64::from(bar), 10.0);
         }
     }
 
@@ -647,6 +1383,22 @@ impl DendriEditorApp {
                 {
                     self.simulation.probe_tab = ProbeTab::LogicAnalyzer;
                 }
+                if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new("Cycle CH")
+                                .size(11.0)
+                                .family(egui::FontFamily::Monospace)
+                                .color(theme::to_color32(colors.text_muted)),
+                        )
+                        .frame(false)
+                        .min_size(Vec2::new(MIN_TARGET_PX, 24.0)),
+                    )
+                    .on_hover_text("Cycle probed board pins")
+                    .clicked()
+                {
+                    self.simulation.ch_offset = self.simulation.ch_offset.saturating_add(1);
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let tb = TIMEBASES
                         .get(self.simulation.timebase_idx % TIMEBASES.len())
@@ -689,11 +1441,13 @@ impl DendriEditorApp {
             wave_rect,
             self.simulation.probe_tab,
             &self.simulation.trace_history,
+            &self.simulation.voltage_history,
+            self.simulation.ch_offset,
             &canvas,
         );
     }
 
-    fn toggle_actuator_if_applicable(&mut self, part_id: &str) {
+    pub(super) fn toggle_actuator_if_applicable(&mut self, part_id: &str) {
         let Some(part) = self.simulation.scene.part(part_id).cloned() else {
             return;
         };
@@ -707,24 +1461,55 @@ impl DendriEditorApp {
             true
         };
         self.simulation.scene.set_part_lit(part_id, pressed);
-        for pin in &part.pins {
-            if matches!(pin.class, PinClass::Power | PinClass::Gnd) {
-                continue;
-            }
-            if pressed {
-                self.live.set_external_digital(part_id, &pin.port_id, true);
-            } else {
-                self.live.clear_external_digital(part_id, &pin.port_id);
-            }
+        let signal_port = part
+            .pins
+            .iter()
+            .find(|pin| !matches!(pin.class, PinClass::Power | PinClass::Gnd))
+            .map(|pin| pin.port_id.as_str())
+            .unwrap_or("NO");
+        if pressed {
+            self.live.set_external_digital(part_id, signal_port, true);
+        } else {
+            self.live.clear_external_digital(part_id, signal_port);
         }
     }
+}
+
+fn paint_canvas_chip(
+    painter: &egui::Painter,
+    min: Pos2,
+    text: &str,
+    fg: Color,
+    canvas: &ThemePalette,
+) {
+    let galley = painter.layout_no_wrap(
+        text.to_owned(),
+        egui::FontId::new(11.0, egui::FontFamily::Monospace),
+        theme::to_color32(fg),
+    );
+    let pill_rect = Rect::from_min_size(min, Vec2::new(galley.size().x + 12.0, 20.0));
+    painter.rect(
+        pill_rect,
+        CornerRadius::same(RADIUS_SM),
+        theme::to_color32(canvas.bg_panel),
+        Stroke::new(1.0, theme::to_color32(fg)),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(
+        egui::pos2(
+            pill_rect.left() + 6.0,
+            pill_rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        theme::to_color32(fg),
+    );
 }
 
 fn is_interactive_actuator(asset_id: &str) -> bool {
     asset_id.contains("pushbutton") || asset_id.contains("tactile") || asset_id.contains("switch")
 }
 
-fn layout_origin(layout: &dendri_ast::BoardLayout, index: usize, base_x: i32) -> (i32, i32) {
+fn layout_origin(layout: &BoardLayout, index: usize, base_x: i32) -> (i32, i32) {
     if layout.x != 0.0 || layout.y != 0.0 {
         let x = round_i32(layout.x).unwrap_or(base_x);
         let y = round_i32(layout.y).unwrap_or(0);
@@ -743,6 +1528,7 @@ fn fallback_board_template(profile: &str, name: &str) -> PartTemplate {
         height: 192,
         pins: Vec::<TemplatePin>::new(),
         artwork: None,
+        schematic: None,
     }
 }
 
@@ -762,32 +1548,32 @@ fn resolve_catalog_root() -> Option<PathBuf> {
         .find(|dir| dir.join("components").is_dir() || dir.join("boards").is_dir())
 }
 
-fn selection_of(hit: Hit) -> dendri_canvas::Selection {
-    match hit {
-        Hit::Empty => dendri_canvas::Selection::None,
-        Hit::Part { id } => dendri_canvas::Selection::Part(id),
-        Hit::Terminal { part, port } => dendri_canvas::Selection::Terminal { part, port },
-        Hit::Wire { id } => dendri_canvas::Selection::Wire(id),
+fn select_probe_keys(all_keys: &[String], offset: usize, max_count: usize) -> Vec<String> {
+    if all_keys.is_empty() {
+        return Vec::new();
     }
+    let count = all_keys.len().min(max_count);
+    let start = offset % all_keys.len();
+    let mut chosen = Vec::with_capacity(count);
+    for idx in 0..count {
+        if let Some(key) = all_keys.get((start + idx) % all_keys.len()) {
+            chosen.push(key.clone());
+        }
+    }
+    chosen
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_probes(
     painter: egui::Painter,
     rect: Rect,
     tab: ProbeTab,
     history: &VecDeque<BTreeMap<String, bool>>,
+    voltage_history: &VecDeque<BTreeMap<String, f64>>,
+    ch_offset: usize,
     canvas: &ThemePalette,
 ) {
     painter.rect_filled(rect, 0.0, theme::to_color32(canvas.bg_editor));
-    let mut keys: Vec<String> = history
-        .back()
-        .map(|sample| sample.keys().cloned().collect())
-        .unwrap_or_default();
-    if keys.is_empty() {
-        keys.push("D2".to_owned());
-        keys.push("D13".to_owned());
-    }
-    keys.truncate(2);
     let ch_colors = [canvas.accent_cyan, canvas.status_paused];
 
     match tab {
@@ -801,28 +1587,72 @@ fn paint_probes(
                 4.0,
                 4.0,
             );
-            let plot = rect.shrink2(Vec2::new(8.0, 16.0));
+            let plot = rect.shrink2(Vec2::new(8.0, 18.0));
+            let use_analog = !voltage_history.is_empty();
+            let all_keys: Vec<String> = if use_analog {
+                voltage_history
+                    .back()
+                    .map(|sample| sample.keys().cloned().collect())
+                    .unwrap_or_default()
+            } else {
+                history
+                    .back()
+                    .map(|sample| sample.keys().cloned().collect())
+                    .unwrap_or_default()
+            };
+            let mut keys = select_probe_keys(&all_keys, ch_offset, 2);
+            if keys.is_empty() {
+                keys.push("D2".to_owned());
+                keys.push("D13".to_owned());
+            }
+            let header_span = (rect.width() * 0.48).max(120.0);
             for (idx, key) in keys.iter().enumerate() {
                 let color =
                     theme::to_color32(ch_colors.get(idx).copied().unwrap_or(canvas.accent_cyan));
+                let readout_label = if use_analog {
+                    let latest = voltage_history
+                        .back()
+                        .and_then(|s| s.get(key))
+                        .copied()
+                        .unwrap_or(0.0);
+                    let (v_min, v_max) = voltage_range(voltage_history, key);
+                    format!("CH{idx} {key}  {latest:.2}V ({v_min:.1}-{v_max:.1}V)")
+                } else {
+                    format!("CH{idx} {key}")
+                };
                 painter.text(
-                    egui::pos2(rect.left() + 10.0 + (idx as f32) * 96.0, rect.top() + 9.0),
+                    egui::pos2(
+                        rect.left() + 10.0 + (idx as f32) * header_span,
+                        rect.top() + 9.0,
+                    ),
                     egui::Align2::LEFT_CENTER,
-                    format!("CH{idx} {key}"),
+                    readout_label,
                     egui::FontId::new(10.5, egui::FontFamily::Monospace),
                     color,
                 );
-                if !history.is_empty() {
-                    let y_low = if idx == 0 {
-                        plot.bottom() - 2.0
-                    } else {
-                        plot.center().y + 10.0
-                    };
-                    let y_high = if idx == 0 {
-                        plot.center().y - 4.0
-                    } else {
-                        plot.top() + 4.0
-                    };
+                let y_low = if idx == 0 {
+                    plot.bottom() - 2.0
+                } else {
+                    plot.center().y + 10.0
+                };
+                let y_high = if idx == 0 {
+                    plot.center().y - 4.0
+                } else {
+                    plot.top() + 4.0
+                };
+                if use_analog {
+                    paint_voltage_trace(
+                        &painter,
+                        plot.left(),
+                        plot.right(),
+                        y_low,
+                        y_high,
+                        voltage_history,
+                        key,
+                        color,
+                        idx == 1,
+                    );
+                } else if !history.is_empty() {
                     paint_step_trace(
                         &painter,
                         plot.left(),
@@ -836,7 +1666,7 @@ fn paint_probes(
                     );
                 }
             }
-            if history.is_empty() {
+            if history.is_empty() && voltage_history.is_empty() {
                 painter.text(
                     egui::pos2(rect.center().x, rect.center().y + 4.0),
                     egui::Align2::CENTER_CENTER,
@@ -847,7 +1677,16 @@ fn paint_probes(
             }
         }
         ProbeTab::LogicAnalyzer => {
-            let lane_h = (rect.height() / 2.0).max(22.0);
+            let all_keys: Vec<String> = history
+                .back()
+                .map(|sample| sample.keys().cloned().collect())
+                .unwrap_or_default();
+            let mut keys = select_probe_keys(&all_keys, ch_offset, 2);
+            if keys.is_empty() {
+                keys.push("D2".to_owned());
+                keys.push("D13".to_owned());
+            }
+            let lane_h = (rect.height() / (keys.len().max(1) as f32)).max(22.0);
             for (idx, key) in keys.iter().enumerate() {
                 let top = rect.top() + (idx as f32) * lane_h;
                 let lane = Rect::from_min_size(
@@ -870,7 +1709,7 @@ fn paint_probes(
                     egui::FontId::new(11.0, egui::FontFamily::Monospace),
                     color,
                 );
-                let wave_l = (lane.left() + 92.0).min(lane.right() - 56.0);
+                let wave_l = (lane.left() + 116.0).min(lane.right() - 56.0);
                 let wave_r = (lane.right() - 56.0).max(wave_l + 8.0);
                 paint_step_trace(
                     &painter,
@@ -896,6 +1735,79 @@ fn paint_probes(
                     theme::to_color32(canvas.text_heading),
                 );
             }
+        }
+    }
+}
+
+fn voltage_range(history: &VecDeque<BTreeMap<String, f64>>, key: &str) -> (f64, f64) {
+    let mut min_v = f64::INFINITY;
+    let mut max_v = f64::NEG_INFINITY;
+    for sample in history {
+        if let Some(&v) = sample.get(key) {
+            min_v = min_v.min(v);
+            max_v = max_v.max(v);
+        }
+    }
+    if !min_v.is_finite() || !max_v.is_finite() {
+        (0.0, 0.0)
+    } else {
+        (min_v, max_v)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_voltage_trace(
+    painter: &egui::Painter,
+    x_left: f32,
+    x_right: f32,
+    y_low: f32,
+    y_high: f32,
+    history: &VecDeque<BTreeMap<String, f64>>,
+    key: &str,
+    color: Color32,
+    dashed: bool,
+) {
+    let stroke = Stroke::new(1.8, color);
+    if history.is_empty() {
+        return;
+    }
+    let (_, max_v) = voltage_range(history, key);
+    let full_scale = if max_v > 6.5 { 24.0 } else { 5.0 };
+    let map_y = |v: f64| -> f32 {
+        let norm = (v / full_scale).clamp(0.0, 1.0) as f32;
+        y_low + (y_high - y_low) * norm
+    };
+    let width = (x_right - x_left).max(1.0);
+    let denom = history.len().saturating_sub(1).max(1) as f32;
+    let step_x = width / denom;
+    let mut prev_x = x_left;
+    let mut prev_y = map_y(
+        history
+            .front()
+            .and_then(|s| s.get(key))
+            .copied()
+            .unwrap_or(0.0),
+    );
+    for (idx, sample) in history.iter().enumerate().skip(1) {
+        let x = x_left + (idx as f32) * step_x;
+        let y = map_y(sample.get(key).copied().unwrap_or(0.0));
+        let a = egui::pos2(prev_x, prev_y);
+        let b = egui::pos2(x, y);
+        if dashed {
+            theme::dashed_line(painter, a, b, stroke, 6.0, 3.0);
+        } else {
+            painter.line_segment([a, b], stroke);
+        }
+        prev_x = x;
+        prev_y = y;
+    }
+    if prev_x < x_right {
+        let a = egui::pos2(prev_x, prev_y);
+        let b = egui::pos2(x_right, prev_y);
+        if dashed {
+            theme::dashed_line(painter, a, b, stroke, 6.0, 3.0);
+        } else {
+            painter.line_segment([a, b], stroke);
         }
     }
 }
@@ -1206,9 +2118,12 @@ mod tests {
                 time_us: 1_500_000,
                 fiber_cycles: 0,
                 digital_outputs: digital,
+                digital_inputs: BTreeMap::new(),
                 analog_outputs: BTreeMap::new(),
                 pwm_outputs: BTreeMap::new(),
                 active_sfc_steps: BTreeMap::new(),
+                sfc_step_elapsed_us: BTreeMap::new(),
+                fb_overlays: BTreeMap::new(),
                 trace_len: 0,
             },
         );
@@ -1285,6 +2200,344 @@ mod tests {
         assert_ne!(
             Ink::Pin(PinClass::Digital).color_in(&ThemePalette::LIGHT),
             Ink::Pin(PinClass::Digital).color_in(&ThemePalette::DARK)
+        );
+    }
+
+    #[test]
+    fn uno_plc_cell_spice_end_to_end_actuation_and_voltage_telemetry() {
+        let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let cell = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/templates/uno-plc-cell.toml");
+        let mut app = app();
+        app.session.open_path(&cell).expect("uno-plc-cell template");
+        app.load_registry(&assets);
+        app.prepare_simulation();
+        assert!(app.simulation.scene.part("uno").is_some());
+        assert!(app.simulation.scene.part("plc").is_some());
+        assert!(app.simulation.scene.part("pb_start").is_some());
+        assert!(app.simulation.scene.part("lamp_pilot").is_some());
+
+        app.perform(Action::Play);
+        let wait_for =
+            |app: &mut DendriEditorApp, pred: &dyn Fn(&DendriEditorApp) -> bool| -> bool {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+                while std::time::Instant::now() < deadline {
+                    app.poll_live(None);
+                    if pred(app) {
+                        return true;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                false
+            };
+
+        // 1. Wait for live SPICE voltage telemetry to arrive.
+        assert!(
+            wait_for(&mut app, &|a| a
+                .simulation
+                .telemetry()
+                .is_some_and(|t| t.pin_voltages.contains_key("plc.Ia.0"))),
+            "expected live SPICE pin voltages for plc.Ia.0"
+        );
+        let initial_qa = app
+            .simulation
+            .telemetry()
+            .and_then(|t| t.pin_voltages.get("plc.Qa.0"))
+            .copied()
+            .unwrap_or(-1.0);
+        assert!(
+            initial_qa < 1.0,
+            "plc.Qa.0 should start low before 2 presses, got {initial_qa}V"
+        );
+
+        // 2. First physical press of pb_start (24V switch closes -> plc.Ia.0 ~ 24V, CV = 1).
+        app.toggle_actuator_if_applicable("pb_start");
+        assert!(
+            wait_for(&mut app, &|a| a
+                .simulation
+                .telemetry()
+                .and_then(|t| t.pin_voltages.get("plc.Ia.0"))
+                .is_some_and(|&v| v > 20.0)),
+            "closing pb_start should drive plc.Ia.0 to ~24V"
+        );
+        assert!(
+            wait_for(&mut app, &|a| a
+                .simulation
+                .fb_overlays("plc")
+                .get("start_cnt")
+                .and_then(|ov| ov.cv)
+                == Some(1)),
+            "first press should increment CTU start_cnt to CV=1"
+        );
+
+        // 3. Release pb_start -> plc.Ia.0 drops back near 0V.
+        app.toggle_actuator_if_applicable("pb_start");
+        assert!(
+            wait_for(&mut app, &|a| a
+                .simulation
+                .telemetry()
+                .and_then(|t| t.pin_voltages.get("plc.Ia.0"))
+                .is_some_and(|&v| v < 2.0)),
+            "releasing pb_start should return plc.Ia.0 near 0V"
+        );
+
+        // 4. Second press -> CTU reaches PV=2, Q=true, plc.Qa.0 ~ 24V, lamp_pilot lights up!
+        app.toggle_actuator_if_applicable("pb_start");
+        assert!(
+            wait_for(&mut app, &|a| a
+                .simulation
+                .telemetry()
+                .and_then(|t| t.pin_voltages.get("plc.Qa.0"))
+                .is_some_and(|&v| v > 20.0)),
+            "second press should latch plc.Qa.0 to ~24V"
+        );
+        let lamp = app
+            .simulation
+            .telemetry()
+            .and_then(|t| t.components.get("lamp_pilot"))
+            .expect("lamp_pilot telemetry");
+        assert!(
+            lamp.luminosity > 0.05 && !lamp.burned && lamp.current_ma > 5.0,
+            "lamp_pilot should illuminate cleanly in SPICE: {lamp:?}"
+        );
+        assert!(
+            app.simulation
+                .scene
+                .part("lamp_pilot")
+                .is_some_and(|p| p.lit),
+            "lamp_pilot scene part should be marked lit"
+        );
+        let ov = app
+            .simulation
+            .fb_overlays("plc")
+            .get("start_cnt")
+            .cloned()
+            .expect("start_cnt overlay");
+        assert_eq!(ov.cv, Some(2));
+        assert_eq!(ov.pv, Some(2));
+        assert!(ov.q);
+
+        app.perform(Action::Pause);
+    }
+
+    #[test]
+    fn palette_placement_and_pin_wiring_persist_into_project() {
+        let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let starter = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/templates/uno-button-led.toml");
+        let mut app = app();
+        app.session.open_path(&starter).expect("starter");
+        app.load_registry(&assets);
+        app.prepare_simulation();
+        let before_comps = app.session.project().expect("proj").components.len();
+        let before_wires = app.session.project().expect("proj").wires.len();
+
+        app.place_component_from_palette("resistor");
+        app.place_component_from_palette("led");
+        let after_comps = app.session.project().expect("proj").components.len();
+        assert_eq!(after_comps, before_comps + 2);
+        assert!(app.session.is_dirty());
+
+        let r_id = app
+            .session
+            .project()
+            .expect("proj")
+            .components
+            .iter()
+            .find(|c| c.profile == "resistor")
+            .expect("resistor")
+            .id
+            .clone();
+        assert!(app.connect_terminals("uno", "D13", &r_id, "1"));
+        assert_eq!(
+            app.session.project().expect("proj").wires.len(),
+            before_wires + 1
+        );
+    }
+
+    #[test]
+    fn spice_electrical_fault_surfaces_for_unprotected_led() {
+        let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let starter = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/templates/uno-button-led.toml");
+        let mut app = app();
+        app.session.open_path(&starter).expect("starter");
+        app.load_registry(&assets);
+        app.prepare_simulation();
+
+        // Wire an LED directly between 5V rail and GND (no limiting resistor -> guaranteed overcurrent!).
+        let mut proj = app.session.project().expect("proj").clone();
+        proj.components.push(ComponentInstance {
+            id: "led_bad".to_owned(),
+            profile: "led".to_owned(),
+            label: "Unprotected LED".to_owned(),
+            layout: BoardLayout::default(),
+            params: BTreeMap::new(),
+            span: Span::default(),
+        });
+        proj.wires.push(Wire {
+            id: "w_bad_a".to_owned(),
+            from: "uno.5V".to_owned(),
+            to: "led_bad.A".to_owned(),
+            signal: WireSignal::Power,
+            waypoints: Vec::new(),
+            span: Span::default(),
+        });
+        proj.wires.push(Wire {
+            id: "w_bad_k".to_owned(),
+            from: "led_bad.K".to_owned(),
+            to: "uno.GND".to_owned(),
+            signal: WireSignal::Ground,
+            waypoints: Vec::new(),
+            span: Span::default(),
+        });
+        app.session.install_project(proj);
+        app.perform(Action::Play);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut burned = false;
+        while std::time::Instant::now() < deadline {
+            app.poll_live(None);
+            if let Some(tel) = app.simulation.telemetry()
+                && tel.components.get("led_bad").is_some_and(|c| c.burned)
+                && !tel.faults.is_empty()
+            {
+                burned = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert!(
+            burned,
+            "unprotected LED on 5V rail should burn and report E_CIRCUIT fault"
+        );
+        app.perform(Action::Pause);
+    }
+
+    #[test]
+    fn physical_and_schematic_views_switch_cleanly_keeping_orthogonal_wires() {
+        let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let cell = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/templates/uno-plc-cell.toml");
+        let mut app = app();
+        app.session.open_path(&cell).expect("uno-plc-cell");
+        app.load_registry(&assets);
+        app.prepare_simulation();
+
+        let led_tpl = app.simulation.templates.get("led").expect("led template");
+        assert!(
+            led_tpl.schematic.is_some(),
+            "led must expose schematic view"
+        );
+        let phys_art = app
+            .simulation
+            .scene
+            .part("led_status")
+            .and_then(|p| p.artwork.clone());
+
+        app.set_view_mode(ViewMode::Schematic);
+        assert_eq!(app.simulation.view_mode, ViewMode::Schematic);
+        let schem_art = app
+            .simulation
+            .scene
+            .part("led_status")
+            .and_then(|p| p.artwork.clone());
+        assert_ne!(
+            phys_art, schem_art,
+            "switching to Schematic view must swap rendered artwork"
+        );
+        let ops = dendri_canvas::paint_ops(&app.simulation.scene, &app.simulation.camera, 800, 600);
+        assert!(
+            dendri_canvas::wires_are_orthogonal(&ops),
+            "all wires must remain strictly orthogonal in Schematic view"
+        );
+
+        app.zoom_to_fit_scene();
+        assert!(app.simulation.scene.world_bounds().is_some());
+        assert!(app.simulation.camera.zoom > 0.0);
+
+        app.set_view_mode(ViewMode::Physical);
+        assert_eq!(app.simulation.view_mode, ViewMode::Physical);
+    }
+
+    #[test]
+    fn unified_undo_redo_and_mirror_persist_across_session() {
+        let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let starter = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/templates/uno-button-led.toml");
+        let mut app = app();
+        app.session.open_path(&starter).expect("starter");
+        app.load_registry(&assets);
+        app.prepare_simulation();
+        assert!(!app.session.can_undo());
+
+        let base_comps = app.session.project().expect("proj").components.len();
+        let base_wires = app.session.project().expect("proj").wires.len();
+
+        app.place_component_from_palette("resistor");
+        let r_id = app
+            .session
+            .project()
+            .expect("proj")
+            .components
+            .last()
+            .expect("resistor")
+            .id
+            .clone();
+        assert!(app.connect_terminals("uno", "D13", &r_id, "1"));
+        app.simulation.scene.select(Selection::Part(r_id.clone()));
+        app.mirror_selected_part(true, false);
+        assert!(
+            app.session
+                .project()
+                .expect("proj")
+                .components
+                .iter()
+                .find(|c| c.id == r_id)
+                .is_some_and(|c| c.layout.mirror_x)
+        );
+        assert!(app.session.can_undo());
+
+        // Undo mirror -> Undo wire -> Undo component placement
+        app.live_undo();
+        assert!(
+            app.session
+                .project()
+                .expect("proj")
+                .components
+                .iter()
+                .find(|c| c.id == r_id)
+                .is_some_and(|c| !c.layout.mirror_x)
+        );
+        app.live_undo();
+        assert_eq!(app.session.project().expect("proj").wires.len(), base_wires);
+        app.live_undo();
+        assert_eq!(
+            app.session.project().expect("proj").components.len(),
+            base_comps
+        );
+        assert!(app.session.can_redo());
+
+        // Redo component placement -> Redo wire -> Redo mirror
+        app.live_redo();
+        app.live_redo();
+        app.live_redo();
+        assert_eq!(
+            app.session.project().expect("proj").components.len(),
+            base_comps + 1
+        );
+        assert_eq!(
+            app.session.project().expect("proj").wires.len(),
+            base_wires + 1
+        );
+        assert!(
+            app.session
+                .project()
+                .expect("proj")
+                .components
+                .iter()
+                .find(|c| c.id == r_id)
+                .is_some_and(|c| c.layout.mirror_x)
         );
     }
 }

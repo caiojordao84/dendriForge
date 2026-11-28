@@ -15,8 +15,8 @@ pub use geom::{
 };
 pub use paint::{Ink, PaintOp, Raster, paint_ops, rasterize, wires_are_orthogonal};
 pub use registry::{
-    BodyArt, PartTemplate, TemplatePin, load_board, load_boards, load_catalog, load_component,
-    load_components,
+    BodyArt, PartTemplate, TemplatePin, ViewMode, ViewSpec, load_board, load_boards, load_catalog,
+    load_component, load_components,
 };
 pub use route::{TRACK_PX, WireEnd, route_all};
 pub use scene::{Hit, LogicLevel, OutlineEntry, Part, Scene, Selection, Signal, Wire};

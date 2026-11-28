@@ -271,6 +271,36 @@ impl BoardVm {
         out
     }
 
+    /// Returns elapsed active dwell times (`<Step>.T`, in µs) for every active SFC step on this board.
+    #[must_use]
+    pub fn all_sfc_step_elapsed_us(&self) -> BTreeMap<String, BTreeMap<String, u64>> {
+        let mut out = BTreeMap::new();
+        for (name, &idx) in &self.compiled.sfc_chart_by_name {
+            if let Some(st) = self.sfc_states.get(idx) {
+                let mut times = BTreeMap::new();
+                for step in &st.active_steps {
+                    let raw = st.step_elapsed_us.get(step).copied().unwrap_or(0);
+                    let elapsed = u64::try_from(raw.max(0)).unwrap_or(0);
+                    times.insert(step.clone(), elapsed);
+                }
+                out.insert(name.clone(), times);
+            }
+        }
+        out
+    }
+
+    /// Returns compact live runtime overlays (`.ET`, `.CV`, `.Q`) for every stateful Function Block global.
+    #[must_use]
+    pub fn fb_runtime_overlays(&self) -> BTreeMap<String, crate::FbOverlay> {
+        let mut out = BTreeMap::new();
+        for (name, val) in &self.globals {
+            if let Value::Fb(fb) = val {
+                out.insert(name.clone(), fb.overlay());
+            }
+        }
+        out
+    }
+
     /// Runs topological module data initializers and `OB_STARTUP` once at boot (`t = 0`).
     pub fn boot(&mut self, io: &mut dyn BoardIoInterface) -> Result<(), RuntimeError> {
         if self.started {

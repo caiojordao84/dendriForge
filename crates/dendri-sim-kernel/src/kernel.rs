@@ -5,8 +5,8 @@ use crate::timeline::{InputTimeline, StimulusEvent, StimulusKind};
 use crate::{DEFAULT_PLC_SCAN_PERIOD_US, KernelConfig, KernelError};
 use dendri_ast::{ExecutionKind, InterruptEdge, Project};
 use dendri_vm::{
-    AnalogReading, BoardIoInterface, BoardVm, ElectricalDigitalLevel, StepOutcome, TraceEvent,
-    TraceRing, Value,
+    AnalogReading, BoardIoInterface, BoardVm, ElectricalDigitalLevel, FbOverlay, StepOutcome,
+    TraceEvent, TraceRing, Value,
 };
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
@@ -69,9 +69,15 @@ pub struct BoardSnapshot {
     pub time_us: u64,
     pub fiber_cycles: u64,
     pub digital_outputs: BTreeMap<String, bool>,
+    #[serde(default)]
+    pub digital_inputs: BTreeMap<String, bool>,
     pub analog_outputs: BTreeMap<String, i32>,
     pub pwm_outputs: BTreeMap<String, u32>,
     pub active_sfc_steps: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default)]
+    pub sfc_step_elapsed_us: BTreeMap<String, BTreeMap<String, u64>>,
+    #[serde(default)]
+    pub fb_overlays: BTreeMap<String, FbOverlay>,
     pub trace_len: usize,
 }
 
@@ -361,6 +367,24 @@ impl SimKernel {
     pub fn snapshot(&self) -> SimSnapshot {
         let mut boards = BTreeMap::new();
         for br in &self.boards {
+            let mut digital_inputs = BTreeMap::new();
+            for hw in br.vm.hardware_bindings().values() {
+                if matches!(
+                    hw.kind,
+                    dendri_ast::HardwareKind::DigitalIn
+                        | dendri_ast::HardwareKind::DigitalBidirectional
+                ) {
+                    let level = self.backend.read_board_digital_in(&br.board_id, &hw.pin);
+                    let high = match level {
+                        ElectricalDigitalLevel::High => true,
+                        ElectricalDigitalLevel::Low => false,
+                        ElectricalDigitalLevel::Indeterminate => {
+                            br.last_hw_int_pin.get(&hw.pin).copied().unwrap_or(false)
+                        }
+                    };
+                    digital_inputs.insert(hw.pin.clone(), high);
+                }
+            }
             boards.insert(
                 br.board_id.clone(),
                 BoardSnapshot {
@@ -368,9 +392,12 @@ impl SimKernel {
                     time_us: br.vm.time_us(),
                     fiber_cycles: br.vm.fiber_cycles(),
                     digital_outputs: br.digital_outputs.clone(),
+                    digital_inputs,
                     analog_outputs: br.analog_outputs.clone(),
                     pwm_outputs: br.pwm_outputs.clone(),
                     active_sfc_steps: br.vm.all_active_sfc_steps(),
+                    sfc_step_elapsed_us: br.vm.all_sfc_step_elapsed_us(),
+                    fb_overlays: br.vm.fb_runtime_overlays(),
                     trace_len: br.vm.trace().len(),
                 },
             );

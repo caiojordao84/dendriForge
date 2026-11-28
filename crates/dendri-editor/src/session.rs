@@ -139,10 +139,14 @@ pub(crate) struct StatusText {
     pub clock: String,
 }
 
+const MAX_UNDO_DEPTH: usize = 64;
+
 #[derive(Debug)]
 pub(crate) struct Session {
     sources: SourceMap,
     project: Option<Project>,
+    undo_stack: Vec<Project>,
+    redo_stack: Vec<Project>,
     path: Option<PathBuf>,
     focused_board: Option<String>,
     dirty: bool,
@@ -166,6 +170,8 @@ impl Default for Session {
         Self {
             sources: SourceMap::new(),
             project: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
             path: None,
             focused_board: None,
             dirty: false,
@@ -201,6 +207,8 @@ impl Session {
         self.sources = sources;
         self.file_id = Some(file);
         self.project = Some(project);
+        self.undo_stack.clear();
+        self.redo_stack.clear();
         self.path = None;
         self.focused_board = board;
         self.dirty = true;
@@ -218,6 +226,8 @@ impl Session {
         self.sources = sources;
         self.file_id = Some(file);
         self.project = Some(project);
+        self.undo_stack.clear();
+        self.redo_stack.clear();
         self.path = Some(path.to_path_buf());
         self.focused_board = board;
         self.dirty = false;
@@ -388,12 +398,28 @@ authoring_language = "cpp"
 execution = "cooperative"
 "#;
         if let Ok(project) = dendri_project::load_project_str(SRC, None) {
+            self.undo_stack.clear();
+            self.redo_stack.clear();
+            self.project = None;
             self.install_project(project);
             self.path = None;
         }
     }
 
     pub(crate) fn install_project(&mut self, project: Project) {
+        if let Some(prev) = self.project.as_ref()
+            && prev != &project
+        {
+            self.undo_stack.push(prev.clone());
+            if self.undo_stack.len() > MAX_UNDO_DEPTH {
+                self.undo_stack.remove(0);
+            }
+            self.redo_stack.clear();
+        }
+        self.apply_project(project);
+    }
+
+    fn apply_project(&mut self, project: Project) {
         let keep = self.focused_board.clone();
         let next = if keep
             .as_ref()
@@ -411,6 +437,114 @@ execution = "cooperative"
         if board_changed {
             self.board_generation = self.board_generation.saturating_add(1);
         }
+    }
+
+    #[must_use]
+    pub(crate) fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    #[must_use]
+    pub(crate) fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    /// Restores the previous committed project snapshot across all open apps.
+    pub(crate) fn undo(&mut self) -> bool {
+        let Some(previous) = self.undo_stack.pop() else {
+            return false;
+        };
+        if let Some(current) = self.project.clone() {
+            self.redo_stack.push(current);
+            if self.redo_stack.len() > MAX_UNDO_DEPTH {
+                self.redo_stack.remove(0);
+            }
+        }
+        self.apply_project(previous);
+        self.epoch = self.epoch.saturating_add(1);
+        true
+    }
+
+    /// Re-applies the most recently undone project snapshot across all open apps.
+    pub(crate) fn redo(&mut self) -> bool {
+        let Some(next) = self.redo_stack.pop() else {
+            return false;
+        };
+        if let Some(current) = self.project.clone() {
+            self.undo_stack.push(current);
+            if self.undo_stack.len() > MAX_UNDO_DEPTH {
+                self.undo_stack.remove(0);
+            }
+        }
+        self.apply_project(next);
+        self.epoch = self.epoch.saturating_add(1);
+        true
+    }
+
+    /// Updates visual layout metadata in place without reloading the simulation worker.
+    pub(crate) fn update_part_layout(
+        &mut self,
+        part_id: &str,
+        x: f64,
+        y: f64,
+        rotation: u16,
+        mirror_x: bool,
+        mirror_y: bool,
+    ) -> bool {
+        let Some(prev) = self.project.clone() else {
+            return false;
+        };
+        let Some(project) = self.project.as_mut() else {
+            return false;
+        };
+        let mut changed = false;
+        for board in &mut project.boards {
+            if board.id == part_id {
+                if board.layout.x != x
+                    || board.layout.y != y
+                    || board.layout.rotation != rotation
+                    || board.layout.mirror_x != mirror_x
+                    || board.layout.mirror_y != mirror_y
+                {
+                    board.layout.x = x;
+                    board.layout.y = y;
+                    board.layout.rotation = rotation;
+                    board.layout.mirror_x = mirror_x;
+                    board.layout.mirror_y = mirror_y;
+                    changed = true;
+                }
+                break;
+            }
+        }
+        if !changed {
+            for comp in &mut project.components {
+                if comp.id == part_id {
+                    if comp.layout.x != x
+                        || comp.layout.y != y
+                        || comp.layout.rotation != rotation
+                        || comp.layout.mirror_x != mirror_x
+                        || comp.layout.mirror_y != mirror_y
+                    {
+                        comp.layout.x = x;
+                        comp.layout.y = y;
+                        comp.layout.rotation = rotation;
+                        comp.layout.mirror_x = mirror_x;
+                        comp.layout.mirror_y = mirror_y;
+                        changed = true;
+                    }
+                    break;
+                }
+            }
+        }
+        if changed {
+            self.undo_stack.push(prev);
+            if self.undo_stack.len() > MAX_UNDO_DEPTH {
+                self.undo_stack.remove(0);
+            }
+            self.redo_stack.clear();
+            self.dirty = true;
+        }
+        changed
     }
 
     #[must_use]

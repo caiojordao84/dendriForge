@@ -10,13 +10,16 @@ description = "eframe workstation OS shell: theme adapter, chrome, keymap, apps,
 
 [dependencies]
 dendri-ast.workspace = true
+dendri-bus.workspace = true
 dendri-canvas.workspace = true
+dendri-circuit.workspace = true
 dendri-files.workspace = true
 dendri-frontend-core.workspace = true
 dendri-lang-cpp.workspace = true
 dendri-lang-ladder.workspace = true
 dendri-lang-sfc.workspace = true
 dendri-lang-st.workspace = true
+dendri-physics.workspace = true
 dendri-project.workspace = true
 dendri-sim-kernel.workspace = true
 dendri-span.workspace = true

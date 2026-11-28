@@ -12,6 +12,7 @@ pub mod timeline;
 pub mod worker;
 
 pub use backend::{DigitalWireFabric, ElectricalBackend};
+pub use dendri_vm::FbOverlay;
 pub use kernel::{BoardSnapshot, SimKernel, SimSnapshot};
 pub use timeline::{InputTimeline, StimulusEvent, StimulusKind};
 pub use worker::{SimWorker, WorkerCommand, WorkerState};

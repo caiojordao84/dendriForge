@@ -1,4 +1,4 @@
-//! Parts loaded from the asset registry (`profile.toml` + `physical.svg`).
+//! Parts loaded from the asset registry (`profile.toml` + `physical.svg` / `schematic.svg`).
 
 use crate::CanvasError;
 use dendri_assets::{BoardProfile, ComponentProfile, parse_and_validate_svg};
@@ -7,7 +7,15 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
-/// One raster of `physical.svg`, cached on the template and shared by placed parts.
+/// Canvas visual representation mode (`Physical` 48×48 px hardware vs IEC 60617/61082 `Schematic`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ViewMode {
+    #[default]
+    Physical,
+    Schematic,
+}
+
+/// One raster of an SVG view, cached on the template and shared by placed parts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BodyArt {
     pub width: u32,
@@ -23,6 +31,15 @@ pub struct TemplatePin {
     pub local_y: i32,
 }
 
+/// Geometry, pin coordinates, and cached raster for one visual view (e.g. Schematic).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewSpec {
+    pub width: i32,
+    pub height: i32,
+    pub pins: Vec<TemplatePin>,
+    pub artwork: Option<BodyArt>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartTemplate {
     pub asset_id: String,
@@ -31,6 +48,29 @@ pub struct PartTemplate {
     pub height: i32,
     pub pins: Vec<TemplatePin>,
     pub artwork: Option<BodyArt>,
+    pub schematic: Option<ViewSpec>,
+}
+
+impl PartTemplate {
+    /// Projects this template into the requested [`ViewMode`], falling back to physical if no schematic exists.
+    #[must_use]
+    pub fn for_view(&self, mode: ViewMode) -> Self {
+        match mode {
+            ViewMode::Physical => self.clone(),
+            ViewMode::Schematic => match &self.schematic {
+                Some(spec) => Self {
+                    asset_id: self.asset_id.clone(),
+                    name: self.name.clone(),
+                    width: spec.width,
+                    height: spec.height,
+                    pins: spec.pins.clone(),
+                    artwork: spec.artwork.clone(),
+                    schematic: self.schematic.clone(),
+                },
+                None => self.clone(),
+            },
+        }
+    }
 }
 
 pub fn load_component(dir: &Path) -> Result<PartTemplate, CanvasError> {
@@ -44,37 +84,89 @@ pub fn load_component(dir: &Path) -> Result<PartTemplate, CanvasError> {
             path: profile_path.display().to_string(),
             message: err.to_string(),
         })?;
-    let svg_path = dir.join(&profile.svg.physical);
+    let ports: Vec<(String, PinClass)> = profile
+        .ports
+        .iter()
+        .map(|p| (p.id.clone(), p.role))
+        .collect();
+    let physical = load_svg_view(
+        dir,
+        &profile.svg.physical,
+        profile.geometry.grid_px,
+        profile.geometry.physical_grid_w,
+        profile.geometry.physical_grid_h,
+        profile.geometry.pin_pitch_px,
+        &profile.meta.id,
+        &ports,
+    )?;
+    let schem_w = profile
+        .geometry
+        .schematic_grid_w
+        .unwrap_or(profile.geometry.physical_grid_w);
+    let schem_h = profile
+        .geometry
+        .schematic_grid_h
+        .unwrap_or(profile.geometry.physical_grid_h);
+    let schematic = load_svg_view(
+        dir,
+        &profile.svg.schematic,
+        profile.geometry.grid_px,
+        schem_w,
+        schem_h,
+        profile.geometry.pin_pitch_px,
+        &profile.meta.id,
+        &ports,
+    )
+    .ok();
+    Ok(PartTemplate {
+        asset_id: profile.meta.id,
+        name: profile.meta.name,
+        width: physical.width,
+        height: physical.height,
+        pins: physical.pins,
+        artwork: physical.artwork,
+        schematic,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_svg_view(
+    dir: &Path,
+    rel_path: &str,
+    grid_px: u32,
+    grid_w: f64,
+    grid_h: f64,
+    pin_pitch_px: u32,
+    asset_id: &str,
+    ports: &[(String, PinClass)],
+) -> Result<ViewSpec, CanvasError> {
+    let svg_path = dir.join(rel_path);
     let svg_text = fs::read_to_string(&svg_path).map_err(|err| CanvasError::Io {
         path: svg_path.display().to_string(),
         message: err.to_string(),
     })?;
     let parsed =
-        parse_and_validate_svg(&svg_text, profile.geometry.pin_pitch_px).map_err(|err| {
-            CanvasError::Svg {
-                path: svg_path.display().to_string(),
-                message: err.to_string(),
-            }
+        parse_and_validate_svg(&svg_text, pin_pitch_px).map_err(|err| CanvasError::Svg {
+            path: svg_path.display().to_string(),
+            message: err.to_string(),
         })?;
-    let width = extent(profile.geometry.grid_px, profile.geometry.physical_grid_w)?;
-    let height = extent(profile.geometry.grid_px, profile.geometry.physical_grid_h)?;
+    let width = extent(grid_px, grid_w)?;
+    let height = extent(grid_px, grid_h)?;
     let mut pins = Vec::new();
-    for port in &profile.ports {
-        let marker = parsed.pins.get(&port.id).ok_or_else(|| CanvasError::Pin {
-            asset: profile.meta.id.clone(),
-            port: port.id.clone(),
+    for (port_id, role) in ports {
+        let marker = parsed.pins.get(port_id).ok_or_else(|| CanvasError::Pin {
+            asset: asset_id.to_owned(),
+            port: port_id.clone(),
         })?;
         pins.push(TemplatePin {
-            port_id: port.id.clone(),
-            class: port.role,
+            port_id: port_id.clone(),
+            class: *role,
             local_x: exact_px(marker.cx)?,
             local_y: exact_px(marker.cy)?,
         });
     }
     pins.sort_by(|left, right| left.port_id.cmp(&right.port_id));
-    Ok(PartTemplate {
-        asset_id: profile.meta.id,
-        name: profile.meta.name,
+    Ok(ViewSpec {
         width,
         height,
         pins,
@@ -130,41 +222,50 @@ pub fn load_board(dir: &Path) -> Result<PartTemplate, CanvasError> {
             path: profile_path.display().to_string(),
             message: err.to_string(),
         })?;
-    let svg_path = dir.join(&profile.svg.physical);
-    let svg_text = fs::read_to_string(&svg_path).map_err(|err| CanvasError::Io {
-        path: svg_path.display().to_string(),
-        message: err.to_string(),
-    })?;
-    let parsed =
-        parse_and_validate_svg(&svg_text, profile.geometry.pin_pitch_px).map_err(|err| {
-            CanvasError::Svg {
-                path: svg_path.display().to_string(),
-                message: err.to_string(),
-            }
-        })?;
-    let width = extent(profile.geometry.grid_px, profile.geometry.physical_grid_w)?;
-    let height = extent(profile.geometry.grid_px, profile.geometry.physical_grid_h)?;
-    let mut pins = Vec::new();
-    for port in &profile.ports {
-        let marker = parsed.pins.get(&port.id).ok_or_else(|| CanvasError::Pin {
-            asset: profile.meta.id.clone(),
-            port: port.id.clone(),
-        })?;
-        pins.push(TemplatePin {
-            port_id: port.id.clone(),
-            class: port.role,
-            local_x: exact_px(marker.cx)?,
-            local_y: exact_px(marker.cy)?,
-        });
-    }
-    pins.sort_by(|left, right| left.port_id.cmp(&right.port_id));
+    let ports: Vec<(String, PinClass)> = profile
+        .ports
+        .iter()
+        .map(|p| (p.id.clone(), p.role))
+        .collect();
+    let physical = load_svg_view(
+        dir,
+        &profile.svg.physical,
+        profile.geometry.grid_px,
+        profile.geometry.physical_grid_w,
+        profile.geometry.physical_grid_h,
+        profile.geometry.pin_pitch_px,
+        &profile.meta.id,
+        &ports,
+    )?;
+    let schematic = profile.svg.schematic.as_deref().and_then(|rel| {
+        let schem_w = profile
+            .geometry
+            .schematic_grid_w
+            .unwrap_or(profile.geometry.physical_grid_w);
+        let schem_h = profile
+            .geometry
+            .schematic_grid_h
+            .unwrap_or(profile.geometry.physical_grid_h);
+        load_svg_view(
+            dir,
+            rel,
+            profile.geometry.grid_px,
+            schem_w,
+            schem_h,
+            profile.geometry.pin_pitch_px,
+            &profile.meta.id,
+            &ports,
+        )
+        .ok()
+    });
     Ok(PartTemplate {
         asset_id: profile.meta.id,
         name: profile.meta.name,
-        width,
-        height,
-        pins,
-        artwork: raster_svg(&svg_text),
+        width: physical.width,
+        height: physical.height,
+        pins: physical.pins,
+        artwork: physical.artwork,
+        schematic,
     })
 }
 

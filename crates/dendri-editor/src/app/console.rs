@@ -471,7 +471,11 @@ impl DendriEditorApp {
             let enter = resp.lost_focus() && input_ui.input(|i| i.key_pressed(egui::Key::Enter));
             let send = theme::toolbar_button(&mut input_ui, "Send", false, &colors).clicked();
             if (enter || send) && !draft.trim().is_empty() {
-                self.console.send_command(&draft);
+                let text = draft.trim().to_owned();
+                self.console.send_command(&text);
+                if let Some(board_id) = self.session.focused_board_id() {
+                    self.live.send_serial(board_id, &text);
+                }
                 draft.clear();
             }
             self.console.input = draft;

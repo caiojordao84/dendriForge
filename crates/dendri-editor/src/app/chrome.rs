@@ -639,6 +639,21 @@ impl DendriEditorApp {
     }
 
     fn edit_menu_contents(&mut self, ui: &mut egui::Ui) {
+        let can_undo = self.session.can_undo();
+        let can_redo = self.session.can_redo();
+        if ui
+            .add_enabled(can_undo, egui::Button::new("Undo\tCtrl+Z"))
+            .clicked()
+        {
+            self.live_undo();
+        }
+        if ui
+            .add_enabled(can_redo, egui::Button::new("Redo\tCtrl+Y"))
+            .clicked()
+        {
+            self.live_redo();
+        }
+        ui.separator();
         if menu_item(ui, FOCUS_NEXT, Some("Alt+Tab")).clicked() {
             self.perform(Action::FocusNext);
         }

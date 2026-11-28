@@ -17,6 +17,17 @@ use dendri_ast::FbKind;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// Compact live runtime summary of a Function Block instance for UI/snapshot inspection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FbOverlay {
+    pub kind: String,
+    pub q: bool,
+    pub et_us: Option<i64>,
+    pub pt_us: Option<i64>,
+    pub cv: Option<i32>,
+    pub pv: Option<i32>,
+}
+
 /// Dedicated typed runtime state per Function Block instance.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum FbState {
@@ -248,6 +259,131 @@ impl FbState {
             Self::UartSend { done, .. } | Self::CommStub { done, .. } => *done,
             Self::UartRecv { ndr, .. } => *ndr,
             Self::User { .. } => true,
+        }
+    }
+
+    /// Captures a compact [`FbOverlay`] for live Ladder/inspector telemetry (`.ET`, `.CV`, `.Q`).
+    #[must_use]
+    pub fn overlay(&self) -> FbOverlay {
+        match self {
+            Self::Ton {
+                pt_us, q, et_us, ..
+            } => FbOverlay {
+                kind: "TON".to_owned(),
+                q: *q,
+                et_us: Some(*et_us),
+                pt_us: Some(*pt_us),
+                cv: None,
+                pv: None,
+            },
+            Self::Tof {
+                pt_us, q, et_us, ..
+            } => FbOverlay {
+                kind: "TOF".to_owned(),
+                q: *q,
+                et_us: Some(*et_us),
+                pt_us: Some(*pt_us),
+                cv: None,
+                pv: None,
+            },
+            Self::Tp {
+                pt_us, q, et_us, ..
+            } => FbOverlay {
+                kind: "TP".to_owned(),
+                q: *q,
+                et_us: Some(*et_us),
+                pt_us: Some(*pt_us),
+                cv: None,
+                pv: None,
+            },
+            Self::Ctu { pv, cv, q, .. } => FbOverlay {
+                kind: "CTU".to_owned(),
+                q: *q,
+                et_us: None,
+                pt_us: None,
+                cv: Some(*cv),
+                pv: Some(*pv),
+            },
+            Self::Ctd { pv, cv, q, .. } => FbOverlay {
+                kind: "CTD".to_owned(),
+                q: *q,
+                et_us: None,
+                pt_us: None,
+                cv: Some(*cv),
+                pv: Some(*pv),
+            },
+            Self::Ctud { pv, cv, qu, .. } => FbOverlay {
+                kind: "CTUD".to_owned(),
+                q: *qu,
+                et_us: None,
+                pt_us: None,
+                cv: Some(*cv),
+                pv: Some(*pv),
+            },
+            Self::RTrig { q, .. } => FbOverlay {
+                kind: "R_TRIG".to_owned(),
+                q: *q,
+                et_us: None,
+                pt_us: None,
+                cv: None,
+                pv: None,
+            },
+            Self::FTrig { q, .. } => FbOverlay {
+                kind: "F_TRIG".to_owned(),
+                q: *q,
+                et_us: None,
+                pt_us: None,
+                cv: None,
+                pv: None,
+            },
+            Self::Sr { q1 } => FbOverlay {
+                kind: "SR".to_owned(),
+                q: *q1,
+                et_us: None,
+                pt_us: None,
+                cv: None,
+                pv: None,
+            },
+            Self::Rs { q1 } => FbOverlay {
+                kind: "RS".to_owned(),
+                q: *q1,
+                et_us: None,
+                pt_us: None,
+                cv: None,
+                pv: None,
+            },
+            Self::UartSend { done, .. } => FbOverlay {
+                kind: "UART_SEND".to_owned(),
+                q: *done,
+                et_us: None,
+                pt_us: None,
+                cv: None,
+                pv: None,
+            },
+            Self::UartRecv { ndr, .. } => FbOverlay {
+                kind: "UART_RECV".to_owned(),
+                q: *ndr,
+                et_us: None,
+                pt_us: None,
+                cv: None,
+                pv: None,
+            },
+            Self::CommStub { done, .. } => FbOverlay {
+                kind: "COMM".to_owned(),
+                q: *done,
+                et_us: None,
+                pt_us: None,
+                cv: None,
+                pv: None,
+            },
+            Self::User { name, .. } => FbOverlay {
+                kind: name.clone(),
+                q: true,
+                et_us: None,
+                pt_us: None,
+                cv: None,
+                pv: None,
+            },
         }
     }
 

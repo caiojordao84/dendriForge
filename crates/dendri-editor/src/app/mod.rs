@@ -427,7 +427,48 @@ impl DendriEditorApp {
         let text_focused = ctx.egui_wants_keyboard_input();
         let app_focused = self.app_focused();
         let mut actions = Vec::new();
+        let mut undo = false;
+        let mut redo = false;
+        let mut sim_rotate = false;
+        let mut sim_mirror_x = false;
+        let mut sim_mirror_y = false;
+        let mut sim_delete = false;
+        let sim_focused = self.focused_app_kind() == Some(AppKind::Simulation);
         ctx.input(|input| {
+            if !text_focused {
+                if input.modifiers.command
+                    && !input.modifiers.alt
+                    && input.key_pressed(egui::Key::Z)
+                {
+                    if input.modifiers.shift {
+                        redo = true;
+                    } else {
+                        undo = true;
+                    }
+                } else if input.modifiers.command
+                    && !input.modifiers.shift
+                    && !input.modifiers.alt
+                    && input.key_pressed(egui::Key::Y)
+                {
+                    redo = true;
+                } else if sim_focused
+                    && !input.modifiers.command
+                    && !input.modifiers.alt
+                    && !input.modifiers.shift
+                {
+                    if input.key_pressed(egui::Key::R) {
+                        sim_rotate = true;
+                    } else if input.key_pressed(egui::Key::X) {
+                        sim_mirror_x = true;
+                    } else if input.key_pressed(egui::Key::Y) {
+                        sim_mirror_y = true;
+                    } else if input.key_pressed(egui::Key::Delete)
+                        || input.key_pressed(egui::Key::Backspace)
+                    {
+                        sim_delete = true;
+                    }
+                }
+            }
             for key in Key::ALL {
                 if !input.key_pressed(egui_key(key)) {
                     continue;
@@ -444,8 +485,43 @@ impl DendriEditorApp {
                 }
             }
         });
+        if undo {
+            self.live_undo();
+        } else if redo {
+            self.live_redo();
+        }
+        if sim_rotate {
+            self.rotate_selected_part();
+        } else if sim_mirror_x {
+            self.mirror_selected_part(true, false);
+        } else if sim_mirror_y {
+            self.mirror_selected_part(false, true);
+        } else if sim_delete {
+            self.delete_selected_scene_item();
+        }
         for action in actions {
             self.perform(action);
+        }
+    }
+
+    fn focused_app_kind(&self) -> Option<AppKind> {
+        let id = self.focused_id()?;
+        let Boot::Ready(shell) = &self.boot else {
+            return None;
+        };
+        let tag = shell.tag(id).ok()?;
+        AppKind::from_tag(tag)
+    }
+
+    pub(super) fn live_undo(&mut self) {
+        if self.session.undo() {
+            self.push_toast("Undid edit");
+        }
+    }
+
+    pub(super) fn live_redo(&mut self) {
+        if self.session.redo() {
+            self.push_toast("Redid edit");
         }
     }
 
@@ -856,6 +932,12 @@ impl DendriEditorApp {
             self.notice = Some(fault);
             self.session.pause();
             self.live.pause();
+        }
+        if let Some(telemetry) = poll.telemetry {
+            let new_fault = self.simulation.publish_telemetry(telemetry);
+            if let Some(msg) = new_fault {
+                self.push_toast(&msg);
+            }
         }
         if let Some(snap) = poll.snapshot {
             self.publish_snapshot(snap);

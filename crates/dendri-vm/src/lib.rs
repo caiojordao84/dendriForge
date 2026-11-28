@@ -11,7 +11,7 @@ mod lower;
 pub mod value;
 pub mod vm;
 
-pub use fb::FbState;
+pub use fb::{FbOverlay, FbState};
 pub use io::{AnalogReading, BoardIoInterface, ElectricalDigitalLevel, MemoryBoardIo};
 pub use value::Value;
 pub use vm::{BoardVm, StepOutcome};

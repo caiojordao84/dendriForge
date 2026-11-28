@@ -1,14 +1,14 @@
 //! GRAFCET over `PouBody::Chart`.
 //!
-//! Edits go through `SyncEngine::upsert_pou`. Active steps are read from the published
-//! `SimSnapshot`. Step names stay the names on the chart. The document never stores a
-//! `__sfc_` temporary.
+//! Edits go through `SyncEngine::upsert_pou`. Active steps and `<Step>.T` dwell
+//! timers are read from the published `SimSnapshot`. Step names stay the names
+//! on the chart. The document never stores a `__sfc_` temporary.
 
 use super::DendriEditorApp;
 use crate::theme::{self, RADIUS_SM};
 use dendri_ast::{
-    ActionQualifier, Board, Expr, ExprKind, HardwareKind, LValue, Literal, NodeId, Pou, PouBody,
-    Project, SfcAction, SfcChart, SfcStep, SfcTransition,
+    ActionQualifier, Board, CommentAnchor, Expr, ExprKind, HardwareKind, LValue, Literal, NodeId,
+    Pou, PouBody, Project, ScalarType, SfcAction, SfcChart, SfcStep, SfcTransition, TypeRef,
 };
 use dendri_frontend_core::BoardContext;
 use dendri_span::Span;
@@ -21,8 +21,31 @@ use std::collections::{BTreeMap, BTreeSet};
 enum Change {
     Initial,
     Step,
-    Transition { symbol: String },
-    Action { symbol: String },
+    Transition {
+        symbol: String,
+    },
+    Action {
+        symbol: String,
+    },
+    Delete {
+        target_id: String,
+    },
+    SetActionQualifier {
+        id: String,
+        qualifier: ActionQualifier,
+    },
+    SetActionTarget {
+        id: String,
+        symbol: String,
+    },
+    SetTransitionReceptivity {
+        id: String,
+        expr: Expr,
+    },
+    SetTransitionPriority {
+        id: String,
+        delta: i32,
+    },
 }
 
 pub(super) struct Grafcet {
@@ -174,6 +197,51 @@ impl Grafcet {
         self.add_action_on(None)
     }
 
+    pub(super) fn delete_selected(&mut self) -> Result<(), String> {
+        let Some(target_id) = self.selected.clone() else {
+            let message = "select a step, transition, or action to delete".to_owned();
+            self.notice = Some(message.clone());
+            return Err(message);
+        };
+        self.commit(Change::Delete { target_id })
+    }
+
+    pub(super) fn set_action_qualifier(
+        &mut self,
+        id: &str,
+        qualifier: ActionQualifier,
+    ) -> Result<(), String> {
+        self.commit(Change::SetActionQualifier {
+            id: id.to_owned(),
+            qualifier,
+        })
+    }
+
+    pub(super) fn set_action_target(&mut self, id: &str, symbol: &str) -> Result<(), String> {
+        self.commit(Change::SetActionTarget {
+            id: id.to_owned(),
+            symbol: symbol.to_owned(),
+        })
+    }
+
+    pub(super) fn set_transition_receptivity(
+        &mut self,
+        id: &str,
+        expr: Expr,
+    ) -> Result<(), String> {
+        self.commit(Change::SetTransitionReceptivity {
+            id: id.to_owned(),
+            expr,
+        })
+    }
+
+    pub(super) fn shift_transition_priority(&mut self, id: &str, delta: i32) -> Result<(), String> {
+        self.commit(Change::SetTransitionPriority {
+            id: id.to_owned(),
+            delta,
+        })
+    }
+
     fn add_action_on(&mut self, symbol: Option<String>) -> Result<(), String> {
         let symbol = match symbol {
             Some(symbol) => symbol,
@@ -195,7 +263,7 @@ impl Grafcet {
     }
 
     fn commit(&mut self, change: Change) -> Result<(), String> {
-        let (pou, placed) = {
+        let (pou, next_selection) = {
             let Some(doc) = self.doc.as_ref() else {
                 let message = "No grafcet chart".to_owned();
                 self.notice = Some(message.clone());
@@ -212,9 +280,8 @@ impl Grafcet {
                 return Err(message);
             };
             let fresh = fresh_id(&doc.board, &mut self.next_id);
-            let placed = fresh.as_str().to_owned();
             match edited_pou(pou, change, fresh, self.selected.as_deref()) {
-                Ok(pou) => (pou, placed),
+                Ok((pou, next_sel)) => (pou, next_sel),
                 Err(message) => {
                     self.notice = Some(message.clone());
                     return Err(message);
@@ -239,7 +306,7 @@ impl Grafcet {
                 {
                     *slot = board;
                 }
-                self.selected = Some(placed);
+                self.selected = next_selection.filter(|id| self.contains(id));
                 self.updated = true;
                 self.notice = None;
                 Ok(())
@@ -315,6 +382,14 @@ impl Grafcet {
     }
 }
 
+enum GrafcetInspectorEdit {
+    ActionQualifier(String, ActionQualifier),
+    ActionTarget(String, String),
+    TransitionReceptivity(String, Expr),
+    TransitionPriority(String, i32),
+    JumpToMacroChart(String),
+}
+
 impl DendriEditorApp {
     pub(super) fn sync_grafcet(&mut self) {
         let generation = self.session.project_generation();
@@ -335,7 +410,7 @@ impl DendriEditorApp {
         let full = ui.max_rect();
         ui.spacing_mut().item_spacing = Vec2::ZERO;
 
-        // 1. Structural SFC toolbar (preserving exact Tab order).
+        // 1. Structural SFC toolbar (preserving exact Tab order of first 4 buttons).
         let bar_inner_w = (full.width() - 20.0).max(80.0);
         let bar_res = theme::toolbar_frame(&colors).show(ui, |ui| {
             ui.set_min_width(bar_inner_w);
@@ -353,6 +428,9 @@ impl DendriEditorApp {
                 }
                 if theme::toolbar_button(ui, "Action N", false, &colors).clicked() {
                     let _ = self.grafcet.add_action();
+                }
+                if theme::toolbar_button(ui, "Delete", false, &colors).clicked() {
+                    let _ = self.grafcet.delete_selected();
                 }
                 if let Some(notice) = self.grafcet.notice.clone() {
                     theme::badge_chip(
@@ -378,7 +456,7 @@ impl DendriEditorApp {
         );
         let _ = ui.allocate_rect(body_rect, Sense::hover());
         let show_sidebar = body_rect.width() >= 540.0;
-        let sidebar_w = if show_sidebar { 244.0 } else { 0.0 };
+        let sidebar_w = if show_sidebar { 252.0 } else { 0.0 };
         let canvas_w = (body_rect.width() - sidebar_w).max(160.0);
 
         let canvas_rect = Rect::from_min_size(
@@ -393,8 +471,10 @@ impl DendriEditorApp {
         let board = self.grafcet.doc.as_ref().map(|doc| doc.board.clone());
         let board_id = self.grafcet.board_id().unwrap_or("").to_owned();
         let active = self.simulation.active_steps(&board_id);
+        let elapsed_map = self.simulation.step_elapsed_us(&board_id);
         let selected = self.grafcet.selected.clone();
         let mut clicked_id: Option<String> = None;
+        let mut inspector_edit: Option<GrafcetInspectorEdit> = None;
 
         // 2. Main split: bench-grid visual GRAFCET chart + step/token inspector.
         let canvas_palette = theme::canvas_palette_of(ui.ctx(), self.prefs.canvas_follows_theme);
@@ -430,9 +510,11 @@ impl DendriEditorApp {
                                         charts = charts.saturating_add(1);
                                         paint_sfc_chart_card(
                                             ui,
+                                            board,
                                             &pou.name,
                                             chart,
                                             &active,
+                                            &elapsed_map,
                                             selected.as_deref(),
                                             &colors,
                                             &mut clicked_id,
@@ -486,14 +568,47 @@ impl DendriEditorApp {
                 sidebar_rect,
                 board.as_ref(),
                 &active,
+                &elapsed_map,
                 selected.as_deref(),
                 &colors,
                 outline,
+                &mut inspector_edit,
             );
         }
 
         if let Some(id) = clicked_id {
             self.grafcet.select(&id);
+        }
+        if let Some(edit) = inspector_edit {
+            match edit {
+                GrafcetInspectorEdit::ActionQualifier(id, qualifier) => {
+                    let _ = self.grafcet.set_action_qualifier(&id, qualifier);
+                }
+                GrafcetInspectorEdit::ActionTarget(id, symbol) => {
+                    let _ = self.grafcet.set_action_target(&id, &symbol);
+                }
+                GrafcetInspectorEdit::TransitionReceptivity(id, expr) => {
+                    let _ = self.grafcet.set_transition_receptivity(&id, expr);
+                }
+                GrafcetInspectorEdit::TransitionPriority(id, delta) => {
+                    let _ = self.grafcet.shift_transition_priority(&id, delta);
+                }
+                GrafcetInspectorEdit::JumpToMacroChart(chart_name) => {
+                    if let Some(target_id) = board.as_ref().and_then(|b| {
+                        b.program.pous.iter().find_map(|p| {
+                            if p.name == chart_name
+                                && let PouBody::Chart(c) = &p.body
+                            {
+                                c.steps.first().map(|s| s.id.as_str().to_owned())
+                            } else {
+                                None
+                            }
+                        })
+                    }) {
+                        self.grafcet.select(&target_id);
+                    }
+                }
+            }
         }
         if !show_sidebar {
             let selection = self
@@ -516,11 +631,14 @@ impl DendriEditorApp {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_sfc_chart_card(
     ui: &mut egui::Ui,
+    board: &Board,
     pou_name: &str,
     chart: &SfcChart,
     active: &BTreeMap<String, BTreeSet<String>>,
+    elapsed_map: &BTreeMap<String, BTreeMap<String, u64>>,
     selected: Option<&str>,
     colors: &ThemePalette,
     clicked_id: &mut Option<String>,
@@ -558,10 +676,24 @@ fn paint_sfc_chart_card(
                 });
             });
 
-            // Visual SFC steps with attached right-hand qualifier/action boxes.
+            // Visual SFC steps with attached right-hand qualifier/action boxes & live `<Step>.T` overlay.
             for (idx, step) in chart.steps.iter().enumerate() {
+                for comment in &board.comments {
+                    if matches!(&comment.anchor, CommentAnchor::Node { id } if id == &step.id) {
+                        ui.label(
+                            egui::RichText::new(format!("// {}", comment.text))
+                                .size(11.0)
+                                .family(egui::FontFamily::Monospace)
+                                .color(theme::to_color32(colors.text_muted)),
+                        );
+                    }
+                }
                 let live = step_live(active, pou_name, &step.name);
                 let is_active = live == "active";
+                let elapsed_us = elapsed_map
+                    .get(pou_name)
+                    .and_then(|m| m.get(&step.name))
+                    .copied();
                 let is_selected = selected == Some(step.id.as_str());
                 let action_rows = step.actions.len().max(1);
                 let row_h = ((action_rows as f32) * 28.0 + 12.0).max(56.0);
@@ -593,10 +725,10 @@ fn paint_sfc_chart_card(
                     );
                 }
 
-                // Authentic IEC 60848 Step box (double border for initial step).
+                // Authentic IEC 60848 Step box (double border for initial step, bars for macro step).
                 let step_rect = Rect::from_center_size(
                     egui::pos2(spine_x, row_rect.center().y),
-                    Vec2::new(152.0, 46.0),
+                    Vec2::new(156.0, 46.0),
                 );
                 let step_fill = if is_active {
                     colors.bg_low
@@ -654,11 +786,22 @@ fn paint_sfc_chart_card(
                     egui::FontId::new(12.0, egui::FontFamily::Monospace),
                     theme::to_color32(colors.text_heading),
                 );
+                let live_badge = if is_active {
+                    match elapsed_us {
+                        Some(us) => format!(
+                            "ACTIVE · T={}",
+                            time_text(i64::try_from(us).unwrap_or(i64::MAX))
+                        ),
+                        None => "ACTIVE".to_owned(),
+                    }
+                } else {
+                    live.to_ascii_uppercase()
+                };
                 painter.text(
                     egui::pos2(step_rect.center().x, step_rect.center().y + 9.0),
                     egui::Align2::CENTER_CENTER,
-                    live.to_ascii_uppercase(),
-                    egui::FontId::new(10.0, egui::FontFamily::Monospace),
+                    live_badge,
+                    egui::FontId::new(9.5, egui::FontFamily::Monospace),
                     theme::to_color32(if is_active {
                         colors.accent_cyan
                     } else {
@@ -799,7 +942,6 @@ fn paint_sfc_chart_card(
                     let bar_cx = t_rect.left() + 86.0;
                     let multi = transition.from_steps.len() > 1 || transition.to_steps.len() > 1;
                     if multi {
-                        // Double convergence / divergence bar.
                         painter.hline(
                             (bar_cx - 28.0)..=(bar_cx + 28.0),
                             t_rect.top() + 5.0,
@@ -892,15 +1034,71 @@ fn paint_sfc_chart_card(
         });
 }
 
+enum SelectedSfc<'a> {
+    Step(&'a SfcStep),
+    Action(&'a SfcAction),
+    Transition(&'a SfcTransition),
+}
+
+fn find_selected_sfc<'a>(board: &'a Board, id: &str) -> Option<SelectedSfc<'a>> {
+    for pou in &board.program.pous {
+        if let PouBody::Chart(chart) = &pou.body {
+            for step in &chart.steps {
+                if step.id.as_str() == id {
+                    return Some(SelectedSfc::Step(step));
+                }
+                for action in &step.actions {
+                    if action.id.as_str() == id {
+                        return Some(SelectedSfc::Action(action));
+                    }
+                }
+            }
+            for tr in &chart.transitions {
+                if tr.id.as_str() == id {
+                    return Some(SelectedSfc::Transition(tr));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn sfc_bool_tags(board: &Board) -> Vec<String> {
+    let mut out = Vec::new();
+    for hw in &board.program.hardware {
+        if matches!(
+            hw.kind,
+            HardwareKind::DigitalIn | HardwareKind::DigitalOut | HardwareKind::DigitalBidirectional
+        ) && !out.contains(&hw.label)
+        {
+            out.push(hw.label.clone());
+        }
+    }
+    for decl in &board.program.data {
+        if matches!(
+            decl.ty,
+            TypeRef::Scalar {
+                ty: ScalarType::Bool
+            }
+        ) && !out.contains(&decl.name)
+        {
+            out.push(decl.name.clone());
+        }
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_grafcet_inspector(
     ui: &mut egui::Ui,
     rect: Rect,
     board: Option<&Board>,
     active: &BTreeMap<String, BTreeSet<String>>,
+    elapsed_map: &BTreeMap<String, BTreeMap<String, u64>>,
     selected: Option<&str>,
     colors: &ThemePalette,
     outline: Color,
+    edit: &mut Option<GrafcetInspectorEdit>,
 ) {
     theme::clipped_pane(ui, rect, colors.bg_main, egui::Margin::same(10), |ui| {
         let inner_w = (rect.width() - 20.0).max(80.0);
@@ -932,6 +1130,171 @@ fn paint_grafcet_inspector(
                                     .family(egui::FontFamily::Monospace)
                                     .color(theme::to_color32(colors.text_muted)),
                             );
+                            if let Some(sel_id) = selected
+                                && let Some(item) = find_selected_sfc(board, sel_id)
+                            {
+                                let tags = sfc_bool_tags(board);
+                                match item {
+                                    SelectedSfc::Step(step) => {
+                                        if let Some(macro_name) = &step.macro_chart {
+                                            ui.add_space(4.0);
+                                            if theme::toolbar_button(
+                                                ui,
+                                                &format!("Open macro {macro_name}"),
+                                                false,
+                                                colors,
+                                            )
+                                            .clicked()
+                                            {
+                                                *edit =
+                                                    Some(GrafcetInspectorEdit::JumpToMacroChart(
+                                                        macro_name.clone(),
+                                                    ));
+                                            }
+                                        }
+                                    }
+                                    SelectedSfc::Action(action) => {
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            egui::RichText::new("Qualifier")
+                                                .size(10.5)
+                                                .color(theme::to_color32(colors.text_muted)),
+                                        );
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = Vec2::splat(4.0);
+                                            for q in [
+                                                ActionQualifier::N,
+                                                ActionQualifier::S,
+                                                ActionQualifier::R,
+                                                ActionQualifier::L,
+                                                ActionQualifier::D,
+                                                ActionQualifier::P,
+                                                ActionQualifier::P1,
+                                                ActionQualifier::P0,
+                                            ] {
+                                                let lbl = qualifier_label(q);
+                                                if theme::toolbar_button(
+                                                    ui,
+                                                    lbl,
+                                                    action.qualifier != q,
+                                                    colors,
+                                                )
+                                                .clicked()
+                                                    && action.qualifier != q
+                                                {
+                                                    *edit = Some(
+                                                        GrafcetInspectorEdit::ActionQualifier(
+                                                            sel_id.to_owned(),
+                                                            q,
+                                                        ),
+                                                    );
+                                                }
+                                            }
+                                        });
+                                        if !tags.is_empty() {
+                                            ui.add_space(4.0);
+                                            ui.label(
+                                                egui::RichText::new("Action target")
+                                                    .size(10.5)
+                                                    .color(theme::to_color32(colors.text_muted)),
+                                            );
+                                            let cur = action
+                                                .target
+                                                .as_ref()
+                                                .map(|t| t.root_name())
+                                                .unwrap_or("");
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing = Vec2::splat(4.0);
+                                                for tag in &tags {
+                                                    let is_cur = tag == cur;
+                                                    if theme::toolbar_button(
+                                                        ui, tag, !is_cur, colors,
+                                                    )
+                                                    .clicked()
+                                                        && !is_cur
+                                                    {
+                                                        *edit = Some(
+                                                            GrafcetInspectorEdit::ActionTarget(
+                                                                sel_id.to_owned(),
+                                                                tag.clone(),
+                                                            ),
+                                                        );
+                                                    }
+                                                }
+                                            });
+                                        }
+                                    }
+                                    SelectedSfc::Transition(tr) => {
+                                        ui.add_space(4.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "Priority {}",
+                                                    tr.priority
+                                                ))
+                                                .size(11.0)
+                                                .family(egui::FontFamily::Monospace)
+                                                .color(theme::to_color32(colors.text_main)),
+                                            );
+                                            if theme::toolbar_button(ui, "-", false, colors)
+                                                .clicked()
+                                            {
+                                                *edit =
+                                                    Some(GrafcetInspectorEdit::TransitionPriority(
+                                                        sel_id.to_owned(),
+                                                        -1,
+                                                    ));
+                                            }
+                                            if theme::toolbar_button(ui, "+", false, colors)
+                                                .clicked()
+                                            {
+                                                *edit =
+                                                    Some(GrafcetInspectorEdit::TransitionPriority(
+                                                        sel_id.to_owned(),
+                                                        1,
+                                                    ));
+                                            }
+                                        });
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            egui::RichText::new("Receptivity")
+                                                .size(10.5)
+                                                .color(theme::to_color32(colors.text_muted)),
+                                        );
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = Vec2::splat(4.0);
+                                            if theme::toolbar_button(ui, "TRUE", true, colors)
+                                                .clicked()
+                                            {
+                                                *edit = Some(
+                                                    GrafcetInspectorEdit::TransitionReceptivity(
+                                                        sel_id.to_owned(),
+                                                        Expr::new(
+                                                            ExprKind::Literal(Literal::Bool(true)),
+                                                            Span::default(),
+                                                        ),
+                                                    ),
+                                                );
+                                            }
+                                            for tag in &tags {
+                                                if theme::toolbar_button(ui, tag, true, colors)
+                                                    .clicked()
+                                                {
+                                                    *edit = Some(
+                                                        GrafcetInspectorEdit::TransitionReceptivity(
+                                                            sel_id.to_owned(),
+                                                            Expr::new(
+                                                                ExprKind::Ident(tag.clone()),
+                                                                Span::default(),
+                                                            ),
+                                                        ),
+                                                    );
+                                                }
+                                            }
+                                        });
+                                    }
+                                }
+                            }
                         }
                     });
 
@@ -947,7 +1310,17 @@ fn paint_grafcet_inspector(
                         let tokens: Vec<String> = active
                             .iter()
                             .flat_map(|(chart, steps)| {
-                                steps.iter().map(move |step| format!("{chart}.{step}"))
+                                steps.iter().map(move |step| {
+                                    let elapsed =
+                                        elapsed_map.get(chart).and_then(|m| m.get(step)).copied();
+                                    match elapsed {
+                                        Some(us) => format!(
+                                            "{chart}.{step} · T={}",
+                                            time_text(i64::try_from(us).unwrap_or(i64::MAX))
+                                        ),
+                                        None => format!("{chart}.{step}"),
+                                    }
+                                })
                             })
                             .collect();
                         if tokens.is_empty() {
@@ -1107,16 +1480,17 @@ fn edited_pou(
     change: Change,
     fresh: NodeId,
     selected: Option<&str>,
-) -> Result<Pou, String> {
+) -> Result<(Pou, Option<String>), String> {
     let PouBody::Chart(chart) = &mut pou.body else {
         return Err("No grafcet chart".to_owned());
     };
-    match change {
+    let next_sel = match change {
         Change::Initial => {
             if chart.steps.iter().any(|step| step.initial) {
                 return Err("chart already has an initial step".to_owned());
             }
             let name = unique_step_name(chart, "Start", &step_token(&fresh))?;
+            let id_str = fresh.as_str().to_owned();
             chart.steps.insert(
                 0,
                 SfcStep {
@@ -1127,9 +1501,11 @@ fn edited_pou(
                     macro_chart: None,
                 },
             );
+            Some(id_str)
         }
         Change::Step => {
             let name = unique_step_name(chart, "Hold", &step_token(&fresh))?;
+            let id_str = fresh.as_str().to_owned();
             chart.steps.push(SfcStep {
                 id: fresh,
                 name,
@@ -1137,6 +1513,7 @@ fn edited_pou(
                 actions: Vec::new(),
                 macro_chart: None,
             });
+            Some(id_str)
         }
         Change::Transition { symbol } => {
             let from_name =
@@ -1156,6 +1533,7 @@ fn edited_pou(
                 .max()
                 .map(|priority| priority.saturating_add(1))
                 .unwrap_or(1);
+            let id_str = fresh.as_str().to_owned();
             chart.transitions.push(SfcTransition {
                 id: fresh,
                 name,
@@ -1164,6 +1542,7 @@ fn edited_pou(
                 priority,
                 receptivity: Expr::new(ExprKind::Ident(symbol), Span::default()),
             });
+            Some(id_str)
         }
         Change::Action { symbol } => {
             let name = anchor_name(chart, selected).ok_or_else(|| "No grafcet step".to_owned())?;
@@ -1175,6 +1554,7 @@ fn edited_pou(
             let Some(step) = chart.steps.get_mut(index) else {
                 return Err("No grafcet step".to_owned());
             };
+            let id_str = fresh.as_str().to_owned();
             step.actions.push(SfcAction {
                 id: fresh,
                 qualifier: ActionQualifier::N,
@@ -1185,9 +1565,112 @@ fn edited_pou(
                 }),
                 body: Vec::new(),
             });
+            Some(id_str)
         }
-    }
-    Ok(pou)
+        Change::Delete { target_id } => {
+            if let Some(pos) = chart
+                .steps
+                .iter()
+                .position(|step| step.id.as_str() == target_id)
+            {
+                let removed = chart.steps.remove(pos);
+                chart.transitions.retain(|tr| {
+                    !tr.from_steps.contains(&removed.name) && !tr.to_steps.contains(&removed.name)
+                });
+                None
+            } else if let Some(pos) = chart
+                .transitions
+                .iter()
+                .position(|tr| tr.id.as_str() == target_id)
+            {
+                chart.transitions.remove(pos);
+                None
+            } else {
+                let mut found = false;
+                for step in &mut chart.steps {
+                    let before = step.actions.len();
+                    step.actions.retain(|act| act.id.as_str() != target_id);
+                    if step.actions.len() < before {
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    return Err("selected GRAFCET element not found".to_owned());
+                }
+                None
+            }
+        }
+        Change::SetActionQualifier { id, qualifier } => {
+            let mut found = false;
+            for step in &mut chart.steps {
+                if let Some(act) = step.actions.iter_mut().find(|a| a.id.as_str() == id) {
+                    act.qualifier = qualifier;
+                    match qualifier {
+                        ActionQualifier::L | ActionQualifier::D => {
+                            if act.duration.is_none() {
+                                act.duration = Some(Expr::new(
+                                    ExprKind::Literal(Literal::TimeUs(500_000)),
+                                    Span::default(),
+                                ));
+                            }
+                        }
+                        ActionQualifier::N
+                        | ActionQualifier::S
+                        | ActionQualifier::R
+                        | ActionQualifier::P
+                        | ActionQualifier::P1
+                        | ActionQualifier::P0 => {
+                            act.duration = None;
+                        }
+                    }
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return Err("selected action not found".to_owned());
+            }
+            Some(id)
+        }
+        Change::SetActionTarget { id, symbol } => {
+            let mut found = false;
+            for step in &mut chart.steps {
+                if let Some(act) = step.actions.iter_mut().find(|a| a.id.as_str() == id) {
+                    act.target = Some(LValue::Var {
+                        name: symbol,
+                        span: Span::default(),
+                    });
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return Err("selected action not found".to_owned());
+            }
+            Some(id)
+        }
+        Change::SetTransitionReceptivity { id, expr } => {
+            let Some(tr) = chart.transitions.iter_mut().find(|t| t.id.as_str() == id) else {
+                return Err("selected transition not found".to_owned());
+            };
+            tr.receptivity = expr;
+            Some(id)
+        }
+        Change::SetTransitionPriority { id, delta } => {
+            let Some(tr) = chart.transitions.iter_mut().find(|t| t.id.as_str() == id) else {
+                return Err("selected transition not found".to_owned());
+            };
+            let next = if delta < 0 {
+                tr.priority.saturating_sub(1).max(1)
+            } else {
+                tr.priority.saturating_add(1)
+            };
+            tr.priority = next;
+            Some(id)
+        }
+    };
+    Ok((pou, next_sel))
 }
 
 fn anchor_name(chart: &SfcChart, selected: Option<&str>) -> Option<String> {
@@ -1609,9 +2092,12 @@ END_SFC_CHART
                 time_us: 0,
                 fiber_cycles: 0,
                 digital_outputs: BTreeMap::new(),
+                digital_inputs: BTreeMap::new(),
                 analog_outputs: BTreeMap::new(),
                 pwm_outputs: BTreeMap::new(),
                 active_sfc_steps: steps,
+                sfc_step_elapsed_us: BTreeMap::new(),
+                fb_overlays: BTreeMap::new(),
                 trace_len: 0,
             },
         );
@@ -1668,5 +2154,111 @@ END_SFC_CHART
         for label in ["Files", "Oscilloscope", "IEC ST", "No grafcet chart"] {
             assert!(harness.query_by_label(label).is_none(), "{label}");
         }
+    }
+
+    #[test]
+    fn qualifier_target_receptivity_priority_and_delete_preserve_comments() {
+        let mut grafcet = attached();
+        let before_comments = grafcet.doc.as_ref().expect("doc").board.comments.clone();
+        let before_assumptions = grafcet.doc.as_ref().expect("doc").board.assumptions.clone();
+
+        // Add a fresh action on Idle, edit qualifier N -> D -> S, rebind target, shift priority.
+        grafcet.add_action().expect("add action");
+        let act_id = grafcet.selected.clone().expect("action id");
+        grafcet
+            .set_action_qualifier(&act_id, ActionQualifier::D)
+            .expect("set D qualifier");
+        grafcet
+            .set_action_qualifier(&act_id, ActionQualifier::S)
+            .expect("set S qualifier");
+        grafcet
+            .set_action_target(&act_id, "AlarmOut")
+            .expect("rebind action target");
+
+        let tr_id = grafcet
+            .doc
+            .as_ref()
+            .expect("doc")
+            .board
+            .program
+            .pous
+            .iter()
+            .find_map(|p| match &p.body {
+                PouBody::Chart(c) => c.transitions.first().map(|t| t.id.as_str().to_owned()),
+                PouBody::Statements(_) | PouBody::Network(_) => None,
+            })
+            .expect("transition id");
+        grafcet
+            .shift_transition_priority(&tr_id, 1)
+            .expect("shift priority");
+        grafcet
+            .set_transition_receptivity(
+                &tr_id,
+                Expr::new(ExprKind::Literal(Literal::Bool(true)), Span::default()),
+            )
+            .expect("set receptivity");
+
+        grafcet.add_step().expect("temp step");
+        grafcet.delete_selected().expect("delete temp step");
+
+        let doc = grafcet.doc.as_ref().expect("doc");
+        assert_eq!(doc.board.comments, before_comments);
+        assert_eq!(doc.board.assumptions, before_assumptions);
+        assert!(!format!("{:#?}", doc.board.program).contains("__sfc_"));
+
+        let frontend = SfcFrontend::new();
+        let ctx = context_for(&doc.board);
+        let bundle = BoardProgramBundle::from_board(&doc.board);
+        verify_frontend_roundtrip(&frontend, &bundle, &ctx).expect("roundtrip after edits");
+    }
+
+    #[test]
+    fn live_step_elapsed_time_renders_in_grafcet_tokens() {
+        use egui_kittest::kittest::Queryable;
+        let project = chart_project();
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1280.0, 800.0))
+            .build_eframe(|_cc| {
+                let mut app =
+                    DendriEditorApp::with_preferences(Preferences::default(), None, false);
+                app.session.install_project(project);
+                app.perform(Action::OpenGrafcet);
+                app.sync_grafcet();
+                let mut steps = BTreeMap::new();
+                let mut idle = BTreeSet::new();
+                idle.insert("Idle".to_owned());
+                steps.insert("OB_MAIN".to_owned(), idle);
+                let mut elapsed = BTreeMap::new();
+                let mut chart_elapsed = BTreeMap::new();
+                chart_elapsed.insert("Idle".to_owned(), 250_000_u64);
+                elapsed.insert("OB_MAIN".to_owned(), chart_elapsed);
+                let mut boards = BTreeMap::new();
+                boards.insert(
+                    "plc".to_owned(),
+                    BoardSnapshot {
+                        board_id: "plc".to_owned(),
+                        time_us: 250_000,
+                        fiber_cycles: 0,
+                        digital_outputs: BTreeMap::new(),
+                        digital_inputs: BTreeMap::new(),
+                        analog_outputs: BTreeMap::new(),
+                        pwm_outputs: BTreeMap::new(),
+                        active_sfc_steps: steps,
+                        sfc_step_elapsed_us: elapsed,
+                        fb_overlays: BTreeMap::new(),
+                        trace_len: 0,
+                    },
+                );
+                app.publish_snapshot(Arc::new(SimSnapshot {
+                    time_us: 250_000,
+                    seed: 0,
+                    boards,
+                    global_trace_len: 0,
+                    last_error: None,
+                }));
+                app
+            });
+        let _ = harness.run_ok();
+        assert!(harness.query_by_label("OB_MAIN.Idle · T=250 ms").is_some());
     }
 }
