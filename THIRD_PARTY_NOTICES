@@ -13,4 +13,18 @@ in this file. Assets whose license restricts machine-learning use MUST set
 
 ---
 
-*(No third-party-derived assets are currently registered in `assets/`.)*
+## Runtime UI Fonts (`assets/fonts/`)
+
+These font files are loaded at runtime from `assets/fonts/` and are not compiled into the editor binary.
+
+- **Noto Sans** (`NotoSans-Regular.ttf`, `NotoSans-Bold.ttf`, version 2.003 hinted)
+  - Copyright: Copyright 2015 Google Inc. All Rights Reserved.
+  - Origin: https://github.com/notofonts/notosans (commit `5053fed99eb992593eba191393777759c18f73b2`)
+  - License: SIL Open Font License 1.1 (`assets/fonts/OFL.txt`)
+  - Modified: no
+- **Noto Sans Mono** (`NotoSansMono-Regular.ttf`, version 2.004 hinted)
+  - Copyright: Copyright 2015 Google Inc. All Rights Reserved.
+  - Origin: https://github.com/notofonts/notosansmono (commit `c51625de49de43a1cefbefa3823a77cb17a10b11`)
+  - License: SIL Open Font License 1.1 (`assets/fonts/OFL.txt`)
+  - Modified: no
+- Combined provenance origin: https://github.com/notofonts/notosans and https://github.com/notofonts/notosansmono

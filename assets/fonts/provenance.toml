@@ -1,0 +1,14 @@
+# Provenance for the runtime fonts in this directory.
+# NotoSans-Regular.ttf and NotoSans-Bold.ttf are unmodified hinted instances
+# from notofonts/notosans. NotoSansMono-Regular.ttf is the unmodified hinted
+# instance from notofonts/notosansmono. The bytes are not compiled into the editor.
+
+[provenance]
+source = "third-party"
+reviewed_by = "caio"
+reviewed_on = "2026-11-27"
+ml_restricted = false
+origin = "https://github.com/notofonts/notosans and https://github.com/notofonts/notosansmono"
+license = "SIL Open Font License 1.1"
+attribution = "Noto Sans 2.003 and Noto Sans Mono 2.004, Copyright 2015 Google Inc. Licensed under the SIL Open Font License 1.1."
+modified = false

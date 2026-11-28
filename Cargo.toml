@@ -22,6 +22,9 @@ members = [
     "crates/dendri-sync",
     "crates/dendri-diff",
     "crates/dendri-wm",
+    "crates/dendri-canvas",
+    "crates/dendri-files",
+    "crates/dendri-editor",
     "crates/dendri-cli",
 ]
 exclude = [
@@ -55,10 +58,15 @@ iter_over_hash_type = "deny"
 
 [workspace.dependencies]
 clap = { version = "4", features = ["derive"] }
+directories = "6"
+eframe = "0.37"
+egui = "0.37"
+egui_kittest = { version = "0.37", features = ["eframe"] }
 hex = "0.4"
 libm = "0.2"
 proptest = "1"
 resvg = { version = "0.48", default-features = false }
+rfd = "0.18"
 roxmltree = "0.21"
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
@@ -86,4 +94,8 @@ dendri-lang-cpp = { path = "crates/dendri-lang-cpp" }
 dendri-lang-ladder = { path = "crates/dendri-lang-ladder" }
 dendri-lang-sfc = { path = "crates/dendri-lang-sfc" }
 dendri-lang-st = { path = "crates/dendri-lang-st" }
+dendri-sync = { path = "crates/dendri-sync" }
 dendri-diff = { path = "crates/dendri-diff" }
+dendri-wm = { path = "crates/dendri-wm" }
+dendri-canvas = { path = "crates/dendri-canvas" }
+dendri-files = { path = "crates/dendri-files" }

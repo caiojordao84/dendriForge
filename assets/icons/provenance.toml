@@ -1,0 +1,17 @@
+# Original workstation icons. These are not component artwork and have no profile.toml.
+
+files = [
+  "codestudio.svg",
+  "console.svg",
+  "files.svg",
+  "grafcet.svg",
+  "ladderplc.svg",
+  "settings.svg",
+  "simulation.svg",
+]
+
+[provenance]
+source = "original"
+reviewed_by = "caio"
+reviewed_on = "2026-11-27"
+ml_restricted = false

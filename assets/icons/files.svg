@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" role="img">
+  <title>Files</title>
+  <path d="M4 7 H10 L12 9 H20 V18 H4 Z" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <path d="M4 11 H20" fill="none" stroke="currentColor" stroke-width="1.5"/>
+</svg>

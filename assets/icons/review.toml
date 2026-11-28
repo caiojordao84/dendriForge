@@ -1,0 +1,14 @@
+# SHA-256 of the 24 px premultiplied RGBA from the same usvg/resvg raster the
+# icon cache paints. currentColor is drawn white; the theme tint is applied later.
+# These icons are sanitized SVG only. They have no component profile.toml.
+
+size_px = 24
+
+[renders]
+"codestudio.svg" = "afd1917e65e79a727f7b060d003d24749765d3b7968a34cb485717a4f67d99c8"
+"console.svg" = "f5547d8a2a96e6b7f7ec18a29d327895f2398a9799ff869f67465ca550458709"
+"files.svg" = "622aa0a6c82999d618d33a34905f5c6425185ede0ce457cbcd25b9d33e8b5a2b"
+"grafcet.svg" = "d76becff9815b8d88fb8b39ace5c2011a75f90cd6d4569b5f1a88c69f8957eab"
+"ladderplc.svg" = "c55e3358f7918cce081246425092b22d33ad0244e4a75902045e1a4f495b1f0e"
+"settings.svg" = "261d71508a9c1a0d9be61a43b72dc0824c0339ab78bc23bebd35ab4c3ac3f990"
+"simulation.svg" = "a49e33a8d3c899ce0ee46b17715821dc6d48b457ce31e952c7daf83a0d6c4116"

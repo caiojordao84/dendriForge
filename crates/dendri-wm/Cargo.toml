@@ -9,10 +9,9 @@ repository.workspace = true
 description = "Pure-Rust headless workstation OS window manager (Floating + Plasma snap zones, Dwindle tiling + Hyprland rules, workspaces 1..=9, zero egui)"
 
 [dependencies]
-serde = { workspace = true }
 
 [dev-dependencies]
-proptest = { workspace = true }
+proptest.workspace = true
 
 [lints]
 workspace = true
