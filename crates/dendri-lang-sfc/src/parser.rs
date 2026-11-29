@@ -2409,6 +2409,7 @@ impl<'a> Parser<'a> {
             }),
             ExprKind::Literal(_)
             | ExprKind::Call { .. }
+            | ExprKind::MethodCall { .. }
             | ExprKind::Unary { .. }
             | ExprKind::Binary { .. }
             | ExprKind::Foreign { .. } => {

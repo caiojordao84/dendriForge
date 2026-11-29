@@ -1442,6 +1442,7 @@ fn duration_text(expr: &Expr) -> String {
         ExprKind::Index { .. }
         | ExprKind::Field { .. }
         | ExprKind::Call { .. }
+        | ExprKind::MethodCall { .. }
         | ExprKind::Unary { .. }
         | ExprKind::Binary { .. }
         | ExprKind::Foreign { .. } => "duration".to_owned(),
@@ -1469,6 +1470,7 @@ fn receptivity_text(expr: &Expr) -> String {
         | ExprKind::Index { .. }
         | ExprKind::Field { .. }
         | ExprKind::Call { .. }
+        | ExprKind::MethodCall { .. }
         | ExprKind::Unary { .. }
         | ExprKind::Binary { .. }
         | ExprKind::Foreign { .. } => "expression".to_owned(),
@@ -1787,13 +1789,7 @@ fn id_taken(board: &Board, id: &str) -> bool {
 }
 
 fn context_for(board: &Board) -> BoardContext {
-    if board.profile == "arduino-uno-r3" {
-        BoardContext::arduino_uno_r3(&board.id)
-    } else if board.profile == "plc-1200-open-1214" {
-        BoardContext::plc_1200_open_1214(&board.id)
-    } else {
-        BoardContext::new(&board.id, board.profile.as_str(), 32)
-    }
+    BoardContext::for_profile(&board.id, board.profile.as_str())
 }
 
 #[cfg(test)]

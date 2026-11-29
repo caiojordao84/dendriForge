@@ -52,7 +52,7 @@ fn live_phase4_core_kit_passes_all_13_rules_and_exposes_certified_catalog() {
     let assets_dir = root.join("assets");
 
     let report = validate_assets_dir(&root, &assets_dir).unwrap();
-    assert_eq!(report.boards_checked, 2);
+    assert_eq!(report.boards_checked, 4);
     assert_eq!(report.components_checked, 14);
     assert_eq!(report.standards_loaded, 14);
     assert!(report.third_party_assets.is_empty());
@@ -61,6 +61,25 @@ fn live_phase4_core_kit_passes_all_13_rules_and_exposes_certified_catalog() {
     let catalog = AssetCatalog::load_validated(&root, &assets_dir).unwrap();
     assert!(catalog.boards.contains_key("arduino-uno-r3"));
     assert!(catalog.boards.contains_key("plc-1200-open-1214"));
+    assert!(catalog.boards.contains_key("esp32-devkitc-v4"));
+    assert!(catalog.boards.contains_key("raspberry-pi-pico"));
+
+    // Verify Wave 2 Gate certified 3.3 V boards (ESP32 DevKitC v4 + Raspberry Pi Pico)
+    let esp32 = catalog.boards.get("esp32-devkitc-v4").unwrap();
+    assert_eq!(esp32.cpu.int_bits, 32);
+    assert_eq!(esp32.cpu.clock_hz, 240_000_000);
+    assert!((esp32.electrical.logic_high_v - 3.3).abs() < 1e-6);
+    assert!(esp32.codecs.iter().any(|c| c.id == "esp32_adc1_12bit"));
+    assert!(esp32.codecs.iter().any(|c| c.id == "mpy_adc_u16"));
+    assert!(esp32.codecs.iter().any(|c| c.id == "mpy_pwm_u16"));
+
+    let pico = catalog.boards.get("raspberry-pi-pico").unwrap();
+    assert_eq!(pico.cpu.int_bits, 32);
+    assert_eq!(pico.cpu.clock_hz, 125_000_000);
+    assert!((pico.electrical.logic_high_v - 3.3).abs() < 1e-6);
+    assert!(pico.codecs.iter().any(|c| c.id == "rp2040_adc_12bit"));
+    assert!(pico.codecs.iter().any(|c| c.id == "mpy_adc_u16"));
+    assert!(pico.codecs.iter().any(|c| c.id == "mpy_pwm_u16"));
     for comp_id in [
         "cmd-pushbutton-nc-stop",
         "cmd-pushbutton-no-start",
@@ -399,5 +418,184 @@ modified = true"#,
     assert_eq!(
         cat.ml_restricted_ids(),
         vec!["components/resistor".to_owned()]
+    );
+}
+
+#[test]
+fn live_asset_catalog_validates_wave2_esp32_and_pico_and_enforces_3v3_safety() {
+    let root = find_workspace_root().unwrap();
+    let catalog = AssetCatalog::load_validated(&root, &root.join("assets")).unwrap();
+
+    // 1. Clean 3.3 V ESP32 + Pico project validates with zero errors
+    let valid_wave2 = r#"
+[project]
+schema_version = "2.0"
+asl_version = "0.1.0"
+requires = ["asl-core@1"]
+name = "Wave2DualMcu3v3"
+
+[[boards]]
+id = "esp"
+profile = "esp32-devkitc-v4"
+authoring_language = "cpp"
+execution = "cooperative"
+
+[boards.program]
+imports = ["std.iec.*", "std.arduino.*"]
+
+[[boards.program.hardware]]
+id = "n_esp_adc"
+label = "POT_IN"
+pin = "GPIO34"
+kind = "analog_in"
+codec = "esp32_adc1_12bit"
+range = { signal = "voltage", low = 0.0, high = 3.3 }
+
+[[boards.program.hardware]]
+id = "n_esp_tx"
+label = "SIG_OUT"
+pin = "GPIO2"
+kind = "digital_out"
+
+[[boards.program.pous]]
+id = "n_esp_main"
+name = "OB_MAIN"
+kind = { pou_kind = "ob", ob = { type = "main" } }
+body_kind = "statements"
+
+[[boards.program.pous.body]]
+id = "n_s1"
+kind = "call"
+callee = "DIGITAL_WRITE"
+args = [{ value = "SIG_OUT" }, { value = "true" }]
+
+[[boards]]
+id = "pico"
+profile = "raspberry-pi-pico"
+authoring_language = "cpp"
+execution = "cooperative"
+
+[boards.program]
+imports = ["std.iec.*", "std.arduino.*"]
+
+[[boards.program.hardware]]
+id = "n_pico_in"
+label = "SIG_IN"
+pin = "GP10"
+kind = "digital_in"
+pull = "pull_down"
+
+[[boards.program.hardware]]
+id = "n_pico_adc"
+label = "SENSOR_ADC"
+pin = "GP26"
+kind = "analog_in"
+codec = "mpy_adc_u16"
+range = { signal = "voltage", low = 0.0, high = 3.3 }
+
+[[boards.program.hardware]]
+id = "n_pico_pwm"
+label = "DIMMER"
+pin = "GP2"
+kind = "pwm_out"
+codec = "mpy_pwm_u16"
+
+[[boards.program.pous]]
+id = "n_pico_main"
+name = "OB_MAIN"
+kind = { pou_kind = "ob", ob = { type = "main" } }
+body_kind = "statements"
+
+[[boards.program.pous.body]]
+id = "n_p1"
+kind = "wait"
+duration = "T#1ms"
+
+[[wires]]
+id = "w_sig"
+from = "esp.GPIO2"
+to = "pico.GP10"
+signal = "digital"
+
+[[wires]]
+id = "w_gnd"
+from = "esp.GND"
+to = "pico.GND"
+signal = "ground"
+"#;
+
+    let proj = load_project_str(valid_wave2, None).unwrap();
+    let bag = validate_project(&proj, &catalog, &ValidateOptions::default());
+    assert!(
+        !bag.has_errors(),
+        "expected valid ESP32 + Pico 3.3 V project to pass, got: {:?}",
+        bag.all()
+    );
+
+    // 2. ESP32 input-only GPIO34 MUST reject pull_up and digital_out (`ERR_PIN_CAPABILITY_MISMATCH`)
+    let bad_gpio34 = valid_wave2.replace(
+        "pin = \"GPIO34\"\nkind = \"analog_in\"",
+        "pin = \"GPIO34\"\nkind = \"digital_in\"\npull = \"pull_up\"",
+    );
+    let proj_bad_pull = load_project_str(&bad_gpio34, None).unwrap();
+    let bag_pull = validate_project(&proj_bad_pull, &catalog, &ValidateOptions::default());
+    assert!(
+        bag_pull
+            .all()
+            .iter()
+            .any(|d| d.code.as_str() == "ERR_PIN_CAPABILITY_MISMATCH"),
+        "expected ERR_PIN_CAPABILITY_MISMATCH on ESP32 GPIO34 pull_up, got: {:?}",
+        bag_pull.all()
+    );
+
+    // 3. Direct 5 V Uno -> 3.3 V Pico wire MUST trigger `ERR_UNSAFE_VOLTAGE_DOMAIN`
+    let unsafe_5v_to_3v3 = r#"
+[project]
+schema_version = "2.0"
+asl_version = "0.1.0"
+requires = ["asl-core@1"]
+name = "Unsafe5vTo3v3"
+
+[[boards]]
+id = "uno"
+profile = "arduino-uno-r3"
+authoring_language = "cpp"
+execution = "cooperative"
+[boards.program]
+imports = ["std.iec.*", "std.arduino.*"]
+[[boards.program.hardware]]
+id = "n_u_out"
+label = "TX5V"
+pin = "D13"
+kind = "digital_out"
+
+[[boards]]
+id = "pico"
+profile = "raspberry-pi-pico"
+authoring_language = "cpp"
+execution = "cooperative"
+[boards.program]
+imports = ["std.iec.*", "std.arduino.*"]
+[[boards.program.hardware]]
+id = "n_p_in"
+label = "RX3V3"
+pin = "GP10"
+kind = "digital_in"
+
+[[wires]]
+id = "w_overvoltage"
+from = "uno.D13"
+to = "pico.GP10"
+signal = "digital"
+"#;
+    let proj_ov = load_project_str(unsafe_5v_to_3v3, None).unwrap();
+    let bag_ov = validate_project(&proj_ov, &catalog, &ValidateOptions::default());
+    assert!(
+        bag_ov
+            .all()
+            .iter()
+            .any(|d| d.code.as_str() == "ERR_UNSAFE_VOLTAGE_DOMAIN"),
+        "expected ERR_UNSAFE_VOLTAGE_DOMAIN for 5V Uno -> 3.3V Pico wire, got: {:?}",
+        bag_ov.all()
     );
 }

@@ -251,11 +251,18 @@ pub fn feature_matrix_entries() -> Vec<FeatureMatrixEntry> {
             "All 4 DEF-006 dialects (Iec61131Ed3, RuSTy, StrictEd2, ClassicPlc), nested (* *), bidi, C4",
         ),
         row(
+            "OOP (asl-oop@1)",
+            "FB METHOD (PUBLIC/PRIVATE/PROTECTED), THIS, INTERFACE/EXTENDS, IMPLEMENTS",
+            FeatureSupport::Full,
+            "st_asl_oop_v1_methods_and_interfaces_roundtrip_and_vm",
+            "IEC 61131-3 Ed. 3 methods & interfaces closed in DEF-004 (wave-2-gate)",
+        ),
+        row(
             "Foreign & Packs",
             "Three-level Foreign (F0) & cross-language export guard",
             FeatureSupport::ForeignF0,
             "st_three_level_foreign_and_cross_language_export_guard",
-            "INTERFACE/METHOD/EXTENDS/POINTER TO/ADR/^/**/pragma preserved verbatim; cross-lang gated",
+            "FB EXTENDS/POINTER TO/ADR/^/**/pragma preserved verbatim; cross-lang gated",
         ),
         row(
             "Foreign & Packs",

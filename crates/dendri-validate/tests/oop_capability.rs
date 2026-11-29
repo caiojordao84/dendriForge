@@ -1,0 +1,288 @@
+//! Comprehensive static validation tests for `DEF-004` (`asl-oop@1`):
+//! - Capability negotiation gate (`ERR_UNSUPPORTED_CAPABILITY` when `asl-oop@1` omitted)
+//! - `INTERFACE` + `EXTENDS` (including cycle detection)
+//! - `IMPLEMENTS` conformance (missing method, non-public method, arity/type/return mismatch)
+//! - Method visibility (`PUBLIC` vs `PRIVATE`), `THIS` field binding, and interface subtyping.
+
+use dendri_project::load_project_str;
+use dendri_span::ErrorCode;
+use dendri_validate::{MemoryProfileCatalog, ValidateOptions, validate_project};
+
+const VALID_OOP_PROJECT: &str = r#"
+[project]
+schema_version = "2.0"
+asl_version = "0.1.0"
+requires = ["asl-core@1", "asl-oop@1"]
+name = "OopValid"
+
+[[boards]]
+id = "plc_main"
+profile = "plc-1200-open-1214"
+authoring_language = "st"
+execution = "plc_scan"
+scan_period_us = 10000
+
+[boards.program]
+imports = ["std.iec.timers"]
+
+[[boards.program.types]]
+kind = "interface"
+id = "n_i_base"
+name = "IIdentifiable"
+extends = []
+[[boards.program.types.methods]]
+name = "GetId"
+return_type = { kind = "scalar", ty = { name = "dint" } }
+
+[[boards.program.types]]
+kind = "interface"
+id = "n_i_act"
+name = "IActuator"
+extends = ["IIdentifiable"]
+[[boards.program.types.methods]]
+name = "SetSpeed"
+return_type = { kind = "void" }
+[[boards.program.types.methods.params]]
+name = "target"
+direction = "in"
+ty = { kind = "scalar", ty = { name = "dint" } }
+[[boards.program.types.methods]]
+name = "GetSpeed"
+return_type = { kind = "scalar", ty = { name = "dint" } }
+
+[[boards.program.types]]
+kind = "implements"
+id = "n_impl_dc"
+fb_name = "DcMotor"
+interfaces = ["IActuator"]
+
+[[boards.program.data]]
+id = "n_d_motor"
+name = "motor"
+scope = "var"
+ty = { kind = "fb", fb_kind = { name = "user", fb_name = "DcMotor" } }
+
+[[boards.program.data]]
+id = "n_d_out"
+name = "out_val"
+scope = "var"
+ty = { kind = "scalar", ty = { name = "dint" } }
+
+[[boards.program.pous]]
+id = "n_fb_dc"
+name = "DcMotor"
+kind = { pou_kind = "fb" }
+body_kind = "statements"
+[[boards.program.pous.locals]]
+id = "n_l_speed"
+name = "speed"
+scope = "var"
+ty = { kind = "scalar", ty = { name = "dint" } }
+
+[[boards.program.pous]]
+id = "n_m_id"
+name = "GetId"
+kind = { pou_kind = "method", owner_fb = "DcMotor", access = "public", return_type = { kind = "scalar", ty = { name = "dint" } } }
+body_kind = "statements"
+[[boards.program.pous.body]]
+kind = "return"
+id = "n_s_id"
+value = "7"
+
+[[boards.program.pous]]
+id = "n_m_clamp"
+name = "Clamp"
+kind = { pou_kind = "method", owner_fb = "DcMotor", access = "private", return_type = { kind = "scalar", ty = { name = "dint" } } }
+body_kind = "statements"
+[[boards.program.pous.params]]
+name = "v"
+direction = "in"
+ty = { kind = "scalar", ty = { name = "dint" } }
+[[boards.program.pous.body]]
+kind = "return"
+id = "n_s_clamp"
+value = "v"
+
+[[boards.program.pous]]
+id = "n_m_set"
+name = "SetSpeed"
+kind = { pou_kind = "method", owner_fb = "DcMotor", access = "public", return_type = { kind = "void" } }
+body_kind = "statements"
+[[boards.program.pous.params]]
+name = "target"
+direction = "in"
+ty = { kind = "scalar", ty = { name = "dint" } }
+[[boards.program.pous.body]]
+kind = "assign"
+id = "n_s_set"
+target = "THIS.speed"
+value = "THIS.Clamp(target)"
+
+[[boards.program.pous]]
+id = "n_m_get"
+name = "GetSpeed"
+kind = { pou_kind = "method", owner_fb = "DcMotor", access = "public", return_type = { kind = "scalar", ty = { name = "dint" } } }
+body_kind = "statements"
+[[boards.program.pous.body]]
+kind = "return"
+id = "n_s_get"
+value = "speed"
+
+[[boards.program.pous]]
+id = "n_fc_drive"
+name = "Drive"
+kind = { pou_kind = "fc", return_type = { kind = "scalar", ty = { name = "dint" } } }
+body_kind = "statements"
+[[boards.program.pous.params]]
+name = "dev"
+direction = "in_out"
+ty = { kind = "named", name = "IActuator" }
+[[boards.program.pous.body]]
+kind = "method_call"
+id = "n_s_call1"
+receiver = "dev"
+method = "SetSpeed"
+args = [{ value = "80" }]
+[[boards.program.pous.body]]
+kind = "return"
+id = "n_s_ret1"
+value = "dev.GetSpeed() + dev.GetId()"
+
+[[boards.program.pous]]
+id = "n_ob_main"
+name = "OB_MAIN"
+kind = { pou_kind = "ob", ob = { type = "main" } }
+body_kind = "statements"
+[[boards.program.pous.body]]
+kind = "assign"
+id = "n_s_main"
+target = "out_val"
+value = "Drive(motor)"
+"#;
+
+fn validate_toml(src: &str) -> Result<Vec<ErrorCode>, String> {
+    let proj = load_project_str(src, None).map_err(|e| format!("{e:?}"))?;
+    let cat = MemoryProfileCatalog::builtin_reference();
+    let bag = validate_project(&proj, &cat, &ValidateOptions::default());
+    Ok(bag.all().iter().map(|d| d.code).collect())
+}
+
+#[test]
+fn valid_asl_oop_v1_project_passes_cleanly() -> Result<(), String> {
+    let codes = validate_toml(VALID_OOP_PROJECT)?;
+    assert!(
+        codes.is_empty(),
+        "expected zero diagnostics for valid asl-oop@1 project, got: {codes:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn omitting_asl_oop_capability_emits_err_unsupported_capability() -> Result<(), String> {
+    let without_cap = VALID_OOP_PROJECT.replace(
+        r#"requires = ["asl-core@1", "asl-oop@1"]"#,
+        r#"requires = ["asl-core@1"]"#,
+    );
+    let codes = validate_toml(&without_cap)?;
+    assert!(
+        codes.contains(&ErrorCode::ErrUnsupportedCapability),
+        "expected ERR_UNSUPPORTED_CAPABILITY when asl-oop@1 is omitted, got: {codes:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn missing_interface_method_emits_err_unresolved_function() -> Result<(), String> {
+    // Remove `GetId` from DcMotor (inherited transitively from `IIdentifiable`)
+    let broken = VALID_OOP_PROJECT.replace(r#"name = "GetId""#, r#"name = "WrongId""#);
+    // Restore the interface signature name so only the FB method is missing
+    let broken = broken.replacen(r#"name = "WrongId""#, r#"name = "GetId""#, 1);
+    let codes = validate_toml(&broken)?;
+    assert!(
+        codes.contains(&ErrorCode::ErrUnresolvedFunction),
+        "expected ERR_UNRESOLVED_FUNCTION for missing transitive interface method, got: {codes:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn private_method_cannot_satisfy_interface_or_be_called_externally() -> Result<(), String> {
+    // 1. Making `SetSpeed` private violates interface conformance (`ERR_TYPE_MISMATCH`)
+    let priv_iface = VALID_OOP_PROJECT.replacen(
+        r#"name = "SetSpeed"
+kind = { pou_kind = "method", owner_fb = "DcMotor", access = "public""#,
+        r#"name = "SetSpeed"
+kind = { pou_kind = "method", owner_fb = "DcMotor", access = "private""#,
+        1,
+    );
+    let codes = validate_toml(&priv_iface)?;
+    assert!(
+        codes.contains(&ErrorCode::ErrTypeMismatch),
+        "expected ERR_TYPE_MISMATCH for private interface implementation, got: {codes:?}"
+    );
+
+    // 2. Calling private `motor.Clamp(10)` directly from `OB_MAIN` fails (`ERR_TYPE_MISMATCH`)
+    let priv_call =
+        VALID_OOP_PROJECT.replace(r#"value = "Drive(motor)""#, r#"value = "motor.Clamp(10)""#);
+    let codes2 = validate_toml(&priv_call)?;
+    assert!(
+        codes2.contains(&ErrorCode::ErrTypeMismatch),
+        "expected ERR_TYPE_MISMATCH for calling private method externally, got: {codes2:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn interface_signature_return_mismatch_emits_err_return_type_mismatch() -> Result<(), String> {
+    let bad_ret = VALID_OOP_PROJECT.replace(
+        r#"name = "GetSpeed"
+kind = { pou_kind = "method", owner_fb = "DcMotor", access = "public", return_type = { kind = "scalar", ty = { name = "dint" } } }"#,
+        r#"name = "GetSpeed"
+kind = { pou_kind = "method", owner_fb = "DcMotor", access = "public", return_type = { kind = "scalar", ty = { name = "bool" } } }"#,
+    );
+    let codes = validate_toml(&bad_ret)?;
+    assert!(
+        codes.contains(&ErrorCode::ErrReturnTypeMismatch),
+        "expected ERR_RETURN_TYPE_MISMATCH for wrong method return type, got: {codes:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn cyclic_interface_inheritance_emits_err_import_cycle() -> Result<(), String> {
+    let cyclic = r#"
+[project]
+schema_version = "2.0"
+asl_version = "0.1.0"
+requires = ["asl-core@1", "asl-oop@1"]
+name = "CyclicIfaces"
+
+[[boards]]
+id = "plc_c"
+profile = "plc-1200-open-1214"
+authoring_language = "st"
+execution = "plc_scan"
+scan_period_us = 10000
+
+[boards.program]
+imports = ["std.iec.timers"]
+
+[[boards.program.types]]
+kind = "interface"
+id = "n_ia"
+name = "IA"
+extends = ["IB"]
+
+[[boards.program.types]]
+kind = "interface"
+id = "n_ib"
+name = "IB"
+extends = ["IA"]
+"#;
+    let codes = validate_toml(cyclic)?;
+    assert!(
+        codes.contains(&ErrorCode::ErrImportCycle),
+        "expected ERR_IMPORT_CYCLE for cyclic interface extends, got: {codes:?}"
+    );
+    Ok(())
+}

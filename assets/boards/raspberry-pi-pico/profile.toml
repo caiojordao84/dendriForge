@@ -1,0 +1,373 @@
+# Certified Board Profile — Raspberry Pi Pico (RP2040, 125 MHz, 3.3 V)
+# Verified against Raspberry Pi RP2040 Datasheet §4.9 & §5.5.3 (Tables 621-623).
+# Certified for Wave 2 Gate (Phase 9 MicroPython & multi-MCU co-simulation prerequisite).
+
+schema_version = "2.0"
+
+[meta]
+id = "raspberry-pi-pico"
+name = "Raspberry Pi Pico (RP2040)"
+family = "mcu-arm-cortex-m0p"
+ref_designator = "-A"
+standards = ["IEC 61082", "IEC 81346", "IEEE 754"]
+
+[provenance]
+source = "original"
+symbol_ref = "IEC 61082-MCU-BLOCK"
+reviewed_by = "caio"
+reviewed_on = "2026-11-28"
+ml_restricted = false
+
+[cpu]
+int_bits = 32
+clock_hz = 125000000
+source_ref = "Raspberry Pi RP2040 Datasheet §1.1 & §2.15 (125 MHz dual-core ARM Cortex-M0+)"
+
+[execution]
+default_kind = "cooperative"
+indeterminate_reads_as = "previous"
+
+[execution.cost]
+stmt_cycles = 2
+io_read_cycles = 8
+io_write_cycles = 8
+adc_read_cycles = 96
+branch_cycles = 2
+call_cycles = 5
+
+[electrical]
+logic_high_v = 3.3
+logic_low_v = 0.0
+v_ih_v = 2.0
+v_il_v = 0.8
+pin_r_out_ohm = 35.0
+pin_r_in_ohm = 10000000.0
+pin_i_max_a = 0.012
+v_abs_max_v = 3.63
+v_abs_min_v = -0.3
+pullup_ohm = 65000.0
+pulldown_ohm = 65000.0
+source_ref = "Raspberry Pi RP2040 Datasheet §5.5.3 Tables 621-623 (DC Characteristics, IOVDD = 3.3 V)"
+
+[[codecs]]
+id = "rp2040_adc_12bit"
+kind = "span"
+d = 4095
+n_max = 4095
+source_ref = "Raspberry Pi RP2040 Datasheet §4.9 (12-bit SAR ADC, 0..4095 across 0..3.3 V ADC_AVDD)"
+
+[[codecs]]
+id = "mpy_adc_u16"
+kind = "span"
+d = 65535
+n_max = 65535
+source_ref = "MicroPython ports/rp2/machine_adc.c ADC.read_u16() normalized 16-bit span (0..65535)"
+
+[[codecs]]
+id = "mpy_pwm_u16"
+kind = "span"
+d = 65535
+n_max = 65535
+source_ref = "MicroPython ports/rp2/machine_pwm.c PWM.duty_u16() normalized 16-bit duty span (0..65535)"
+
+[[channels]]
+port_id = "GP26"
+codec_id = "rp2040_adc_12bit"
+[channels.range]
+signal = "voltage"
+low = 0.0
+high = 3.3
+
+[[channels]]
+port_id = "GP27"
+codec_id = "rp2040_adc_12bit"
+[channels.range]
+signal = "voltage"
+low = 0.0
+high = 3.3
+
+[[channels]]
+port_id = "GP28"
+codec_id = "rp2040_adc_12bit"
+[channels.range]
+signal = "voltage"
+low = 0.0
+high = 3.3
+
+[[channels]]
+port_id = "GP2"
+codec_id = "mpy_pwm_u16"
+[channels.range]
+signal = "voltage"
+low = 0.0
+high = 3.3
+[channels.pwm]
+mode = "linear"
+period_us = 1000
+source_ref = "Raspberry Pi RP2040 Datasheet §4.5 PWM slice 1A (1 kHz default, 3.3 V push-pull)"
+
+[[channels]]
+port_id = "GP3"
+codec_id = "mpy_pwm_u16"
+[channels.range]
+signal = "voltage"
+low = 0.0
+high = 3.3
+[channels.pwm]
+mode = "linear"
+period_us = 1000
+source_ref = "Raspberry Pi RP2040 Datasheet §4.5 PWM slice 1B (1 kHz default, 3.3 V push-pull)"
+
+[[channels]]
+port_id = "GP6"
+codec_id = "mpy_pwm_u16"
+[channels.range]
+signal = "voltage"
+low = 0.0
+high = 3.3
+[channels.pwm]
+mode = "linear"
+period_us = 1000
+source_ref = "Raspberry Pi RP2040 Datasheet §4.5 PWM slice 3A (1 kHz default, 3.3 V push-pull)"
+
+[[channels]]
+port_id = "GP7"
+codec_id = "mpy_pwm_u16"
+[channels.range]
+signal = "voltage"
+low = 0.0
+high = 3.3
+[channels.pwm]
+mode = "linear"
+period_us = 1000
+source_ref = "Raspberry Pi RP2040 Datasheet §4.5 PWM slice 3B (1 kHz default, 3.3 V push-pull)"
+
+[[channels]]
+port_id = "GP15"
+codec_id = "mpy_pwm_u16"
+[channels.range]
+signal = "voltage"
+low = 0.0
+high = 3.3
+[channels.pwm]
+mode = "linear"
+period_us = 1000
+source_ref = "Raspberry Pi RP2040 Datasheet §4.5 PWM slice 7B (1 kHz default, 3.3 V push-pull)"
+
+[[channels]]
+port_id = "GP25"
+codec_id = "mpy_pwm_u16"
+[channels.range]
+signal = "voltage"
+low = 0.0
+high = 3.3
+[channels.pwm]
+mode = "linear"
+period_us = 1000
+source_ref = "Raspberry Pi RP2040 Datasheet §4.5 PWM slice 4B onboard LED (1 kHz default, 3.3 V)"
+
+[geometry]
+grid_px = 48
+pin_px = 8
+pin_pitch_px = 12
+physical_grid_w = 6.0
+physical_grid_h = 3.0
+schematic_grid_w = 6.0
+schematic_grid_h = 5.0
+
+[svg]
+physical = "physical.svg"
+schematic = "schematic.svg"
+
+[[svg.bindings]]
+target_id = "led-gp25"
+kind = "paint"
+source_signal = "pin:GP25"
+
+[[ports]]
+id = "VBUS"
+label = "VBUS (5V USB)"
+domain = "electrical"
+role = "power"
+capabilities = ["power"]
+nominal_v = 5.0
+v_abs_max_v = 5.5
+
+[[ports]]
+id = "3V3"
+label = "3V3 OUT"
+domain = "electrical"
+role = "power"
+capabilities = ["power"]
+nominal_v = 3.3
+v_abs_max_v = 3.63
+
+[[ports]]
+id = "GND"
+label = "GND"
+domain = "electrical"
+role = "gnd"
+capabilities = ["ground"]
+nominal_v = 0.0
+v_abs_max_v = 3.63
+
+[[ports]]
+id = "GP0"
+label = "GP0 / UART0_TX"
+domain = "electrical"
+role = "comm"
+capabilities = ["digital_in", "digital_out", "pullup", "pulldown", "pwm", "interrupt", "uart_tx"]
+
+[[ports]]
+id = "GP1"
+label = "GP1 / UART0_RX"
+domain = "electrical"
+role = "comm"
+capabilities = ["digital_in", "digital_out", "pullup", "pulldown", "pwm", "interrupt", "uart_rx"]
+
+[[ports]]
+id = "GP2"
+label = "GP2 / PWM1A"
+domain = "electrical"
+role = "pwm"
+capabilities = ["digital_in", "digital_out", "pullup", "pulldown", "pwm", "interrupt"]
+
+[[ports]]
+id = "GP3"
+label = "GP3 / PWM1B"
+domain = "electrical"
+role = "pwm"
+capabilities = ["digital_in", "digital_out", "pullup", "pulldown", "pwm", "interrupt"]
+
+[[ports]]
+id = "GP4"
+label = "GP4 / I2C0_SDA"
+domain = "electrical"
+role = "comm"
+capabilities = ["digital_in", "digital_out", "pullup", "pulldown", "pwm", "interrupt", "i2c_sda"]
+
+[[ports]]
+id = "GP5"
+label = "GP5 / I2C0_SCL"
+domain = "electrical"
+role = "comm"
+capabilities = ["digital_in", "digital_out", "pullup", "pulldown", "pwm", "interrupt", "i2c_scl"]
+
+[[ports]]
+id = "GP6"
+label = "GP6 / PWM3A"
+domain = "electrical"
+role = "pwm"
+capabilities = ["digital_in", "digital_out", "pullup", "pulldown", "pwm", "interrupt"]
+
+[[ports]]
+id = "GP7"
+label = "GP7 / PWM3B"
+domain = "electrical"
+role = "pwm"
+capabilities = ["digital_in", "digital_out", "pullup", "pulldown", "pwm", "interrupt"]
+
+[[ports]]
+id = "GP8"
+label = "GP8"
+domain = "electrical"
+role = "digital"
+capabilities = ["digital_in", "digital_out", "pullup", "pulldown", "pwm", "interrupt"]
+
+[[ports]]
+id = "GP9"
+label = "GP9"
+domain = "electrical"
+role = "digital"
+capabilities = ["digital_in", "digital_out", "pullup", "pulldown", "pwm", "interrupt"]
+
+[[ports]]
+id = "GP10"
+label = "GP10"
+domain = "electrical"
+role = "digital"
+capabilities = ["digital_in", "digital_out", "pullup", "pulldown", "pwm", "interrupt"]
+
+[[ports]]
+id = "GP11"
+label = "GP11"
+domain = "electrical"
+role = "digital"
+capabilities = ["digital_in", "digital_out", "pullup", "pulldown", "pwm", "interrupt"]
+
+[[ports]]
+id = "GP12"
+label = "GP12"
+domain = "electrical"
+role = "digital"
+capabilities = ["digital_in", "digital_out", "pullup", "pulldown", "pwm", "interrupt"]
+
+[[ports]]
+id = "GP15"
+label = "GP15 / PWM7B"
+domain = "electrical"
+role = "pwm"
+capabilities = ["digital_in", "digital_out", "pullup", "pulldown", "pwm", "interrupt"]
+
+[[ports]]
+id = "GP16"
+label = "GP16 / SPI0_RX"
+domain = "electrical"
+role = "comm"
+capabilities = ["digital_in", "digital_out", "pullup", "pulldown", "pwm", "interrupt", "spi_miso"]
+
+[[ports]]
+id = "GP17"
+label = "GP17 / SPI0_CS"
+domain = "electrical"
+role = "comm"
+capabilities = ["digital_in", "digital_out", "pullup", "pulldown", "pwm", "interrupt", "spi_cs"]
+
+[[ports]]
+id = "GP18"
+label = "GP18 / SPI0_SCK"
+domain = "electrical"
+role = "comm"
+capabilities = ["digital_in", "digital_out", "pullup", "pulldown", "pwm", "interrupt", "spi_sck"]
+
+[[ports]]
+id = "GP19"
+label = "GP19 / SPI0_TX"
+domain = "electrical"
+role = "comm"
+capabilities = ["digital_in", "digital_out", "pullup", "pulldown", "pwm", "interrupt", "spi_mosi"]
+
+[[ports]]
+id = "GP22"
+label = "GP22"
+domain = "electrical"
+role = "digital"
+capabilities = ["digital_in", "digital_out", "pullup", "pulldown", "pwm", "interrupt"]
+
+[[ports]]
+id = "GP25"
+label = "GP25 / LED"
+domain = "electrical"
+role = "digital"
+capabilities = ["digital_in", "digital_out", "pullup", "pulldown", "pwm", "interrupt"]
+
+[[ports]]
+id = "GP26"
+label = "GP26 / ADC0"
+domain = "electrical"
+role = "analog"
+capabilities = ["digital_in", "digital_out", "pullup", "pulldown", "analog_in", "pwm", "interrupt"]
+
+[[ports]]
+id = "GP27"
+label = "GP27 / ADC1"
+domain = "electrical"
+role = "analog"
+capabilities = ["digital_in", "digital_out", "pullup", "pulldown", "analog_in", "pwm", "interrupt"]
+
+[[ports]]
+id = "GP28"
+label = "GP28 / ADC2"
+domain = "electrical"
+role = "analog"
+capabilities = ["digital_in", "digital_out", "pullup", "pulldown", "analog_in", "pwm", "interrupt"]

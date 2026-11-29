@@ -46,13 +46,17 @@ impl CliLanguage {
     }
 }
 
-/// Certified Wave 1 board profile selector for CLI frontend operations.
+/// Certified Wave 1 + Wave 2 board profile selector for CLI frontend operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum CliBoardProfile {
     #[value(name = "arduino-uno-r3")]
     ArduinoUnoR3,
     #[value(name = "plc-1200-open-1214")]
     Plc1200Open1214,
+    #[value(name = "esp32-devkitc-v4")]
+    Esp32DevkitcV4,
+    #[value(name = "raspberry-pi-pico")]
+    RaspberryPiPico,
 }
 
 /// IEC 61131-3 ST comment dialect selector (`DEF-006`).
@@ -122,6 +126,8 @@ pub fn build_board_context(
     let mut ctx = match board_profile {
         CliBoardProfile::ArduinoUnoR3 => BoardContext::arduino_uno_r3("cli_uno"),
         CliBoardProfile::Plc1200Open1214 => BoardContext::plc_1200_open_1214("cli_plc"),
+        CliBoardProfile::Esp32DevkitcV4 => BoardContext::esp32_devkitc_v4("cli_esp32"),
+        CliBoardProfile::RaspberryPiPico => BoardContext::raspberry_pi_pico("cli_pico"),
     };
     ctx.st_dialect = st_dialect.to_dialect();
     ctx.allow_foreign_export = allow_foreign_export;

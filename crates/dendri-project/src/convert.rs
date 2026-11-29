@@ -277,6 +277,30 @@ fn set_type_decl_span(st: Spanned<TypeDecl>) -> TypeDecl {
             variants,
             span: sp,
         },
+        TypeDecl::Interface {
+            id,
+            name,
+            extends,
+            methods,
+            ..
+        } => TypeDecl::Interface {
+            id,
+            name,
+            extends,
+            methods,
+            span: sp,
+        },
+        TypeDecl::Implements {
+            id,
+            fb_name,
+            interfaces,
+            ..
+        } => TypeDecl::Implements {
+            id,
+            fb_name,
+            interfaces,
+            span: sp,
+        },
         TypeDecl::Foreign {
             id,
             name,
@@ -444,6 +468,31 @@ fn raw_to_stmt(raw: RawStmt, span: Span, file_id: Option<FileId>) -> Result<Stmt
                 id,
                 StmtKind::Call {
                     callee,
+                    args: parsed_args,
+                },
+                span,
+            ))
+        }
+        RawStmt::MethodCall {
+            id,
+            receiver,
+            method,
+            args,
+        } => {
+            let mut parsed_args = Vec::with_capacity(args.len());
+            for arg in args {
+                let value = parse_plain_expr(&arg.value, file_id, span)?;
+                parsed_args.push(CallArg {
+                    name: arg.name,
+                    value,
+                    span,
+                });
+            }
+            Ok(Stmt::new(
+                id,
+                StmtKind::MethodCall {
+                    receiver: parse_plain_lvalue(&receiver, file_id, span)?,
+                    method,
                     args: parsed_args,
                 },
                 span,
@@ -992,6 +1041,22 @@ fn stmt_to_out(stmt: &Stmt) -> OutStmt {
                 .map(|(n, e)| RawNamedExpr {
                     name: n.clone(),
                     value: print_expr(e),
+                })
+                .collect(),
+        },
+        StmtKind::MethodCall {
+            receiver,
+            method,
+            args,
+        } => OutStmt::MethodCall {
+            id: stmt.id.clone(),
+            receiver: print_lvalue(receiver),
+            method: method.clone(),
+            args: args
+                .iter()
+                .map(|a| RawCallArg {
+                    name: a.name.clone(),
+                    value: print_expr(&a.value),
                 })
                 .collect(),
         },

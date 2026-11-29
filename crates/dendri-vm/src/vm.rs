@@ -1,5 +1,6 @@
 //! Cooperative multi-board & PLC-scan virtual machine executor (`02` §2).
 
+use crate::fb::FbState;
 use crate::io::{AnalogReading, BoardIoInterface, ElectricalDigitalLevel};
 use crate::lower::{CompiledBoard, CompiledSfcChart, Instr, compile_board};
 use crate::value::{Value, eval_binary, eval_stdlib_math, eval_unary};
@@ -7,7 +8,7 @@ use crate::{IndeterminatePolicy, RuntimeError, TraceEvent, TraceEventKind, Trace
 use dendri_ast::{
     ASL_ANALOG_FULL_SCALE, ActionQualifier, Assumption, AssumptionPolicy, BinaryOp, Board, CallArg,
     CasePattern, Codec, CodecKind, Expr, ExprKind, FbKind, HardwareKind, InterruptEdge, LValue,
-    LadderCoilKind, LadderCompareOp, LadderContactKind, Literal, NodeId, TypeRef,
+    LadderCoilKind, LadderCompareOp, LadderContactKind, Literal, NodeId, ParamDirection, TypeRef,
 };
 use dendri_span::ErrorCode;
 use std::collections::{BTreeMap, BTreeSet};
@@ -27,6 +28,9 @@ pub enum StepOutcome {
     IoOutputChanged { now_us: u64 },
 }
 
+/// Bound call arguments plus `(callee_local_name, caller_lvalue)` writebacks for `IN_OUT`/`OUT`.
+type BoundCallArgs = (BTreeMap<String, Value>, Vec<(String, LValue)>);
+
 /// Active call-stack frame preserving exact lexical scoping and cooperative PC cursor.
 #[derive(Debug, Clone)]
 struct ExecFrame {
@@ -34,6 +38,9 @@ struct ExecFrame {
     pc: usize,
     locals: BTreeMap<String, Value>,
     rails: Vec<bool>,
+    /// `(callee_local_name, caller_target_lvalue)` written back when this frame returns
+    /// (used for `THIS` in FB methods and `IN_OUT` / `OUT` parameters).
+    writebacks: Vec<(String, LValue)>,
 }
 
 /// Runtime state for one in-memory lowered GRAFCET/SFC chart (`04` §5.2).
@@ -546,7 +553,17 @@ impl BoardVm {
     fn push_frame(
         &mut self,
         pou_idx: usize,
+        initial_locals: BTreeMap<String, Value>,
+        io: &mut dyn BoardIoInterface,
+    ) -> Result<(), RuntimeError> {
+        self.push_frame_with_writebacks(pou_idx, initial_locals, Vec::new(), io)
+    }
+
+    fn push_frame_with_writebacks(
+        &mut self,
+        pou_idx: usize,
         mut initial_locals: BTreeMap<String, Value>,
+        writebacks: Vec<(String, LValue)>,
         io: &mut dyn BoardIoInterface,
     ) -> Result<(), RuntimeError> {
         let Some(pou) = self.compiled.pous.get(pou_idx) else {
@@ -574,6 +591,7 @@ impl BoardVm {
             pc: 0,
             locals: initial_locals,
             rails: vec![false; rail_len],
+            writebacks,
         });
         for local in &locals_meta {
             if let Some(init_expr) = &local.initial {
@@ -609,6 +627,21 @@ impl BoardVm {
         Ok(())
     }
 
+    fn pop_frame_with_writebacks(
+        &mut self,
+        io: &mut dyn BoardIoInterface,
+    ) -> Result<(), RuntimeError> {
+        let Some(mut finished) = self.stack.pop() else {
+            return Ok(());
+        };
+        for (local_name, target_lv) in finished.writebacks {
+            if let Some(val) = finished.locals.remove(&local_name) {
+                self.write_lvalue(&target_lv, val, io)?;
+            }
+        }
+        Ok(())
+    }
+
     fn charge_step(&mut self, cycles: u64) -> Result<(), RuntimeError> {
         if self.budget_remaining == 0 {
             return Err(RuntimeError::ScanBudgetExceeded {
@@ -637,7 +670,7 @@ impl BoardVm {
                 .cloned();
 
             let Some(instr) = instr_opt else {
-                self.stack.pop();
+                self.pop_frame_with_writebacks(io)?;
                 continue;
             };
 
@@ -687,8 +720,8 @@ impl BoardVm {
                         .get(target_pou_idx)
                         .map(|p| p.params.clone())
                         .unwrap_or_default();
-                    let bound = self.bind_call_args(&params, args, io, 0)?;
-                    self.push_frame(target_pou_idx, bound, io)?;
+                    let (bound, writebacks) = self.bind_call_args(&params, args, io, 0)?;
+                    self.push_frame_with_writebacks(target_pou_idx, bound, writebacks, io)?;
                 } else if callee == "WAIT_TIME" {
                     let ms = args.first().ok_or_else(|| {
                         RuntimeError::TypeError("WAIT_TIME expects ms".to_owned())
@@ -724,6 +757,39 @@ impl BoardVm {
                 } else {
                     let _ = self.eval_builtin_call(callee, args, io, 0)?;
                 }
+            }
+            Instr::MethodCallStmt {
+                receiver,
+                method,
+                args,
+            } => {
+                self.charge_step(self.config.cost.call_cycles)?;
+                let recv_val = self.read_lvalue(receiver, io)?;
+                let Value::Fb(FbState::User { name, .. }) = &recv_val else {
+                    return Err(RuntimeError::TypeError(format!(
+                        "receiver of `.{method}(...)` is not a user Function Block instance"
+                    )));
+                };
+                let fb_name = name.clone();
+                let Some(&method_pou_idx) = self
+                    .compiled
+                    .fb_methods
+                    .get(&(fb_name.clone(), method.clone()))
+                else {
+                    return Err(RuntimeError::UnresolvedFunction(format!(
+                        "{fb_name}.{method}"
+                    )));
+                };
+                let params = self
+                    .compiled
+                    .pous
+                    .get(method_pou_idx)
+                    .map(|p| p.params.clone())
+                    .unwrap_or_default();
+                let (mut bound, mut writebacks) = self.bind_call_args(&params, args, io, 0)?;
+                bound.insert("THIS".to_owned(), recv_val);
+                writebacks.push(("THIS".to_owned(), receiver.clone()));
+                self.push_frame_with_writebacks(method_pou_idx, bound, writebacks, io)?;
             }
             Instr::FbInvoke { instance, inputs } => {
                 self.charge_step(self.config.cost.call_cycles)?;
@@ -847,7 +913,7 @@ impl BoardVm {
                 if let Some(expr) = value {
                     let _ = self.eval_expr(expr, io, 0)?;
                 }
-                self.stack.pop();
+                self.pop_frame_with_writebacks(io)?;
             }
             Instr::Wait { duration } => {
                 self.charge_step(self.config.cost.stmt_cycles)?;
@@ -1519,6 +1585,11 @@ impl BoardVm {
                 }
             }
             ExprKind::Call { callee, args } => self.eval_call_sync(callee, args, io, expr_depth),
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } => self.eval_method_call_sync(receiver, method, args, io, expr_depth),
             ExprKind::Unary { op, operand } => {
                 let v = self.eval_expr(operand, io, expr_depth)?;
                 eval_unary(*op, v, self.config.overflow)
@@ -1640,45 +1711,100 @@ impl BoardVm {
                 .get(pou_idx)
                 .cloned()
                 .ok_or_else(|| RuntimeError::UnresolvedFunction(callee.to_owned()))?;
-            let bound = self.bind_call_args(&pou.params, args, io, expr_depth.saturating_add(1))?;
-            self.push_frame(pou_idx, bound, io)?;
+            let (bound, writebacks) =
+                self.bind_call_args(&pou.params, args, io, expr_depth.saturating_add(1))?;
+            self.push_frame_with_writebacks(pou_idx, bound, writebacks, io)?;
 
-            let mut ret_val = Value::Void;
-            let base_depth = self.stack.len();
-            while self.stack.len() >= base_depth {
-                let Some(top) = self.stack.last() else {
-                    break;
-                };
-                let cur_pou = top.pou_idx;
-                let pc = top.pc;
-                let instr_opt = self
-                    .compiled
-                    .pous
-                    .get(cur_pou)
-                    .and_then(|p| p.instrs.get(pc))
-                    .cloned();
-                let Some(instr) = instr_opt else {
-                    self.stack.pop();
-                    continue;
-                };
-                if let Some(f) = self.stack.last_mut() {
-                    f.pc = pc.saturating_add(1);
-                }
-                if let Instr::Return { value } = &instr {
-                    self.charge_step(self.config.cost.branch_cycles)?;
-                    ret_val = match value {
-                        Some(expr) => self.eval_expr(expr, io, expr_depth.saturating_add(1))?,
-                        None => Value::Void,
-                    };
-                    self.stack.pop();
-                } else {
-                    let _ = self.exec_instr(&instr, io)?;
-                }
-            }
-            return Ok(ret_val);
+            return self.run_sync_frame_until_return(io, expr_depth);
         }
 
         self.eval_builtin_call(callee, args, io, expr_depth)
+    }
+
+    fn eval_method_call_sync(
+        &mut self,
+        receiver: &Expr,
+        method: &str,
+        args: &[CallArg],
+        io: &mut dyn BoardIoInterface,
+        expr_depth: usize,
+    ) -> Result<Value, RuntimeError> {
+        self.charge_step(self.config.cost.call_cycles)?;
+        let recv_val = self.eval_expr(receiver, io, expr_depth)?;
+        let Value::Fb(FbState::User { name, .. }) = &recv_val else {
+            return Err(RuntimeError::TypeError(format!(
+                "receiver of `.{method}(...)` is not a user Function Block instance"
+            )));
+        };
+        let fb_name = name.clone();
+        let qualified = format!("{fb_name}.{method}");
+        let Some(&method_pou_idx) = self.compiled.fb_methods.get(&(fb_name, method.to_owned()))
+        else {
+            return Err(RuntimeError::UnresolvedFunction(qualified));
+        };
+        if self.stack.len().saturating_add(expr_depth) >= self.config.max_call_depth {
+            return Err(RuntimeError::StackOverflow {
+                callee: qualified,
+                limit: self.config.max_call_depth,
+            });
+        }
+        let params = self
+            .compiled
+            .pous
+            .get(method_pou_idx)
+            .map(|p| p.params.clone())
+            .unwrap_or_default();
+        let (mut bound, mut writebacks) =
+            self.bind_call_args(&params, args, io, expr_depth.saturating_add(1))?;
+        bound.insert("THIS".to_owned(), recv_val);
+        if let Some(recv_lv) = expr_to_lvalue(receiver) {
+            writebacks.push(("THIS".to_owned(), recv_lv));
+        }
+        self.push_frame_with_writebacks(method_pou_idx, bound, writebacks, io)?;
+        self.run_sync_frame_until_return(io, expr_depth)
+    }
+
+    fn run_sync_frame_until_return(
+        &mut self,
+        io: &mut dyn BoardIoInterface,
+        expr_depth: usize,
+    ) -> Result<Value, RuntimeError> {
+        let mut ret_val = Value::Void;
+        let base_depth = self.stack.len();
+        while self.stack.len() >= base_depth {
+            let Some(top) = self.stack.last() else {
+                break;
+            };
+            let cur_pou = top.pou_idx;
+            let pc = top.pc;
+            let instr_opt = self
+                .compiled
+                .pous
+                .get(cur_pou)
+                .and_then(|p| p.instrs.get(pc))
+                .cloned();
+            let Some(instr) = instr_opt else {
+                self.pop_frame_with_writebacks(io)?;
+                continue;
+            };
+            if let Some(f) = self.stack.last_mut() {
+                f.pc = pc.saturating_add(1);
+            }
+            if let Instr::Return { value } = &instr {
+                self.charge_step(self.config.cost.branch_cycles)?;
+                let evaluated = match value {
+                    Some(expr) => self.eval_expr(expr, io, expr_depth.saturating_add(1))?,
+                    None => Value::Void,
+                };
+                if self.stack.len() == base_depth {
+                    ret_val = evaluated;
+                }
+                self.pop_frame_with_writebacks(io)?;
+            } else {
+                let _ = self.exec_instr(&instr, io)?;
+            }
+        }
+        Ok(ret_val)
     }
 
     fn eval_builtin_call(
@@ -2042,18 +2168,29 @@ impl BoardVm {
         args: &[CallArg],
         io: &mut dyn BoardIoInterface,
         expr_depth: usize,
-    ) -> Result<BTreeMap<String, Value>, RuntimeError> {
+    ) -> Result<BoundCallArgs, RuntimeError> {
         let mut bound = BTreeMap::new();
+        let mut writebacks = Vec::new();
         for (idx, arg) in args.iter().enumerate() {
             let val = self.eval_expr(&arg.value, io, expr_depth)?;
-            if let Some(name) = &arg.name {
-                bound.insert(name.clone(), val);
-            } else if let Some(param) = params.get(idx) {
+            let matched_param = if let Some(name) = &arg.name {
+                params.iter().find(|p| &p.name == name)
+            } else {
+                params.get(idx)
+            };
+            if let Some(param) = matched_param {
                 let (coerced, _) = val.coerce_to_type(&param.ty)?;
                 bound.insert(param.name.clone(), coerced);
+                if matches!(param.direction, ParamDirection::InOut | ParamDirection::Out)
+                    && let Some(target_lv) = expr_to_lvalue(&arg.value)
+                {
+                    writebacks.push((param.name.clone(), target_lv));
+                }
+            } else if let Some(name) = &arg.name {
+                bound.insert(name.clone(), val);
             }
         }
-        Ok(bound)
+        Ok((bound, writebacks))
     }
 
     fn resolve_pin_arg(&self, expr: &Expr) -> Result<String, RuntimeError> {
@@ -2077,11 +2214,16 @@ impl BoardVm {
         name: &str,
         io: &dyn BoardIoInterface,
     ) -> Result<Value, RuntimeError> {
-        // Strict lexical lookup: top local frame shadows globals cleanly (`02` §2.3)!
-        if let Some(frame) = self.stack.last()
-            && let Some(val) = frame.locals.get(name)
-        {
-            return Ok(val.clone());
+        // Strict lexical lookup: top local frame -> `THIS` FB fields -> globals -> hardware (`02` §2.3)!
+        if let Some(frame) = self.stack.last() {
+            if let Some(val) = frame.locals.get(name) {
+                return Ok(val.clone());
+            }
+            if let Some(Value::Fb(FbState::User { fields, .. })) = frame.locals.get("THIS")
+                && let Some(val) = fields.get(name)
+            {
+                return Ok(val.clone());
+            }
         }
         if let Some(val) = self.globals.get(name) {
             return Ok(val.clone());
@@ -2178,10 +2320,15 @@ impl BoardVm {
     }
 
     fn read_var(&self, name: &str) -> Result<&Value, RuntimeError> {
-        if let Some(frame) = self.stack.last()
-            && let Some(v) = frame.locals.get(name)
-        {
-            return Ok(v);
+        if let Some(frame) = self.stack.last() {
+            if let Some(v) = frame.locals.get(name) {
+                return Ok(v);
+            }
+            if let Some(Value::Fb(FbState::User { fields, .. })) = frame.locals.get("THIS")
+                && let Some(v) = fields.get(name)
+            {
+                return Ok(v);
+            }
         }
         self.globals
             .get(name)
@@ -2189,11 +2336,17 @@ impl BoardVm {
     }
 
     fn write_var(&mut self, name: &str, val: Value) -> Result<(), RuntimeError> {
-        if let Some(frame) = self.stack.last_mut()
-            && frame.locals.contains_key(name)
-        {
-            frame.locals.insert(name.to_owned(), val);
-            return Ok(());
+        if let Some(frame) = self.stack.last_mut() {
+            if frame.locals.contains_key(name) {
+                frame.locals.insert(name.to_owned(), val);
+                return Ok(());
+            }
+            if let Some(Value::Fb(FbState::User { fields, .. })) = frame.locals.get_mut("THIS")
+                && fields.contains_key(name)
+            {
+                fields.insert(name.to_owned(), val);
+                return Ok(());
+            }
         }
         if self.globals.contains_key(name) {
             self.globals.insert(name.to_owned(), val);
@@ -2249,13 +2402,20 @@ impl BoardVm {
         io: &mut dyn BoardIoInterface,
     ) -> Result<(), RuntimeError> {
         if let LValue::Var { name, .. } = lv {
-            // Check local first (lexical shadowing!), then globals, then writable hardware tag (Ladder/SFC coil)
-            if let Some(frame) = self.stack.last_mut()
-                && let Some(existing) = frame.locals.get(name)
-            {
-                let coerced = coerce_like_existing(existing, val)?;
-                frame.locals.insert(name.clone(), coerced);
-                return Ok(());
+            // Check local first (lexical shadowing!), then `THIS` FB fields, then globals, then writable hardware tag
+            if let Some(frame) = self.stack.last_mut() {
+                if let Some(existing) = frame.locals.get(name) {
+                    let coerced = coerce_like_existing(existing, val)?;
+                    frame.locals.insert(name.clone(), coerced);
+                    return Ok(());
+                }
+                if let Some(Value::Fb(FbState::User { fields, .. })) = frame.locals.get_mut("THIS")
+                    && let Some(existing) = fields.get(name)
+                {
+                    let coerced = coerce_like_existing(existing, val)?;
+                    fields.insert(name.clone(), coerced);
+                    return Ok(());
+                }
             }
             if let Some(existing) = self.globals.get(name) {
                 let coerced = coerce_like_existing(existing, val)?;
@@ -2306,10 +2466,27 @@ impl BoardVm {
             .stack
             .last()
             .is_some_and(|f| f.locals.contains_key(&root_name));
+        let in_this_field = !in_local
+            && self.stack.last().is_some_and(|f| {
+                matches!(
+                    f.locals.get("THIS"),
+                    Some(Value::Fb(FbState::User { fields, .. })) if fields.contains_key(&root_name)
+                )
+            });
         let root_mut = if in_local {
             self.stack
                 .last_mut()
                 .and_then(|f| f.locals.get_mut(&root_name))
+                .ok_or_else(|| RuntimeError::UndeclaredSymbol(root_name.clone()))?
+        } else if in_this_field {
+            let Some(frame) = self.stack.last_mut() else {
+                return Err(RuntimeError::UndeclaredSymbol(root_name));
+            };
+            let Some(Value::Fb(FbState::User { fields, .. })) = frame.locals.get_mut("THIS") else {
+                return Err(RuntimeError::UndeclaredSymbol(root_name));
+            };
+            fields
+                .get_mut(&root_name)
                 .ok_or_else(|| RuntimeError::UndeclaredSymbol(root_name.clone()))?
         } else {
             self.globals
@@ -2467,6 +2644,31 @@ impl BoardVm {
     }
 }
 
+fn expr_to_lvalue(expr: &Expr) -> Option<LValue> {
+    match &expr.kind {
+        ExprKind::Ident(name) => Some(LValue::Var {
+            name: name.clone(),
+            span: expr.span,
+        }),
+        ExprKind::Index { base, index } => Some(LValue::Index {
+            base: Box::new(expr_to_lvalue(base)?),
+            index: index.clone(),
+            span: expr.span,
+        }),
+        ExprKind::Field { base, field } => Some(LValue::Field {
+            base: Box::new(expr_to_lvalue(base)?),
+            field: field.clone(),
+            span: expr.span,
+        }),
+        ExprKind::Literal(_)
+        | ExprKind::Call { .. }
+        | ExprKind::MethodCall { .. }
+        | ExprKind::Unary { .. }
+        | ExprKind::Binary { .. }
+        | ExprKind::Foreign { .. } => None,
+    }
+}
+
 enum LValueStep {
     Index(i128),
     Field(String),
@@ -2490,6 +2692,11 @@ fn apply_lvalue_write(
             }
             (Value::Struct(map), LValueStep::Field(f)) => {
                 cur = map
+                    .get_mut(f)
+                    .ok_or_else(|| RuntimeError::UnknownField(f.clone()))?;
+            }
+            (Value::Fb(FbState::User { fields, .. }), LValueStep::Field(f)) => {
+                cur = fields
                     .get_mut(f)
                     .ok_or_else(|| RuntimeError::UnknownField(f.clone()))?;
             }

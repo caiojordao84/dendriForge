@@ -447,7 +447,10 @@ pub fn collect_foreign_sites(program: &BoardProgram) -> Vec<ForeignSite<'_>> {
 fn collect_from_types<'a>(types: &'a [TypeDecl], out: &mut Vec<ForeignSite<'a>>) {
     for td in types {
         match td {
-            TypeDecl::Struct { .. } | TypeDecl::Enum { .. } => {}
+            TypeDecl::Struct { .. }
+            | TypeDecl::Enum { .. }
+            | TypeDecl::Interface { .. }
+            | TypeDecl::Implements { .. } => {}
             TypeDecl::Foreign {
                 id,
                 name: _,
@@ -572,6 +575,16 @@ fn collect_from_stmts<'a>(stmts: &'a [Stmt], out: &mut Vec<ForeignSite<'a>>) {
                 collect_from_expr(value, Some(&stmt.id), out);
             }
             StmtKind::Call { callee: _, args } => {
+                for arg in args {
+                    collect_from_expr(&arg.value, Some(&stmt.id), out);
+                }
+            }
+            StmtKind::MethodCall {
+                receiver,
+                method: _,
+                args,
+            } => {
+                collect_from_lvalue(receiver, Some(&stmt.id), out);
                 for arg in args {
                     collect_from_expr(&arg.value, Some(&stmt.id), out);
                 }
@@ -706,6 +719,16 @@ fn collect_from_expr<'a>(
             collect_from_expr(base, enclosing_node, out);
         }
         ExprKind::Call { callee: _, args } => {
+            for arg in args {
+                collect_from_expr(&arg.value, enclosing_node, out);
+            }
+        }
+        ExprKind::MethodCall {
+            receiver,
+            method: _,
+            args,
+        } => {
+            collect_from_expr(receiver, enclosing_node, out);
             for arg in args {
                 collect_from_expr(&arg.value, enclosing_node, out);
             }

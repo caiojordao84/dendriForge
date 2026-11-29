@@ -429,7 +429,7 @@ fn validate_stmts(
                 check_lvalue_write(target, false, false, scope, board_id, diags);
                 let _ = infer_expr_type(value, scope, board_id, diags);
             }
-            StmtKind::Call { callee: _, args } => {
+            StmtKind::Call { callee: _, args } | StmtKind::MethodCall { args, .. } => {
                 for a in args {
                     let _ = infer_expr_type(&a.value, scope, board_id, diags);
                 }
@@ -721,6 +721,13 @@ fn infer_expr_type(
             }
             None
         }
+        ExprKind::MethodCall { receiver, args, .. } => {
+            let _ = infer_expr_type(receiver, scope, board_id, diags);
+            for a in args {
+                let _ = infer_expr_type(&a.value, scope, board_id, diags);
+            }
+            None
+        }
         ExprKind::Unary { op, operand } => {
             let inner = infer_expr_type(operand, scope, board_id, diags);
             match op {
@@ -845,6 +852,8 @@ fn collect_program_node_ids(
         match t {
             TypeDecl::Struct { id, span, .. }
             | TypeDecl::Enum { id, span, .. }
+            | TypeDecl::Interface { id, span, .. }
+            | TypeDecl::Implements { id, span, .. }
             | TypeDecl::Foreign { id, span, .. } => record(id, *span),
         }
     }
@@ -857,6 +866,8 @@ fn collect_program_node_ids(
             match t {
                 TypeDecl::Struct { id, span, .. }
                 | TypeDecl::Enum { id, span, .. }
+                | TypeDecl::Interface { id, span, .. }
+                | TypeDecl::Implements { id, span, .. }
                 | TypeDecl::Foreign { id, span, .. } => record(id, *span),
             }
         }
@@ -944,6 +955,7 @@ fn collect_stmt_node_ids(stmts: &[Stmt], record: &mut impl FnMut(&NodeId, Span))
             }
             StmtKind::Assign { .. }
             | StmtKind::Call { .. }
+            | StmtKind::MethodCall { .. }
             | StmtKind::FbInvoke { .. }
             | StmtKind::Break
             | StmtKind::Continue

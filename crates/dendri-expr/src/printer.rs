@@ -86,6 +86,34 @@ fn write_expr(expr: &Expr, parent_prec: u8, out: &mut String) {
             }
             out.push(')');
         }
+        ExprKind::MethodCall {
+            receiver,
+            method,
+            args,
+        } => {
+            let wrap_recv = expr_prec(&receiver.kind) < 110;
+            if wrap_recv {
+                out.push('(');
+            }
+            write_expr(receiver, 0, out);
+            if wrap_recv {
+                out.push(')');
+            }
+            out.push('.');
+            out.push_str(method);
+            out.push('(');
+            for (idx, arg) in args.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                if let Some(name) = &arg.name {
+                    out.push_str(name);
+                    out.push_str(" := ");
+                }
+                write_expr(&arg.value, 0, out);
+            }
+            out.push(')');
+        }
         ExprKind::Unary { op, operand } => {
             match op {
                 UnaryOp::Neg => out.push('-'),
@@ -225,7 +253,7 @@ const fn expr_prec(kind: &ExprKind) -> u8 {
         | ExprKind::Ident(_)
         | ExprKind::Call { .. }
         | ExprKind::Foreign { .. } => 120,
-        ExprKind::Index { .. } | ExprKind::Field { .. } => 110,
+        ExprKind::Index { .. } | ExprKind::Field { .. } | ExprKind::MethodCall { .. } => 110,
         ExprKind::Unary { .. } => 100,
         ExprKind::Binary { op, .. } => binary_prec(*op),
     }

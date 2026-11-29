@@ -222,13 +222,16 @@ impl MemoryProfileCatalog {
         self.components.insert(comp.id.clone(), comp);
     }
 
-    /// Builds the reference catalog matching the Phase 4 Core Kit (`arduino-uno-r3`,
-    /// `plc-1200-open-1214`, core components, plus `lcd-16x2` display charset).
+    /// Builds the reference catalog matching the certified board & component kit
+    /// (`arduino-uno-r3`, `plc-1200-open-1214`, `esp32-devkitc-v4`, `raspberry-pi-pico`,
+    /// core components, plus `lcd-16x2` display charset).
     #[must_use]
     pub fn builtin_reference() -> Self {
         let mut cat = Self::new();
         cat.insert_board(arduino_uno_r3_meta());
         cat.insert_board(plc_1200_open_1214_meta());
+        cat.insert_board(esp32_devkitc_v4_meta());
+        cat.insert_board(raspberry_pi_pico_meta());
         cat.insert_component(passive_2pin("led", "A", "K", 0.0, 30.0));
         cat.insert_component(passive_2pin("resistor", "1", "2", 0.0, 250.0));
         cat.insert_component(passive_2pin("maker-tactile-4pin", "1", "2", 0.0, 30.0));
@@ -478,6 +481,207 @@ fn plc_1200_open_1214_meta() -> BoardProfileMeta {
         ports,
         codecs,
         channel_bands,
+    }
+}
+
+fn esp32_devkitc_v4_meta() -> BoardProfileMeta {
+    let mut ports = BTreeMap::new();
+    for (pwr, nom, abs_max) in [("3V3", 3.3, 3.6), ("5V", 5.0, 5.5), ("GND", 0.0, 3.6)] {
+        ports.insert(
+            pwr.to_owned(),
+            PortMeta {
+                digital_in: false,
+                digital_out: false,
+                pullup: false,
+                pulldown: false,
+                analog_in: false,
+                analog_out: false,
+                pwm: false,
+                bus: false,
+                nominal_v: nom,
+                v_abs_max_v: abs_max,
+            },
+        );
+    }
+    // Input-only ADC1 GPIOs (no digital output, no internal pull-up/pull-down per ESP32 Datasheet §2.2)
+    for pin in ["GPIO36", "GPIO39", "GPIO34", "GPIO35"] {
+        ports.insert(
+            pin.to_owned(),
+            PortMeta {
+                digital_in: true,
+                digital_out: false,
+                pullup: false,
+                pulldown: false,
+                analog_in: true,
+                analog_out: false,
+                pwm: false,
+                bus: false,
+                nominal_v: 3.3,
+                v_abs_max_v: 3.6,
+            },
+        );
+    }
+    // Bidirectional GPIOs with internal pull-up & pull-down and LEDC PWM
+    for pin in [
+        "GPIO2", "GPIO4", "GPIO5", "GPIO12", "GPIO13", "GPIO14", "GPIO15", "GPIO16", "GPIO17",
+        "GPIO18", "GPIO19", "GPIO21", "GPIO22", "GPIO23", "GPIO25", "GPIO26", "GPIO27", "GPIO32",
+        "GPIO33",
+    ] {
+        let analog_in = matches!(pin, "GPIO32" | "GPIO33");
+        let analog_out = matches!(pin, "GPIO25" | "GPIO26");
+        let bus = matches!(
+            pin,
+            "GPIO5" | "GPIO16" | "GPIO17" | "GPIO18" | "GPIO19" | "GPIO21" | "GPIO22" | "GPIO23"
+        );
+        ports.insert(
+            pin.to_owned(),
+            PortMeta {
+                digital_in: true,
+                digital_out: true,
+                pullup: true,
+                pulldown: true,
+                analog_in,
+                analog_out,
+                pwm: true,
+                bus,
+                nominal_v: 3.3,
+                v_abs_max_v: 3.6,
+            },
+        );
+    }
+    let mut codecs = BTreeMap::new();
+    for (id, d, n_max, src) in [
+        (
+            "esp32_adc1_12bit",
+            4_095u64,
+            4_095u64,
+            "Espressif ESP32 TRM §29.3 (12-bit SAR ADC1)",
+        ),
+        (
+            "mpy_adc_u16",
+            65_535,
+            65_535,
+            "MicroPython machine.ADC.read_u16() normalized 16-bit span",
+        ),
+        (
+            "esp32_dac_8bit",
+            255,
+            255,
+            "Espressif ESP32 TRM §29.5 (8-bit DAC1/DAC2)",
+        ),
+        (
+            "esp32_ledc_10bit",
+            1_023,
+            1_023,
+            "Espressif ESP32 TRM §14 (LEDC 10-bit PWM)",
+        ),
+        (
+            "mpy_pwm_u16",
+            65_535,
+            65_535,
+            "MicroPython machine.PWM.duty_u16() normalized 16-bit span",
+        ),
+    ] {
+        codecs.insert(
+            id.to_owned(),
+            Codec {
+                id: id.to_owned(),
+                kind: CodecKind::Span,
+                d,
+                n_max,
+                source_ref: Some(src.to_owned()),
+            },
+        );
+    }
+    BoardProfileMeta {
+        id: "esp32-devkitc-v4".to_owned(),
+        ports,
+        codecs,
+        channel_bands: BTreeMap::new(),
+    }
+}
+
+fn raspberry_pi_pico_meta() -> BoardProfileMeta {
+    let mut ports = BTreeMap::new();
+    for (pwr, nom, abs_max) in [("VBUS", 5.0, 5.5), ("3V3", 3.3, 3.63), ("GND", 0.0, 3.63)] {
+        ports.insert(
+            pwr.to_owned(),
+            PortMeta {
+                digital_in: false,
+                digital_out: false,
+                pullup: false,
+                pulldown: false,
+                analog_in: false,
+                analog_out: false,
+                pwm: false,
+                bus: false,
+                nominal_v: nom,
+                v_abs_max_v: abs_max,
+            },
+        );
+    }
+    for pin in [
+        "GP0", "GP1", "GP2", "GP3", "GP4", "GP5", "GP6", "GP7", "GP8", "GP9", "GP10", "GP11",
+        "GP12", "GP15", "GP16", "GP17", "GP18", "GP19", "GP22", "GP25", "GP26", "GP27", "GP28",
+    ] {
+        let analog_in = matches!(pin, "GP26" | "GP27" | "GP28");
+        let bus = matches!(
+            pin,
+            "GP0" | "GP1" | "GP4" | "GP5" | "GP16" | "GP17" | "GP18" | "GP19"
+        );
+        ports.insert(
+            pin.to_owned(),
+            PortMeta {
+                digital_in: true,
+                digital_out: true,
+                pullup: true,
+                pulldown: true,
+                analog_in,
+                analog_out: false,
+                pwm: true,
+                bus,
+                nominal_v: 3.3,
+                v_abs_max_v: 3.63,
+            },
+        );
+    }
+    let mut codecs = BTreeMap::new();
+    for (id, d, n_max, src) in [
+        (
+            "rp2040_adc_12bit",
+            4_095u64,
+            4_095u64,
+            "Raspberry Pi RP2040 Datasheet §4.9 (12-bit SAR ADC)",
+        ),
+        (
+            "mpy_adc_u16",
+            65_535,
+            65_535,
+            "MicroPython ports/rp2/machine_adc.c ADC.read_u16()",
+        ),
+        (
+            "mpy_pwm_u16",
+            65_535,
+            65_535,
+            "MicroPython ports/rp2/machine_pwm.c PWM.duty_u16()",
+        ),
+    ] {
+        codecs.insert(
+            id.to_owned(),
+            Codec {
+                id: id.to_owned(),
+                kind: CodecKind::Span,
+                d,
+                n_max,
+                source_ref: Some(src.to_owned()),
+            },
+        );
+    }
+    BoardProfileMeta {
+        id: "raspberry-pi-pico".to_owned(),
+        ports,
+        codecs,
+        channel_bands: BTreeMap::new(),
     }
 }
 

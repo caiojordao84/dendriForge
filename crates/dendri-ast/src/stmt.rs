@@ -43,6 +43,12 @@ pub enum StmtKind {
         instance: LValue,
         inputs: Vec<(String, Expr)>,
     },
+    /// Statement-level FB / interface method invocation `receiver.method(args...)` (`asl-oop@1`).
+    MethodCall {
+        receiver: LValue,
+        method: String,
+        args: Vec<CallArg>,
+    },
     If {
         condition: Expr,
         then_body: Vec<Stmt>,

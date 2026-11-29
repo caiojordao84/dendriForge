@@ -19,4 +19,5 @@ dendri-stdlib = { workspace = true }
 
 [dev-dependencies]
 dendri-validate = { workspace = true }
+dendri-vm = { workspace = true }
 proptest = { workspace = true }

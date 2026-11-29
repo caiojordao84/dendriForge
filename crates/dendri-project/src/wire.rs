@@ -289,6 +289,13 @@ pub(crate) enum RawStmt {
         #[serde(default)]
         inputs: Vec<RawNamedExpr>,
     },
+    MethodCall {
+        id: NodeId,
+        receiver: String,
+        method: String,
+        #[serde(default)]
+        args: Vec<RawCallArg>,
+    },
     If {
         id: NodeId,
         condition: String,
@@ -368,6 +375,13 @@ pub(crate) enum OutStmt {
         instance: String,
         #[serde(skip_serializing_if = "Vec::is_empty")]
         inputs: Vec<RawNamedExpr>,
+    },
+    MethodCall {
+        id: NodeId,
+        receiver: String,
+        method: String,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        args: Vec<RawCallArg>,
     },
     If {
         id: NodeId,

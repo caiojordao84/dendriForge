@@ -333,6 +333,39 @@ impl<'a> Emitter<'a> {
                     self.out.push('\n');
                     self.last_emitted_was_line_comment = false;
                 }
+                TypeDecl::Interface { id, name, .. } => {
+                    if in_type_block {
+                        self.indent = self.indent.saturating_sub(1);
+                        self.push_indent();
+                        self.out.push_str("END_TYPE\n\n");
+                        in_type_block = false;
+                    }
+                    self.emit_leading_comments(id);
+                    self.push_indent();
+                    self.out.push_str("// INTERFACE ");
+                    self.out.push_str(name);
+                    self.out.push('\n');
+                }
+                TypeDecl::Implements {
+                    id,
+                    fb_name,
+                    interfaces,
+                    ..
+                } => {
+                    if in_type_block {
+                        self.indent = self.indent.saturating_sub(1);
+                        self.push_indent();
+                        self.out.push_str("END_TYPE\n\n");
+                        in_type_block = false;
+                    }
+                    self.emit_leading_comments(id);
+                    self.push_indent();
+                    self.out.push_str("// IMPLEMENTS ");
+                    self.out.push_str(fb_name);
+                    self.out.push_str(" : ");
+                    self.out.push_str(&interfaces.join(", "));
+                    self.out.push('\n');
+                }
                 TypeDecl::Foreign {
                     id,
                     name,
@@ -828,6 +861,7 @@ impl<'a> Emitter<'a> {
             PouKind::Ob { .. } => ("PROGRAM", "END_PROGRAM"),
             PouKind::Fb => ("FUNCTION_BLOCK", "END_FUNCTION_BLOCK"),
             PouKind::Fc { .. } => ("FUNCTION", "END_FUNCTION"),
+            PouKind::Method { .. } => ("METHOD", "END_METHOD"),
         };
         self.out.push_str(open_kw);
         self.out.push(' ');
@@ -885,6 +919,30 @@ impl<'a> Emitter<'a> {
             StmtKind::Call { callee, args } => {
                 self.push_indent();
                 self.out.push_str(callee);
+                self.out.push('(');
+                for (idx, arg) in args.iter().enumerate() {
+                    if idx > 0 {
+                        self.out.push_str(", ");
+                    }
+                    if let Some(name) = &arg.name {
+                        self.out.push_str(name);
+                        self.out.push_str(" := ");
+                    }
+                    self.write_expr(&arg.value, 0, Some(&stmt.id))?;
+                }
+                self.out.push_str(");");
+                self.emit_trailing_comments_inline(&stmt.id);
+                self.out.push('\n');
+            }
+            StmtKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } => {
+                self.push_indent();
+                self.write_lvalue(receiver, Some(&stmt.id))?;
+                self.out.push('.');
+                self.out.push_str(method);
                 self.out.push('(');
                 for (idx, arg) in args.iter().enumerate() {
                     if idx > 0 {
@@ -1214,6 +1272,34 @@ impl<'a> Emitter<'a> {
                 self.out.push('.');
                 self.out.push_str(field);
             }
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } => {
+                let wrap_base = expr_prec(&receiver.kind) < 110;
+                if wrap_base {
+                    self.out.push('(');
+                }
+                self.write_expr(receiver, 0, enclosing)?;
+                if wrap_base {
+                    self.out.push(')');
+                }
+                self.out.push('.');
+                self.out.push_str(method);
+                self.out.push('(');
+                for (idx, arg) in args.iter().enumerate() {
+                    if idx > 0 {
+                        self.out.push_str(", ");
+                    }
+                    if let Some(name) = &arg.name {
+                        self.out.push_str(name);
+                        self.out.push_str(" := ");
+                    }
+                    self.write_expr(&arg.value, 0, enclosing)?;
+                }
+                self.out.push(')');
+            }
             ExprKind::Call { callee, args } => {
                 self.out.push_str(callee);
                 self.out.push('(');
@@ -1496,6 +1582,15 @@ fn format_pou_kind(kind: &PouKind) -> String {
             format!("FC({ty})")
         }
         PouKind::Fb => "FB".to_owned(),
+        PouKind::Method {
+            owner_fb,
+            return_type,
+            ..
+        } => {
+            let mut ty = String::new();
+            write_type_ref(return_type, &mut ty);
+            format!("METHOD({owner_fb}, {ty})")
+        }
     }
 }
 
@@ -1584,7 +1679,7 @@ const fn expr_prec(kind: &ExprKind) -> u8 {
         | ExprKind::Ident(_)
         | ExprKind::Call { .. }
         | ExprKind::Foreign { .. } => 120,
-        ExprKind::Index { .. } | ExprKind::Field { .. } => 110,
+        ExprKind::Index { .. } | ExprKind::Field { .. } | ExprKind::MethodCall { .. } => 110,
         ExprKind::Unary { .. } => 100,
         ExprKind::Binary { op, .. } => binary_prec(*op),
     }

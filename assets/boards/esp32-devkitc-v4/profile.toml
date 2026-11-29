@@ -1,0 +1,432 @@
+# Certified Board Profile — ESP32 DevKitC v4 (ESP32-WROOM-32, 240 MHz, 3.3 V)
+# Verified against Espressif ESP32 Series Datasheet v4.5 & Technical Reference Manual.
+# Certified for Wave 2 Gate (Phase 9 MicroPython & multi-MCU co-simulation prerequisite).
+
+schema_version = "2.0"
+
+[meta]
+id = "esp32-devkitc-v4"
+name = "ESP32 DevKitC v4 (ESP32-WROOM-32)"
+family = "mcu-xtensa"
+ref_designator = "-A"
+standards = ["IEC 61082", "IEC 81346", "IEEE 754"]
+
+[provenance]
+source = "original"
+symbol_ref = "IEC 61082-MCU-BLOCK"
+reviewed_by = "caio"
+reviewed_on = "2026-11-28"
+ml_restricted = false
+
+[cpu]
+int_bits = 32
+clock_hz = 240000000
+source_ref = "Espressif ESP32 Series Datasheet v4.5 §1 & §3.1 (240 MHz dual-core Xtensa 32-bit LX6)"
+
+[execution]
+default_kind = "cooperative"
+indeterminate_reads_as = "previous"
+
+[execution.cost]
+stmt_cycles = 2
+io_read_cycles = 12
+io_write_cycles = 12
+adc_read_cycles = 480
+branch_cycles = 2
+call_cycles = 6
+
+[electrical]
+logic_high_v = 3.3
+logic_low_v = 0.0
+v_ih_v = 2.475
+v_il_v = 0.825
+pin_r_out_ohm = 30.0
+pin_r_in_ohm = 10000000.0
+pin_i_max_a = 0.040
+v_abs_max_v = 3.6
+v_abs_min_v = -0.3
+pullup_ohm = 45000.0
+pulldown_ohm = 45000.0
+source_ref = "Espressif ESP32 Series Datasheet v4.5 Tables 5-1 & 5-2 (DC Characteristics, VDD = 3.3 V)"
+
+[[codecs]]
+id = "esp32_adc1_12bit"
+kind = "span"
+d = 4095
+n_max = 4095
+source_ref = "Espressif ESP32 Technical Reference Manual §29.3 (12-bit SAR ADC1, 0..4095 at 11 dB attenuation)"
+
+[[codecs]]
+id = "mpy_adc_u16"
+kind = "span"
+d = 65535
+n_max = 65535
+source_ref = "MicroPython machine.ADC.read_u16() normalized 16-bit unsigned span (0..65535)"
+
+[[codecs]]
+id = "esp32_dac_8bit"
+kind = "span"
+d = 255
+n_max = 255
+source_ref = "Espressif ESP32 Technical Reference Manual §29.5 (8-bit DAC1/DAC2, 0..255 across 0..3.3 V)"
+
+[[codecs]]
+id = "esp32_ledc_10bit"
+kind = "span"
+d = 1023
+n_max = 1023
+source_ref = "Espressif ESP32 Technical Reference Manual §14 (LEDC PWM controller, 10-bit default 0..1023)"
+
+[[codecs]]
+id = "mpy_pwm_u16"
+kind = "span"
+d = 65535
+n_max = 65535
+source_ref = "MicroPython machine.PWM.duty_u16() normalized 16-bit unsigned duty span (0..65535)"
+
+[[channels]]
+port_id = "GPIO36"
+codec_id = "esp32_adc1_12bit"
+[channels.range]
+signal = "voltage"
+low = 0.0
+high = 3.3
+
+[[channels]]
+port_id = "GPIO39"
+codec_id = "esp32_adc1_12bit"
+[channels.range]
+signal = "voltage"
+low = 0.0
+high = 3.3
+
+[[channels]]
+port_id = "GPIO34"
+codec_id = "esp32_adc1_12bit"
+[channels.range]
+signal = "voltage"
+low = 0.0
+high = 3.3
+
+[[channels]]
+port_id = "GPIO35"
+codec_id = "esp32_adc1_12bit"
+[channels.range]
+signal = "voltage"
+low = 0.0
+high = 3.3
+
+[[channels]]
+port_id = "GPIO32"
+codec_id = "esp32_adc1_12bit"
+[channels.range]
+signal = "voltage"
+low = 0.0
+high = 3.3
+
+[[channels]]
+port_id = "GPIO33"
+codec_id = "esp32_adc1_12bit"
+[channels.range]
+signal = "voltage"
+low = 0.0
+high = 3.3
+
+[[channels]]
+port_id = "GPIO25"
+codec_id = "esp32_dac_8bit"
+[channels.range]
+signal = "voltage"
+low = 0.0
+high = 3.3
+
+[[channels]]
+port_id = "GPIO26"
+codec_id = "esp32_dac_8bit"
+[channels.range]
+signal = "voltage"
+low = 0.0
+high = 3.3
+
+[[channels]]
+port_id = "GPIO2"
+codec_id = "esp32_ledc_10bit"
+[channels.range]
+signal = "voltage"
+low = 0.0
+high = 3.3
+[channels.pwm]
+mode = "linear"
+period_us = 1000
+source_ref = "Espressif ESP32 TRM §14 LEDC PWM (1 kHz default, 3.3 V push-pull)"
+
+[[channels]]
+port_id = "GPIO4"
+codec_id = "esp32_ledc_10bit"
+[channels.range]
+signal = "voltage"
+low = 0.0
+high = 3.3
+[channels.pwm]
+mode = "linear"
+period_us = 1000
+source_ref = "Espressif ESP32 TRM §14 LEDC PWM (1 kHz default, 3.3 V push-pull)"
+
+[[channels]]
+port_id = "GPIO12"
+codec_id = "esp32_ledc_10bit"
+[channels.range]
+signal = "voltage"
+low = 0.0
+high = 3.3
+[channels.pwm]
+mode = "linear"
+period_us = 1000
+source_ref = "Espressif ESP32 TRM §14 LEDC PWM (1 kHz default, 3.3 V push-pull)"
+
+[[channels]]
+port_id = "GPIO13"
+codec_id = "esp32_ledc_10bit"
+[channels.range]
+signal = "voltage"
+low = 0.0
+high = 3.3
+[channels.pwm]
+mode = "linear"
+period_us = 1000
+source_ref = "Espressif ESP32 TRM §14 LEDC PWM (1 kHz default, 3.3 V push-pull)"
+
+[[channels]]
+port_id = "GPIO15"
+codec_id = "esp32_ledc_10bit"
+[channels.range]
+signal = "voltage"
+low = 0.0
+high = 3.3
+[channels.pwm]
+mode = "linear"
+period_us = 1000
+source_ref = "Espressif ESP32 TRM §14 LEDC PWM (1 kHz default, 3.3 V push-pull)"
+
+[[channels]]
+port_id = "GPIO27"
+codec_id = "esp32_ledc_10bit"
+[channels.range]
+signal = "voltage"
+low = 0.0
+high = 3.3
+[channels.pwm]
+mode = "linear"
+period_us = 1000
+source_ref = "Espressif ESP32 TRM §14 LEDC PWM (1 kHz default, 3.3 V push-pull)"
+
+[geometry]
+grid_px = 48
+pin_px = 8
+pin_pitch_px = 12
+physical_grid_w = 7.0
+physical_grid_h = 3.0
+schematic_grid_w = 6.0
+schematic_grid_h = 5.0
+
+[svg]
+physical = "physical.svg"
+schematic = "schematic.svg"
+
+[[svg.bindings]]
+target_id = "led-gpio2"
+kind = "paint"
+source_signal = "pin:GPIO2"
+
+[[svg.bindings]]
+target_id = "led-power"
+kind = "paint"
+source_signal = "power:on"
+
+[[ports]]
+id = "3V3"
+label = "3V3"
+domain = "electrical"
+role = "power"
+capabilities = ["power"]
+nominal_v = 3.3
+v_abs_max_v = 3.6
+
+[[ports]]
+id = "5V"
+label = "5V (VBUS)"
+domain = "electrical"
+role = "power"
+capabilities = ["power"]
+nominal_v = 5.0
+v_abs_max_v = 5.5
+
+[[ports]]
+id = "GND"
+label = "GND"
+domain = "electrical"
+role = "gnd"
+capabilities = ["ground"]
+nominal_v = 0.0
+v_abs_max_v = 3.6
+
+[[ports]]
+id = "GPIO36"
+label = "GPIO36 / VP / ADC1_CH0"
+domain = "electrical"
+role = "analog"
+capabilities = ["digital_in", "analog_in", "interrupt"]
+
+[[ports]]
+id = "GPIO39"
+label = "GPIO39 / VN / ADC1_CH3"
+domain = "electrical"
+role = "analog"
+capabilities = ["digital_in", "analog_in", "interrupt"]
+
+[[ports]]
+id = "GPIO34"
+label = "GPIO34 / ADC1_CH6"
+domain = "electrical"
+role = "analog"
+capabilities = ["digital_in", "analog_in", "interrupt"]
+
+[[ports]]
+id = "GPIO35"
+label = "GPIO35 / ADC1_CH7"
+domain = "electrical"
+role = "analog"
+capabilities = ["digital_in", "analog_in", "interrupt"]
+
+[[ports]]
+id = "GPIO32"
+label = "GPIO32 / ADC1_CH4"
+domain = "electrical"
+role = "analog"
+capabilities = ["digital_in", "digital_out", "pullup", "pulldown", "analog_in", "pwm", "interrupt"]
+
+[[ports]]
+id = "GPIO33"
+label = "GPIO33 / ADC1_CH5"
+domain = "electrical"
+role = "analog"
+capabilities = ["digital_in", "digital_out", "pullup", "pulldown", "analog_in", "pwm", "interrupt"]
+
+[[ports]]
+id = "GPIO25"
+label = "GPIO25 / DAC1"
+domain = "electrical"
+role = "analog"
+capabilities = ["digital_in", "digital_out", "pullup", "pulldown", "analog_out", "pwm", "interrupt"]
+
+[[ports]]
+id = "GPIO26"
+label = "GPIO26 / DAC2"
+domain = "electrical"
+role = "analog"
+capabilities = ["digital_in", "digital_out", "pullup", "pulldown", "analog_out", "pwm", "interrupt"]
+
+[[ports]]
+id = "GPIO27"
+label = "GPIO27 / PWM"
+domain = "electrical"
+role = "pwm"
+capabilities = ["digital_in", "digital_out", "pullup", "pulldown", "pwm", "interrupt"]
+
+[[ports]]
+id = "GPIO14"
+label = "GPIO14 / HSPI_CLK"
+domain = "electrical"
+role = "digital"
+capabilities = ["digital_in", "digital_out", "pullup", "pulldown", "pwm", "interrupt"]
+
+[[ports]]
+id = "GPIO12"
+label = "GPIO12 / PWM"
+domain = "electrical"
+role = "pwm"
+capabilities = ["digital_in", "digital_out", "pullup", "pulldown", "pwm", "interrupt"]
+
+[[ports]]
+id = "GPIO13"
+label = "GPIO13 / PWM"
+domain = "electrical"
+role = "pwm"
+capabilities = ["digital_in", "digital_out", "pullup", "pulldown", "pwm", "interrupt"]
+
+[[ports]]
+id = "GPIO23"
+label = "GPIO23 / VSPI_MOSI"
+domain = "electrical"
+role = "comm"
+capabilities = ["digital_in", "digital_out", "pullup", "pulldown", "pwm", "interrupt", "spi_mosi"]
+
+[[ports]]
+id = "GPIO22"
+label = "GPIO22 / I2C_SCL"
+domain = "electrical"
+role = "comm"
+capabilities = ["digital_in", "digital_out", "pullup", "pulldown", "pwm", "interrupt", "i2c_scl"]
+
+[[ports]]
+id = "GPIO21"
+label = "GPIO21 / I2C_SDA"
+domain = "electrical"
+role = "comm"
+capabilities = ["digital_in", "digital_out", "pullup", "pulldown", "pwm", "interrupt", "i2c_sda"]
+
+[[ports]]
+id = "GPIO19"
+label = "GPIO19 / VSPI_MISO"
+domain = "electrical"
+role = "comm"
+capabilities = ["digital_in", "digital_out", "pullup", "pulldown", "pwm", "interrupt", "spi_miso"]
+
+[[ports]]
+id = "GPIO18"
+label = "GPIO18 / VSPI_SCK"
+domain = "electrical"
+role = "comm"
+capabilities = ["digital_in", "digital_out", "pullup", "pulldown", "pwm", "interrupt", "spi_sck"]
+
+[[ports]]
+id = "GPIO5"
+label = "GPIO5 / VSPI_CS"
+domain = "electrical"
+role = "comm"
+capabilities = ["digital_in", "digital_out", "pullup", "pulldown", "pwm", "interrupt", "spi_cs"]
+
+[[ports]]
+id = "GPIO17"
+label = "GPIO17 / UART2_TX"
+domain = "electrical"
+role = "comm"
+capabilities = ["digital_in", "digital_out", "pullup", "pulldown", "pwm", "interrupt", "uart_tx"]
+
+[[ports]]
+id = "GPIO16"
+label = "GPIO16 / UART2_RX"
+domain = "electrical"
+role = "comm"
+capabilities = ["digital_in", "digital_out", "pullup", "pulldown", "pwm", "interrupt", "uart_rx"]
+
+[[ports]]
+id = "GPIO4"
+label = "GPIO4 / PWM"
+domain = "electrical"
+role = "pwm"
+capabilities = ["digital_in", "digital_out", "pullup", "pulldown", "pwm", "interrupt"]
+
+[[ports]]
+id = "GPIO2"
+label = "GPIO2 / LED / PWM"
+domain = "electrical"
+role = "pwm"
+capabilities = ["digital_in", "digital_out", "pullup", "pulldown", "pwm", "interrupt"]
+
+[[ports]]
+id = "GPIO15"
+label = "GPIO15 / PWM"
+domain = "electrical"
+role = "pwm"
+capabilities = ["digital_in", "digital_out", "pullup", "pulldown", "pwm", "interrupt"]

@@ -85,7 +85,10 @@ fn check_non_box_foreign_export(
 fn check_types_foreign(types: &[TypeDecl], ctx: &BoardContext, out: &mut Vec<Diagnostic>) {
     for td in types {
         match td {
-            TypeDecl::Struct { .. } | TypeDecl::Enum { .. } => {}
+            TypeDecl::Struct { .. }
+            | TypeDecl::Enum { .. }
+            | TypeDecl::Interface { .. }
+            | TypeDecl::Implements { .. } => {}
             TypeDecl::Foreign {
                 id,
                 name: _,
@@ -201,6 +204,12 @@ fn check_stmts_foreign(stmts: &[Stmt], ctx: &BoardContext, out: &mut Vec<Diagnos
                 check_expr_foreign(value, Some(&s.id), ctx, out);
             }
             StmtKind::Call { args, .. } => {
+                for a in args {
+                    check_expr_foreign(&a.value, Some(&s.id), ctx, out);
+                }
+            }
+            StmtKind::MethodCall { receiver, args, .. } => {
+                check_lvalue_foreign(receiver, Some(&s.id), ctx, out);
                 for a in args {
                     check_expr_foreign(&a.value, Some(&s.id), ctx, out);
                 }
@@ -327,6 +336,12 @@ fn check_expr_foreign(
         }
         ExprKind::Field { base, .. } => check_expr_foreign(base, node_id, ctx, out),
         ExprKind::Call { args, .. } => {
+            for a in args {
+                check_expr_foreign(&a.value, node_id, ctx, out);
+            }
+        }
+        ExprKind::MethodCall { receiver, args, .. } => {
+            check_expr_foreign(receiver, node_id, ctx, out);
             for a in args {
                 check_expr_foreign(&a.value, node_id, ctx, out);
             }
@@ -667,6 +682,27 @@ impl<'a> LadderEmitter<'a> {
                     }
                     self.out.push_str(") END_ENUM;\n");
                 }
+                TypeDecl::Interface { id, name, .. } => {
+                    self.emit_leading_for(id, &inner);
+                    self.out.push_str(&inner);
+                    self.out.push_str("// INTERFACE ");
+                    self.out.push_str(name);
+                    self.out.push('\n');
+                }
+                TypeDecl::Implements {
+                    id,
+                    fb_name,
+                    interfaces,
+                    ..
+                } => {
+                    self.emit_leading_for(id, &inner);
+                    self.out.push_str(&inner);
+                    self.out.push_str("// IMPLEMENTS ");
+                    self.out.push_str(fb_name);
+                    self.out.push_str(" : ");
+                    self.out.push_str(&interfaces.join(", "));
+                    self.out.push('\n');
+                }
                 TypeDecl::Foreign {
                     id,
                     name,
@@ -903,6 +939,16 @@ impl<'a> LadderEmitter<'a> {
                 self.out.push_str(&format_type_ref(return_type));
             }
             PouKind::Fb => self.out.push_str("FB"),
+            PouKind::Method {
+                owner_fb,
+                return_type,
+                ..
+            } => {
+                self.out.push_str("METHOD ");
+                self.out.push_str(owner_fb);
+                self.out.push_str(" : ");
+                self.out.push_str(&format_type_ref(return_type));
+            }
         }
     }
 
@@ -1179,6 +1225,28 @@ impl<'a> LadderEmitter<'a> {
             StmtKind::Call { callee, args } => {
                 self.out.push_str("CALL ");
                 self.out.push_str(callee);
+                self.out.push('(');
+                for (idx, a) in args.iter().enumerate() {
+                    if idx > 0 {
+                        self.out.push_str(", ");
+                    }
+                    if let Some(n) = &a.name {
+                        self.out.push_str(n);
+                        self.out.push_str(" := ");
+                    }
+                    self.out.push_str(&print_expr(&a.value));
+                }
+                self.out.push_str(");");
+            }
+            StmtKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } => {
+                self.out.push_str("CALL ");
+                self.out.push_str(&print_lvalue(receiver));
+                self.out.push('.');
+                self.out.push_str(method);
                 self.out.push('(');
                 for (idx, a) in args.iter().enumerate() {
                     if idx > 0 {

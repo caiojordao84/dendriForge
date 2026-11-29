@@ -2131,13 +2131,7 @@ fn first_bool_data_name(board: &Board) -> Option<String> {
 }
 
 fn context_for(board: &Board) -> BoardContext {
-    if board.profile == "arduino-uno-r3" {
-        BoardContext::arduino_uno_r3(&board.id)
-    } else if board.profile == "plc-1200-open-1214" {
-        BoardContext::plc_1200_open_1214(&board.id)
-    } else {
-        BoardContext::new(&board.id, board.profile.as_str(), 32)
-    }
+    BoardContext::for_profile(&board.id, board.profile.as_str())
 }
 
 #[cfg(test)]

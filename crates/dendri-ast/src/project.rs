@@ -5,7 +5,7 @@ use crate::comment::Comment;
 use crate::ident::NodeId;
 use crate::numeric::ChannelRange;
 use crate::stmt::Stmt;
-use crate::types::{DataDecl, TypeDecl, TypeRef};
+use crate::types::{AccessModifier, DataDecl, TypeDecl, TypeRef};
 use crate::visual::{LadderNetwork, SfcChart};
 use dendri_span::Span;
 use serde::{Deserialize, Serialize};
@@ -124,13 +124,29 @@ pub enum ObKind {
     },
 }
 
-/// POU classification (`OB`, stateless `FC`, or stateful `FB`).
+/// POU classification (`OB`, stateless `FC`, stateful `FB`, or `asl-oop@1` FB `Method`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "pou_kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PouKind {
-    Ob { ob: ObKind },
-    Fc { return_type: TypeRef },
+    Ob {
+        ob: ObKind,
+    },
+    Fc {
+        return_type: TypeRef,
+    },
     Fb,
+    /// IEC 61131-3 3rd-edition FB method bound to `owner_fb` (`asl-oop@1`, closes `DEF-004`).
+    Method {
+        owner_fb: String,
+        #[serde(default)]
+        access: AccessModifier,
+        #[serde(default = "default_method_return_type")]
+        return_type: TypeRef,
+    },
+}
+
+const fn default_method_return_type() -> TypeRef {
+    TypeRef::Void
 }
 
 /// Parameter direction for `FC` / `FB` declarations.

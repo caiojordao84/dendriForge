@@ -158,6 +158,7 @@ fn collect_stmts_topology(stmts: &[Stmt], parent: &NodeId, topo: &mut NodeTopolo
             }
             StmtKind::Assign { .. }
             | StmtKind::Call { .. }
+            | StmtKind::MethodCall { .. }
             | StmtKind::FbInvoke { .. }
             | StmtKind::Break
             | StmtKind::Continue
@@ -521,22 +522,31 @@ fn collect_program_node_ids(program: &dendri_ast::BoardProgram) -> BTreeSet<Node
 
 pub(crate) const fn type_decl_id(td: &TypeDecl) -> &NodeId {
     match td {
-        TypeDecl::Struct { id, .. } | TypeDecl::Enum { id, .. } | TypeDecl::Foreign { id, .. } => {
-            id
-        }
+        TypeDecl::Struct { id, .. }
+        | TypeDecl::Enum { id, .. }
+        | TypeDecl::Interface { id, .. }
+        | TypeDecl::Implements { id, .. }
+        | TypeDecl::Foreign { id, .. } => id,
     }
 }
 
 fn type_decl_name(td: &TypeDecl) -> Option<&str> {
     match td {
-        TypeDecl::Struct { name, .. } | TypeDecl::Enum { name, .. } => Some(name.as_str()),
+        TypeDecl::Struct { name, .. }
+        | TypeDecl::Enum { name, .. }
+        | TypeDecl::Interface { name, .. } => Some(name.as_str()),
+        TypeDecl::Implements { fb_name, .. } => Some(fb_name.as_str()),
         TypeDecl::Foreign { name, .. } => name.as_deref(),
     }
 }
 
 fn set_type_decl_id(td: &mut TypeDecl, new_id: NodeId) {
     match td {
-        TypeDecl::Struct { id, .. } | TypeDecl::Enum { id, .. } | TypeDecl::Foreign { id, .. } => {
+        TypeDecl::Struct { id, .. }
+        | TypeDecl::Enum { id, .. }
+        | TypeDecl::Interface { id, .. }
+        | TypeDecl::Implements { id, .. }
+        | TypeDecl::Foreign { id, .. } => {
             *id = new_id;
         }
     }

@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:df="https://dendriforge.dev/ns/svg/v2" viewBox="0 0 288 144">
+  <metadata>
+    <df:provenance source="original" symbol-ref="IEC 61082-MCU-BLOCK" reviewed-by="caio" reviewed-on="2026-11-28" ml-restricted="false"/>
+  </metadata>
+  <g id="body">
+    <rect x="12" y="4" width="264" height="136" rx="4" fill="#14532d" stroke="#22c55e" stroke-width="2"/>
+    <rect x="4" y="54" width="26" height="36" rx="2" fill="#94a3b8" stroke="#cbd5e1" stroke-width="1.5"/>
+    <rect x="64" y="6" width="160" height="12" rx="1" fill="#020617" stroke="#334155" stroke-width="1"/>
+    <rect x="64" y="126" width="160" height="12" rx="1" fill="#020617" stroke="#334155" stroke-width="1"/>
+    <rect x="62" y="56" width="24" height="32" rx="3" fill="#e2e8f0" stroke="#94a3b8" stroke-width="1.5"/>
+    <circle cx="74" cy="72" r="7" fill="#f8fafc" stroke="#64748b" stroke-width="1"/>
+    <rect x="40" y="34" width="12" height="7" rx="1.5" fill="#4ade80" id="led-gp25"/>
+    <rect x="124" y="48" width="48" height="48" rx="3" fill="#0f172a" stroke="#64748b" stroke-width="1.5"/>
+    <circle cx="132" cy="56" r="2.5" fill="#94a3b8"/>
+    <rect x="192" y="56" width="24" height="32" rx="2" fill="#0f172a" stroke="#475569" stroke-width="1"/>
+    <circle cx="256" cy="54" r="4" fill="#eab308" stroke="#0f172a" stroke-width="1"/>
+    <circle cx="256" cy="72" r="4" fill="#eab308" stroke="#0f172a" stroke-width="1"/>
+    <circle cx="256" cy="90" r="4" fill="#eab308" stroke="#0f172a" stroke-width="1"/>
+    <circle cx="26" cy="18" r="4" fill="#0f172a" stroke="#eab308" stroke-width="1"/>
+    <circle cx="26" cy="126" r="4" fill="#0f172a" stroke="#eab308" stroke-width="1"/>
+    <circle cx="262" cy="18" r="4" fill="#0f172a" stroke="#eab308" stroke-width="1"/>
+    <circle cx="262" cy="126" r="4" fill="#0f172a" stroke="#eab308" stroke-width="1"/>
+  </g>
+  <g id="df-pins">
+    <circle id="pin:GP0" class="df-pin-comm" cx="72" cy="12" r="4"/>
+    <circle id="pin:GP1" class="df-pin-comm" cx="84" cy="12" r="4"/>
+    <circle id="pin:GP2" class="df-pin-pwm" cx="96" cy="12" r="4"/>
+    <circle id="pin:GP3" class="df-pin-pwm" cx="108" cy="12" r="4"/>
+    <circle id="pin:GP4" class="df-pin-comm" cx="120" cy="12" r="4"/>
+    <circle id="pin:GP5" class="df-pin-comm" cx="132" cy="12" r="4"/>
+    <circle id="pin:GP6" class="df-pin-pwm" cx="144" cy="12" r="4"/>
+    <circle id="pin:GP7" class="df-pin-pwm" cx="156" cy="12" r="4"/>
+    <circle id="pin:GP8" class="df-pin-digital" cx="168" cy="12" r="4"/>
+    <circle id="pin:GP9" class="df-pin-digital" cx="180" cy="12" r="4"/>
+    <circle id="pin:GP10" class="df-pin-digital" cx="192" cy="12" r="4"/>
+    <circle id="pin:GP11" class="df-pin-digital" cx="204" cy="12" r="4"/>
+    <circle id="pin:GP12" class="df-pin-digital" cx="216" cy="12" r="4"/>
+    <circle id="pin:VBUS" class="df-pin-power" cx="72" cy="132" r="4"/>
+    <circle id="pin:3V3" class="df-pin-power" cx="84" cy="132" r="4"/>
+    <circle id="pin:GND" class="df-pin-gnd" cx="96" cy="132" r="4"/>
+    <circle id="pin:GP28" class="df-pin-analog" cx="108" cy="132" r="4"/>
+    <circle id="pin:GP27" class="df-pin-analog" cx="120" cy="132" r="4"/>
+    <circle id="pin:GP26" class="df-pin-analog" cx="132" cy="132" r="4"/>
+    <circle id="pin:GP25" class="df-pin-digital" cx="144" cy="132" r="4"/>
+    <circle id="pin:GP22" class="df-pin-digital" cx="156" cy="132" r="4"/>
+    <circle id="pin:GP19" class="df-pin-comm" cx="168" cy="132" r="4"/>
+    <circle id="pin:GP18" class="df-pin-comm" cx="180" cy="132" r="4"/>
+    <circle id="pin:GP17" class="df-pin-comm" cx="192" cy="132" r="4"/>
+    <circle id="pin:GP16" class="df-pin-comm" cx="204" cy="132" r="4"/>
+    <circle id="pin:GP15" class="df-pin-pwm" cx="216" cy="132" r="4"/>
+  </g>
+</svg>

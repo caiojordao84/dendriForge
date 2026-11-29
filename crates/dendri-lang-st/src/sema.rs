@@ -4,10 +4,10 @@
 use crate::lexer::fits_scalar_int_range;
 use crate::parser::ParsedSt;
 use dendri_ast::{
-    ASL_ANALOG_FULL_SCALE, BinaryOp, CallArg, CasePattern, DataDecl, Expr, ExprKind, FbKind,
-    ForeignFidelity, HardwareBinding, HardwareKind, LValue, Literal, NodeId, ObKind, ParamDecl,
-    ParamDirection, Pou, PouBody, PouKind, ScalarType, Stmt, StmtKind, StorageScope, TypeDecl,
-    TypeRef, UnaryOp,
+    ASL_ANALOG_FULL_SCALE, AccessModifier, BinaryOp, CallArg, CasePattern, DataDecl, Expr,
+    ExprKind, FbKind, ForeignFidelity, HardwareBinding, HardwareKind, LValue, Literal,
+    MethodSignature, NodeId, ObKind, ParamDecl, ParamDirection, Pou, PouBody, PouKind, ScalarType,
+    Stmt, StmtKind, StorageScope, TypeDecl, TypeRef, UnaryOp,
 };
 use dendri_frontend_core::{
     BoardContext, ForeignLevel, ForeignSite, LanguageId, PackSymbol, PackSymbolKind,
@@ -33,7 +33,11 @@ pub(crate) fn validate_parsed_st(
         enums: BTreeMap::new(),
         enum_variants: BTreeMap::new(),
         foreign_types: BTreeSet::new(),
+        interfaces: BTreeMap::new(),
+        fb_implements: BTreeMap::new(),
         user_fbs: BTreeMap::new(),
+        user_fb_all_fields: BTreeMap::new(),
+        fb_methods: BTreeMap::new(),
         user_fcs: BTreeMap::new(),
         pack_fbs: BTreeMap::new(),
         globals: BTreeMap::new(),
@@ -72,6 +76,21 @@ enum SymbolEntry {
     },
 }
 
+#[derive(Debug, Clone)]
+struct StInterfaceDef {
+    extends: Vec<String>,
+    methods: BTreeMap<String, MethodSignature>,
+    span: Span,
+}
+
+#[derive(Debug, Clone)]
+struct StMethodDef {
+    access: AccessModifier,
+    params: Vec<ParamDecl>,
+    return_type: TypeRef,
+    span: Span,
+}
+
 struct StmtCtx<'a> {
     in_loop: bool,
     in_isr: bool,
@@ -79,6 +98,7 @@ struct StmtCtx<'a> {
     pou_name: &'a str,
     pou_id: &'a NodeId,
     imports: &'a [String],
+    current_fb_owner: Option<&'a str>,
 }
 
 struct StChecker<'a> {
@@ -90,7 +110,11 @@ struct StChecker<'a> {
     enums: BTreeMap<String, ScalarType>,
     enum_variants: BTreeMap<String, BTreeSet<String>>,
     foreign_types: BTreeSet<String>,
+    interfaces: BTreeMap<String, StInterfaceDef>,
+    fb_implements: BTreeMap<String, Vec<String>>,
     user_fbs: BTreeMap<String, BTreeMap<String, TypeRef>>,
+    user_fb_all_fields: BTreeMap<String, BTreeMap<String, TypeRef>>,
+    fb_methods: BTreeMap<(String, String), StMethodDef>,
     user_fcs: BTreeMap<String, (Vec<ParamDecl>, TypeRef)>,
     pack_fbs: BTreeMap<String, BTreeMap<String, TypeRef>>,
     globals: BTreeMap<String, SymbolEntry>,
@@ -184,8 +208,9 @@ impl<'a> StChecker<'a> {
             );
         }
 
-        // 3. Collect types (structs, enums, Decl::Foreign)
+        // 3. Collect types (structs, enums, interfaces, implements, Decl::Foreign)
         let mut seen_types = BTreeSet::new();
+        let mut pending_implements: Vec<(String, Vec<String>, Span)> = Vec::new();
         let all_types = program
             .types
             .iter()
@@ -262,6 +287,60 @@ impl<'a> StChecker<'a> {
                     }
                     self.enum_variants.insert(key, vset);
                 }
+                TypeDecl::Interface {
+                    name,
+                    extends,
+                    methods,
+                    span,
+                    ..
+                } => {
+                    let key = name.to_ascii_uppercase();
+                    if hw_labels.contains(&key) {
+                        self.push_diag(
+                            ErrorCode::ErrNameCollision,
+                            *span,
+                            format!("interface `{name}` collides with hardware tag `{name}`"),
+                        );
+                    }
+                    if !seen_types.insert(key.clone()) {
+                        self.push_diag(
+                            ErrorCode::ErrDuplicateDecl,
+                            *span,
+                            format!("duplicate interface declaration `{name}`"),
+                        );
+                    }
+                    let mut mmap = BTreeMap::new();
+                    for sig in methods {
+                        let mkey = sig.name.to_ascii_uppercase();
+                        if mmap.insert(mkey, sig.clone()).is_some() {
+                            self.push_diag(
+                                ErrorCode::ErrDuplicateDecl,
+                                *span,
+                                format!("duplicate method `{}` in interface `{name}`", sig.name),
+                            );
+                        }
+                    }
+                    self.interfaces.insert(
+                        key,
+                        StInterfaceDef {
+                            extends: extends.iter().map(|e| e.to_ascii_uppercase()).collect(),
+                            methods: mmap,
+                            span: *span,
+                        },
+                    );
+                }
+                TypeDecl::Implements {
+                    fb_name,
+                    interfaces,
+                    span,
+                    ..
+                } => {
+                    pending_implements.push((
+                        fb_name.to_ascii_uppercase(),
+                        interfaces.iter().map(|i| i.to_ascii_uppercase()).collect(),
+                        *span,
+                    ));
+                }
                 TypeDecl::Foreign { name, .. } => {
                     if let Some(n) = name {
                         self.foreign_types.insert(n.to_ascii_uppercase());
@@ -302,8 +381,9 @@ impl<'a> StChecker<'a> {
             }
         }
 
-        // 5. Collect POUs (OBs, FCs, FBs)
+        // 5. Collect POUs (OBs, FCs, FBs, Methods)
         let mut seen_pous = BTreeSet::new();
+        let mut seen_methods = BTreeSet::new();
         let all_pous: Vec<(&Pou, Vec<String>)> = program
             .pous
             .iter()
@@ -317,35 +397,98 @@ impl<'a> StChecker<'a> {
 
         for (pou, _) in &all_pous {
             let key = pou.name.to_ascii_uppercase();
-            if hw_labels.contains(&key) {
-                self.push_diag(
-                    ErrorCode::ErrNameCollision,
-                    pou.span,
-                    format!("POU `{}` collides with hardware tag", pou.name),
-                );
-            }
-            if !seen_pous.insert(key.clone()) {
-                self.push_diag(
-                    ErrorCode::ErrDuplicateDecl,
-                    pou.span,
-                    format!("duplicate POU declaration `{}`", pou.name),
-                );
-            }
             match &pou.kind {
+                PouKind::Method {
+                    owner_fb,
+                    access,
+                    return_type,
+                } => {
+                    let owner_key = owner_fb.to_ascii_uppercase();
+                    if !seen_methods.insert((owner_key.clone(), key.clone())) {
+                        self.push_diag(
+                            ErrorCode::ErrDuplicateDecl,
+                            pou.span,
+                            format!(
+                                "duplicate method `{}` on Function Block `{owner_fb}`",
+                                pou.name
+                            ),
+                        );
+                    }
+                    self.fb_methods.insert(
+                        (owner_key, key),
+                        StMethodDef {
+                            access: *access,
+                            params: pou.params.clone(),
+                            return_type: return_type.clone(),
+                            span: pou.span,
+                        },
+                    );
+                }
                 PouKind::Fc { return_type } => {
+                    if hw_labels.contains(&key) {
+                        self.push_diag(
+                            ErrorCode::ErrNameCollision,
+                            pou.span,
+                            format!("POU `{}` collides with hardware tag", pou.name),
+                        );
+                    }
+                    if !seen_pous.insert(key.clone()) {
+                        self.push_diag(
+                            ErrorCode::ErrDuplicateDecl,
+                            pou.span,
+                            format!("duplicate POU declaration `{}`", pou.name),
+                        );
+                    }
                     self.user_fcs
                         .insert(key, (pou.params.clone(), return_type.clone()));
                 }
                 PouKind::Fb => {
+                    if hw_labels.contains(&key) {
+                        self.push_diag(
+                            ErrorCode::ErrNameCollision,
+                            pou.span,
+                            format!("POU `{}` collides with hardware tag", pou.name),
+                        );
+                    }
+                    if !seen_pous.insert(key.clone()) {
+                        self.push_diag(
+                            ErrorCode::ErrDuplicateDecl,
+                            pou.span,
+                            format!("duplicate POU declaration `{}`", pou.name),
+                        );
+                    }
                     let mut fb_fields = BTreeMap::new();
                     for p in &pou.params {
                         fb_fields.insert(p.name.to_ascii_uppercase(), p.ty.clone());
                     }
-                    self.user_fbs.insert(key, fb_fields);
+                    let mut fb_all_fields = fb_fields.clone();
+                    for l in &pou.locals {
+                        fb_all_fields.insert(l.name.to_ascii_uppercase(), l.ty.clone());
+                    }
+                    self.user_fbs.insert(key.clone(), fb_fields);
+                    self.user_fb_all_fields.insert(key, fb_all_fields);
                 }
-                PouKind::Ob { .. } => {}
+                PouKind::Ob { .. } => {
+                    if hw_labels.contains(&key) {
+                        self.push_diag(
+                            ErrorCode::ErrNameCollision,
+                            pou.span,
+                            format!("POU `{}` collides with hardware tag", pou.name),
+                        );
+                    }
+                    if !seen_pous.insert(key.clone()) {
+                        self.push_diag(
+                            ErrorCode::ErrDuplicateDecl,
+                            pou.span,
+                            format!("duplicate POU declaration `{}`", pou.name),
+                        );
+                    }
+                }
             }
         }
+
+        // 5b. Validate interface extends, signature types, and `IMPLEMENTS` conformance
+        self.validate_oop_contracts(&pending_implements);
 
         // 6. Validate struct field types & global data initializers
         for td in program
@@ -477,6 +620,7 @@ impl<'a> StChecker<'a> {
                 if !self.structs.contains_key(&key)
                     && !self.enums.contains_key(&key)
                     && !self.foreign_types.contains(&key)
+                    && !self.interfaces.contains_key(&key)
                     && !self.user_fbs.contains_key(&key)
                     && !self.pack_fbs.contains_key(&key)
                 {
@@ -502,6 +646,186 @@ impl<'a> StChecker<'a> {
         }
     }
 
+    fn validate_oop_contracts(&mut self, pending_implements: &[(String, Vec<String>, Span)]) {
+        let ifaces: Vec<(String, StInterfaceDef)> = self
+            .interfaces
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (iname, def) in &ifaces {
+            for base in &def.extends {
+                if !self.interfaces.contains_key(base) {
+                    self.push_diag(
+                        ErrorCode::ErrUnknownType,
+                        def.span,
+                        format!("interface `{iname}` extends unknown interface `{base}`"),
+                    );
+                }
+            }
+            for sig in def.methods.values() {
+                for p in &sig.params {
+                    self.check_type_ref(&p.ty, def.span);
+                }
+                self.check_type_ref(&sig.return_type, def.span);
+            }
+        }
+        for (fb_key, iface_keys, span) in pending_implements {
+            if !self.user_fbs.contains_key(fb_key) {
+                self.push_diag(
+                    ErrorCode::ErrUnknownType,
+                    *span,
+                    format!("`IMPLEMENTS` references unknown Function Block `{fb_key}`"),
+                );
+                continue;
+            }
+            for ikey in iface_keys {
+                if !self.interfaces.contains_key(ikey) {
+                    self.push_diag(
+                        ErrorCode::ErrUnknownType,
+                        *span,
+                        format!("Function Block `{fb_key}` implements unknown interface `{ikey}`"),
+                    );
+                    continue;
+                }
+                self.fb_implements
+                    .entry(fb_key.clone())
+                    .or_default()
+                    .push(ikey.clone());
+                let required = self.collect_interface_methods(ikey);
+                for (mkey, req_sig) in required {
+                    let Some(impl_def) = self.fb_methods.get(&(fb_key.clone(), mkey)).cloned()
+                    else {
+                        self.push_diag(
+                            ErrorCode::ErrUnresolvedFunction,
+                            *span,
+                            format!(
+                                "Function Block `{fb_key}` implements `{ikey}` but is missing method `{}`",
+                                req_sig.name
+                            ),
+                        );
+                        continue;
+                    };
+                    if impl_def.access != AccessModifier::Public {
+                        self.push_diag(
+                            ErrorCode::ErrTypeMismatch,
+                            impl_def.span,
+                            format!(
+                                "method `{fb_key}.{}` implementing `{ikey}` must be PUBLIC",
+                                req_sig.name
+                            ),
+                        );
+                    }
+                    if impl_def.params.len() != req_sig.params.len() {
+                        self.push_diag(
+                            ErrorCode::ErrArityMismatch,
+                            impl_def.span,
+                            format!(
+                                "method `{fb_key}.{}` has {} parameter(s), expected {}",
+                                req_sig.name,
+                                impl_def.params.len(),
+                                req_sig.params.len()
+                            ),
+                        );
+                    }
+                    if impl_def.return_type != req_sig.return_type {
+                        self.push_diag(
+                            ErrorCode::ErrReturnTypeMismatch,
+                            impl_def.span,
+                            format!(
+                                "method `{fb_key}.{}` returns `{}`, expected `{}`",
+                                req_sig.name, impl_def.return_type, req_sig.return_type
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn collect_interface_methods(&self, iface_key: &str) -> BTreeMap<String, MethodSignature> {
+        let mut out = BTreeMap::new();
+        let mut visited = BTreeSet::new();
+        self.collect_interface_methods_rec(iface_key, &mut visited, &mut out);
+        out
+    }
+
+    fn collect_interface_methods_rec(
+        &self,
+        iface_key: &str,
+        visited: &mut BTreeSet<String>,
+        out: &mut BTreeMap<String, MethodSignature>,
+    ) {
+        if !visited.insert(iface_key.to_owned()) {
+            return;
+        }
+        let Some(def) = self.interfaces.get(iface_key) else {
+            return;
+        };
+        for base in &def.extends {
+            self.collect_interface_methods_rec(base, visited, out);
+        }
+        for (k, sig) in &def.methods {
+            out.insert(k.clone(), sig.clone());
+        }
+    }
+
+    fn interface_extends(&self, sub_key: &str, super_key: &str) -> bool {
+        let mut visited = BTreeSet::new();
+        self.interface_extends_rec(sub_key, super_key, &mut visited)
+    }
+
+    fn interface_extends_rec(
+        &self,
+        cur: &str,
+        target: &str,
+        visited: &mut BTreeSet<String>,
+    ) -> bool {
+        if cur == target {
+            return true;
+        }
+        if !visited.insert(cur.to_owned()) {
+            return false;
+        }
+        let Some(def) = self.interfaces.get(cur) else {
+            return false;
+        };
+        def.extends
+            .iter()
+            .any(|b| self.interface_extends_rec(b, target, visited))
+    }
+
+    fn types_compat(&self, expected: &TypeRef, actual: &TypeRef) -> bool {
+        if types_compatible(expected, actual) {
+            return true;
+        }
+        if let TypeRef::Named { name: iface } = expected {
+            let ikey = iface.to_ascii_uppercase();
+            if self.interfaces.contains_key(&ikey) {
+                match actual {
+                    TypeRef::Fb {
+                        fb_kind: FbKind::User { fb_name },
+                    } => {
+                        let fkey = fb_name.to_ascii_uppercase();
+                        return self.fb_implements.get(&fkey).is_some_and(|list| {
+                            list.iter().any(|d| self.interface_extends(d, &ikey))
+                        });
+                    }
+                    TypeRef::Named { name: sub } => {
+                        let skey = sub.to_ascii_uppercase();
+                        if self.interfaces.contains_key(&skey) {
+                            return self.interface_extends(&skey, &ikey);
+                        }
+                    }
+                    TypeRef::Void
+                    | TypeRef::Scalar { .. }
+                    | TypeRef::Array { .. }
+                    | TypeRef::Fb { .. } => {}
+                }
+            }
+        }
+        false
+    }
+
     fn validate_data_decl(
         &mut self,
         d: &DataDecl,
@@ -518,9 +842,10 @@ impl<'a> StChecker<'a> {
                 pou_name: &d.name,
                 pou_id: &d.id,
                 imports,
+                current_fb_owner: None,
             };
             if let Some(init_ty) = self.infer_expr(init, Some(&d.ty), locals, &sctx)
-                && !types_compatible(&d.ty, &init_ty)
+                && !self.types_compat(&d.ty, &init_ty)
             {
                 self.push_diag(
                     ErrorCode::ErrTypeMismatch,
@@ -536,10 +861,54 @@ impl<'a> StChecker<'a> {
 
     fn validate_pou(&mut self, pou: &Pou, imports: &[String]) {
         let mut locals = BTreeMap::new();
+        let current_fb_owner = match &pou.kind {
+            PouKind::Method { owner_fb, .. } => Some(owner_fb.as_str()),
+            PouKind::Fb => Some(pou.name.as_str()),
+            PouKind::Ob { .. } | PouKind::Fc { .. } => None,
+        };
+        if let PouKind::Method { owner_fb, .. } = &pou.kind {
+            let owner_key = owner_fb.to_ascii_uppercase();
+            if let Some(fields) = self.user_fb_all_fields.get(&owner_key).cloned() {
+                for (fkey, fty) in fields {
+                    locals.insert(
+                        fkey,
+                        SymbolEntry::Data {
+                            ty: fty,
+                            scope: StorageScope::Var,
+                        },
+                    );
+                }
+            }
+            locals.insert(
+                "THIS".to_owned(),
+                SymbolEntry::Param {
+                    ty: TypeRef::Fb {
+                        fb_kind: FbKind::User {
+                            fb_name: owner_fb.clone(),
+                        },
+                    },
+                    writable: true,
+                },
+            );
+        } else if matches!(pou.kind, PouKind::Fb) {
+            locals.insert(
+                "THIS".to_owned(),
+                SymbolEntry::Param {
+                    ty: TypeRef::Fb {
+                        fb_kind: FbKind::User {
+                            fb_name: pou.name.clone(),
+                        },
+                    },
+                    writable: true,
+                },
+            );
+        }
+
+        let mut own_decls = BTreeSet::new();
         for p in &pou.params {
             self.check_type_ref(&p.ty, pou.span);
             let key = p.name.to_ascii_uppercase();
-            if locals.contains_key(&key) {
+            if !own_decls.insert(key.clone()) {
                 self.push_diag(
                     ErrorCode::ErrDuplicateDecl,
                     pou.span,
@@ -554,12 +923,15 @@ impl<'a> StChecker<'a> {
                 },
             );
         }
-        if let PouKind::Fc { return_type } = &pou.kind {
-            self.check_type_ref(return_type, pou.span);
+        match &pou.kind {
+            PouKind::Fc { return_type } | PouKind::Method { return_type, .. } => {
+                self.check_type_ref(return_type, pou.span);
+            }
+            PouKind::Ob { .. } | PouKind::Fb => {}
         }
         for l in &pou.locals {
             let key = l.name.to_ascii_uppercase();
-            if locals.contains_key(&key) {
+            if !own_decls.insert(key.clone()) {
                 self.push_diag(
                     ErrorCode::ErrDuplicateDecl,
                     l.span,
@@ -588,7 +960,9 @@ impl<'a> StChecker<'a> {
             }
         );
         let expected_return = match &pou.kind {
-            PouKind::Fc { return_type } => return_type.clone(),
+            PouKind::Fc { return_type } | PouKind::Method { return_type, .. } => {
+                return_type.clone()
+            }
             PouKind::Ob { .. } | PouKind::Fb => TypeRef::Void,
         };
         let sctx = StmtCtx {
@@ -598,6 +972,7 @@ impl<'a> StChecker<'a> {
             pou_name: &pou.name,
             pou_id: &pou.id,
             imports,
+            current_fb_owner,
         };
 
         if let PouBody::Statements(stmts) = &pou.body {
@@ -628,7 +1003,7 @@ impl<'a> StChecker<'a> {
                 {
                     self.check_duty_overflow(&target_ty, value, stmt.span);
                     if let Some(val_ty) = self.infer_expr(value, Some(&target_ty), locals, sctx)
-                        && !types_compatible(&target_ty, &val_ty)
+                        && !self.types_compat(&target_ty, &val_ty)
                     {
                         self.push_diag(
                             ErrorCode::ErrTypeMismatch,
@@ -638,6 +1013,15 @@ impl<'a> StChecker<'a> {
                     }
                 } else {
                     let _ = self.infer_expr(value, None, locals, sctx);
+                }
+            }
+            StmtKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } => {
+                if let Some(recv_ty) = self.infer_lvalue(receiver, stmt.span, locals, sctx) {
+                    let _ = self.check_method_call(&recv_ty, method, args, stmt.span, locals, sctx);
                 }
             }
             StmtKind::Call { callee, args } => {
@@ -1043,7 +1427,7 @@ impl<'a> StChecker<'a> {
                     *span
                 };
                 let base_ty = self.infer_lvalue(base, sp, locals, sctx)?;
-                self.check_field_access(&base_ty, field, sp)
+                self.check_field_access(&base_ty, field, sp, sctx.current_fb_owner)
             }
         }
     }
@@ -1150,10 +1534,18 @@ impl<'a> StChecker<'a> {
                     }
                 }
                 let base_ty = self.infer_expr(base, None, locals, sctx)?;
-                self.check_field_access(&base_ty, field, expr.span)
+                self.check_field_access(&base_ty, field, expr.span, sctx.current_fb_owner)
             }
             ExprKind::Call { callee, args } => {
                 self.check_call(callee, args, expr.span, locals, sctx)
+            }
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } => {
+                let recv_ty = self.infer_expr(receiver, None, locals, sctx)?;
+                self.check_method_call(&recv_ty, method, args, expr.span, locals, sctx)
             }
             ExprKind::Unary { op, operand } => {
                 let op_ty = self.infer_expr(operand, expected, locals, sctx)?;
@@ -1284,6 +1676,7 @@ impl<'a> StChecker<'a> {
         base_ty: &TypeRef,
         field: &str,
         span: Span,
+        owner: Option<&str>,
     ) -> Option<TypeRef> {
         let fkey = field.to_ascii_uppercase();
         match base_ty {
@@ -1301,7 +1694,15 @@ impl<'a> StChecker<'a> {
                 );
                 None
             }
-            TypeRef::Fb { .. } => {
+            TypeRef::Fb { fb_kind } => {
+                if let FbKind::User { fb_name } = fb_kind
+                    && owner.is_some_and(|o| o.eq_ignore_ascii_case(fb_name))
+                    && let Some(all_fields) =
+                        self.user_fb_all_fields.get(&fb_name.to_ascii_uppercase())
+                    && let Some(ft) = all_fields.get(&fkey)
+                {
+                    return Some(ft.clone());
+                }
                 let fields = self.fb_fields_for_type(base_ty);
                 if let Some(ft) = fields.get(&fkey) {
                     Some(ft.clone())
@@ -1323,6 +1724,123 @@ impl<'a> StChecker<'a> {
                 None
             }
         }
+    }
+
+    fn check_method_call(
+        &mut self,
+        receiver_ty: &TypeRef,
+        method: &str,
+        args: &[CallArg],
+        span: Span,
+        locals: &BTreeMap<String, SymbolEntry>,
+        sctx: &StmtCtx<'_>,
+    ) -> Option<TypeRef> {
+        let mkey = method.to_ascii_uppercase();
+        let (params, ret_ty, qual_name): (Vec<ParamDecl>, TypeRef, String) = match receiver_ty {
+            TypeRef::Fb {
+                fb_kind: FbKind::User { fb_name },
+            } => {
+                let fkey = fb_name.to_ascii_uppercase();
+                let Some(def) = self.fb_methods.get(&(fkey, mkey)).cloned() else {
+                    self.push_diag(
+                        ErrorCode::ErrUnresolvedFunction,
+                        span,
+                        format!("Function Block `{fb_name}` has no method `{method}`"),
+                    );
+                    return None;
+                };
+                if def.access != AccessModifier::Public
+                    && !sctx
+                        .current_fb_owner
+                        .is_some_and(|o| o.eq_ignore_ascii_case(fb_name))
+                {
+                    self.push_diag(
+                        ErrorCode::ErrTypeMismatch,
+                        span,
+                        format!(
+                            "cannot invoke non-public method `{fb_name}.{method}` ({:?}) from outside `{fb_name}`",
+                            def.access
+                        ),
+                    );
+                }
+                (def.params, def.return_type, format!("{fb_name}.{method}"))
+            }
+            TypeRef::Named { name: iface } => {
+                let ikey = iface.to_ascii_uppercase();
+                if !self.interfaces.contains_key(&ikey) {
+                    self.push_diag(
+                        ErrorCode::ErrTypeMismatch,
+                        span,
+                        format!(
+                            "type `{receiver_ty}` does not support method call `.{method}(...)`"
+                        ),
+                    );
+                    return None;
+                }
+                let methods = self.collect_interface_methods(&ikey);
+                let Some(sig) = methods.get(&mkey).cloned() else {
+                    self.push_diag(
+                        ErrorCode::ErrUnresolvedFunction,
+                        span,
+                        format!("interface `{iface}` has no method `{method}`"),
+                    );
+                    return None;
+                };
+                (sig.params, sig.return_type, format!("{iface}.{method}"))
+            }
+            TypeRef::Void | TypeRef::Scalar { .. } | TypeRef::Array { .. } | TypeRef::Fb { .. } => {
+                self.push_diag(
+                    ErrorCode::ErrTypeMismatch,
+                    span,
+                    format!("type `{receiver_ty}` does not support method call `.{method}(...)`"),
+                );
+                return None;
+            }
+        };
+
+        if args.len() != params.len() {
+            self.push_diag(
+                ErrorCode::ErrArityMismatch,
+                span,
+                format!(
+                    "method `{qual_name}` expects {} argument(s), found {}",
+                    params.len(),
+                    args.len()
+                ),
+            );
+            return Some(ret_ty);
+        }
+        for (idx, arg) in args.iter().enumerate() {
+            let param = if let Some(aname) = &arg.name {
+                let Some(p) = params.iter().find(|p| p.name.eq_ignore_ascii_case(aname)) else {
+                    self.push_diag(
+                        ErrorCode::ErrArityMismatch,
+                        arg.span,
+                        format!("unknown named argument `{aname}` in call to `{qual_name}`"),
+                    );
+                    continue;
+                };
+                p
+            } else if let Some(p) = params.get(idx) {
+                p
+            } else {
+                continue;
+            };
+            self.check_duty_overflow(&param.ty, &arg.value, arg.span);
+            if let Some(actual) = self.infer_expr(&arg.value, Some(&param.ty), locals, sctx)
+                && !self.types_compat(&param.ty, &actual)
+            {
+                self.push_diag(
+                    ErrorCode::ErrTypeMismatch,
+                    arg.span,
+                    format!(
+                        "argument `{}` to `{qual_name}` has type `{actual}`, expected `{}`",
+                        param.name, param.ty
+                    ),
+                );
+            }
+        }
+        Some(ret_ty)
     }
 
     fn is_untyped_numeric_literal(&self, expr: &Expr) -> bool {
@@ -1546,7 +2064,7 @@ impl<'a> StChecker<'a> {
                 };
                 self.check_duty_overflow(&param.ty, &arg.value, arg.span);
                 if let Some(actual) = self.infer_expr(&arg.value, Some(&param.ty), locals, sctx)
-                    && !types_compatible(&param.ty, &actual)
+                    && !self.types_compat(&param.ty, &actual)
                 {
                     self.push_diag(
                         ErrorCode::ErrTypeMismatch,
@@ -2157,6 +2675,7 @@ fn eval_const_int(expr: &Expr) -> Option<i128> {
         | ExprKind::Index { .. }
         | ExprKind::Field { .. }
         | ExprKind::Call { .. }
+        | ExprKind::MethodCall { .. }
         | ExprKind::Unary {
             op: UnaryOp::Not | UnaryOp::BitNot,
             ..

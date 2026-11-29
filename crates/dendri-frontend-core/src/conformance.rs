@@ -640,6 +640,30 @@ impl Normalizer {
                 variants: variants.clone(),
                 span: Span::default(),
             },
+            TypeDecl::Interface {
+                id,
+                name,
+                extends,
+                methods,
+                span: _,
+            } => TypeDecl::Interface {
+                id: self.id(id),
+                name: name.clone(),
+                extends: extends.clone(),
+                methods: methods.clone(),
+                span: Span::default(),
+            },
+            TypeDecl::Implements {
+                id,
+                fb_name,
+                interfaces,
+                span: _,
+            } => TypeDecl::Implements {
+                id: self.id(id),
+                fb_name: fb_name.clone(),
+                interfaces: interfaces.clone(),
+                span: Span::default(),
+            },
             TypeDecl::Foreign {
                 id,
                 name,
@@ -712,6 +736,22 @@ impl Normalizer {
             },
             StmtKind::Call { callee, args } => StmtKind::Call {
                 callee: callee.clone(),
+                args: args
+                    .iter()
+                    .map(|a| dendri_ast::CallArg {
+                        name: a.name.clone(),
+                        value: a.value.strip_spans(),
+                        span: Span::default(),
+                    })
+                    .collect(),
+            },
+            StmtKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } => StmtKind::MethodCall {
+                receiver: receiver.strip_spans(),
+                method: method.clone(),
                 args: args
                     .iter()
                     .map(|a| dendri_ast::CallArg {

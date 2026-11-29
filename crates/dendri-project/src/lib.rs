@@ -398,4 +398,107 @@ rogue_unknown_key = true
         let (_fid, loaded) = load_project_path(&path, &mut sm).unwrap();
         assert_eq!(loaded.meta.name, "Uno-PLC-Conveyor-Cell");
     }
+
+    #[test]
+    fn asl_oop_v1_toml_roundtrip() {
+        let oop_toml = r#"
+[project]
+schema_version = "2.0"
+asl_version = "0.1.0"
+requires = ["asl-core@1", "asl-oop@1"]
+name = "OopRoundtrip"
+
+[[boards]]
+id = "plc_a"
+profile = "plc-1200-open-1214"
+authoring_language = "st"
+execution = "plc_scan"
+scan_period_us = 10000
+
+[boards.program]
+imports = ["std.iec.timers"]
+
+[[boards.program.types]]
+kind = "interface"
+id = "n_iface_act"
+name = "IActuator"
+extends = []
+[[boards.program.types.methods]]
+name = "SetSpeed"
+return_type = { kind = "void" }
+[[boards.program.types.methods.params]]
+name = "v"
+direction = "in"
+ty = { kind = "scalar", ty = { name = "dint" } }
+
+[[boards.program.types]]
+kind = "implements"
+id = "n_impl_motor"
+fb_name = "Motor"
+interfaces = ["IActuator"]
+
+[[boards.program.data]]
+id = "n_d_m"
+name = "m"
+scope = "var"
+ty = { kind = "fb", fb_kind = { name = "user", fb_name = "Motor" } }
+
+[[boards.program.pous]]
+id = "n_fb_motor"
+name = "Motor"
+kind = { pou_kind = "fb" }
+body_kind = "statements"
+
+[[boards.program.pous.locals]]
+id = "n_l_spd"
+name = "speed"
+scope = "var"
+ty = { kind = "scalar", ty = { name = "dint" } }
+
+[[boards.program.pous]]
+id = "n_m_set"
+name = "SetSpeed"
+kind = { pou_kind = "method", owner_fb = "Motor", access = "public", return_type = { kind = "void" } }
+body_kind = "statements"
+
+[[boards.program.pous.params]]
+name = "v"
+direction = "in"
+ty = { kind = "scalar", ty = { name = "dint" } }
+
+[[boards.program.pous.body]]
+kind = "assign"
+id = "n_s1"
+target = "THIS.speed"
+value = "v"
+
+[[boards.program.pous]]
+id = "n_ob_main"
+name = "OB_MAIN"
+kind = { pou_kind = "ob", ob = { type = "main" } }
+body_kind = "statements"
+
+[[boards.program.pous.body]]
+kind = "method_call"
+id = "n_s2"
+receiver = "m"
+method = "SetSpeed"
+args = [{ value = "42" }]
+"#;
+
+        let proj = load_project_str(oop_toml, None).unwrap();
+        assert_eq!(proj.meta.requires, vec!["asl-core@1", "asl-oop@1"]);
+        assert_eq!(proj.boards[0].program.types.len(), 2);
+        let serialized = to_toml_string(&proj).unwrap();
+        let reparsed = load_project_str(&serialized, None).unwrap();
+        assert_eq!(reparsed.meta, proj.meta);
+        assert_eq!(
+            reparsed.boards[0].program.types.len(),
+            proj.boards[0].program.types.len()
+        );
+        assert_eq!(
+            reparsed.boards[0].program.pous.len(),
+            proj.boards[0].program.pous.len()
+        );
+    }
 }

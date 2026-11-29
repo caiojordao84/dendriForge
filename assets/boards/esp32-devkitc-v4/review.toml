@@ -1,0 +1,12 @@
+schema_version = "2.0"
+reviewer = "caio"
+reviewed_on = "2026-11-28"
+physical_render_sha256 = "a8e48248960cb0b421cd0bfb50c1e5088b1b4ff907d1df87dbb5909c53e17d97"
+schematic_render_sha256 = "a8370b8b418b7e79d20dd4fdfb49a703c78339fac3d566f3d15a5d3bf9761873"
+conformity_claimed = false
+
+[checklist]
+grid_and_pins_verified = true
+symbology_style_checked = true
+datasheet_params_cited = true
+provenance_verified = true

@@ -210,6 +210,16 @@ pub(crate) fn shift_expr_spans(expr: &mut Expr, offset: u32) {
                 shift_call_arg_spans(arg, offset);
             }
         }
+        ExprKind::MethodCall {
+            receiver,
+            method: _,
+            args,
+        } => {
+            shift_expr_spans(receiver, offset);
+            for arg in args {
+                shift_call_arg_spans(arg, offset);
+            }
+        }
         ExprKind::Unary { op: _, operand } => {
             shift_expr_spans(operand, offset);
         }

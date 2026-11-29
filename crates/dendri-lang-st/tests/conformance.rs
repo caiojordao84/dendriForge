@@ -1007,14 +1007,23 @@ END_PROGRAM
         .parse(st_foreign_src, &ctx)
         .expect("ST Foreign constructs should preserve cleanly");
     assert_eq!(parsed.value.program.types.len(), 4);
-    assert!(
-        parsed
-            .value
-            .program
-            .types
-            .iter()
-            .all(|t| matches!(t, TypeDecl::Foreign { language, .. } if language == "st"))
-    );
+    assert!(matches!(
+        &parsed.value.program.types[0],
+        TypeDecl::Foreign { language, .. } if language == "st"
+    ));
+    // `INTERFACE IMotor` is now first-class `asl-oop@1` (`DEF-004` closed in wave-2-gate).
+    assert!(matches!(
+        &parsed.value.program.types[1],
+        TypeDecl::Interface { name, methods, .. } if name == "IMotor" && methods.len() == 1
+    ));
+    assert!(matches!(
+        &parsed.value.program.types[2],
+        TypeDecl::Foreign { language, .. } if language == "st"
+    ));
+    assert!(matches!(
+        &parsed.value.program.types[3],
+        TypeDecl::Foreign { language, .. } if language == "st"
+    ));
 
     if let PouBody::Statements(stmts) = &parsed.value.program.pous[0].body {
         assert!(matches!(
@@ -3341,4 +3350,162 @@ fn st_regression_6_derived_ladder_sorting_midrung_reset_fb_pins_and_parallel_or(
         "derived Ladder ST must parse cleanly via StFrontend::parse, got: {:?}\nEmitted:\n{emitted}",
         reparsed.err()
     );
+}
+
+#[test]
+fn st_asl_oop_v1_methods_and_interfaces_roundtrip_and_vm() {
+    let ctx = plc_ctx();
+    let frontend = StFrontend::new();
+
+    let st_src = r#"
+INTERFACE IIdentifiable
+    METHOD GetId : DINT
+    END_METHOD
+END_INTERFACE
+
+INTERFACE IActuator EXTENDS IIdentifiable
+    METHOD SetSpeed
+        VAR_INPUT
+            target : DINT;
+        END_VAR
+    END_METHOD
+    METHOD GetSpeed : DINT
+    END_METHOD
+END_INTERFACE
+
+FUNCTION_BLOCK DcMotor IMPLEMENTS IActuator
+    VAR
+        speed : DINT;
+    END_VAR
+    METHOD GetId : DINT
+        GetId := 1;
+    END_METHOD
+    METHOD PRIVATE Clamp : DINT
+        VAR_INPUT
+            v : DINT;
+        END_VAR
+        IF v > 100 THEN
+            Clamp := 100;
+        ELSE
+            Clamp := v;
+        END_IF;
+    END_METHOD
+    METHOD SetSpeed
+        VAR_INPUT
+            target : DINT;
+        END_VAR
+        THIS.speed := THIS.Clamp(target);
+    END_METHOD
+    METHOD GetSpeed : DINT
+        GetSpeed := speed;
+    END_METHOD
+END_FUNCTION_BLOCK
+
+FUNCTION_BLOCK GearMotor IMPLEMENTS IActuator
+    VAR
+        speed : DINT;
+    END_VAR
+    METHOD GetId : DINT
+        GetId := 2;
+    END_METHOD
+    METHOD SetSpeed
+        VAR_INPUT
+            target : DINT;
+        END_VAR
+        speed := target * 2;
+    END_METHOD
+    METHOD GetSpeed : DINT
+        GetSpeed := THIS.speed;
+    END_METHOD
+END_FUNCTION_BLOCK
+
+FUNCTION DriveAndRead : DINT
+    VAR_IN_OUT
+        dev : IActuator;
+    END_VAR
+    VAR_INPUT
+        cmd : DINT;
+    END_VAR
+    dev.SetSpeed(cmd);
+    DriveAndRead := dev.GetSpeed() + dev.GetId();
+END_FUNCTION
+
+VAR_GLOBAL
+    m1 : DcMotor;
+    m2 : GearMotor;
+    r1 : DINT;
+    r2 : DINT;
+    after1 : DINT;
+    after2 : DINT;
+END_VAR
+
+PROGRAM OB_MAIN
+    r1 := DriveAndRead(m1, 150);
+    r2 := DriveAndRead(m2, 35);
+    after1 := m1.GetSpeed();
+    after2 := m2.GetSpeed();
+END_PROGRAM
+"#;
+
+    let parsed = frontend
+        .parse(st_src, &ctx)
+        .expect("ST asl-oop@1 program should parse and typecheck cleanly");
+
+    // 1. Lossless canonical ST -> ASL -> ST -> ASL round-trip!
+    let _reparsed = verify_frontend_roundtrip(&frontend, &parsed.value, &ctx)
+        .expect("ST asl-oop@1 round-trip must be lossless");
+
+    // 2. Validate through full `dendri-validate` with `requires = ["asl-core@1", "asl-oop@1"]`!
+    use dendri_ast::{AuthoringLanguage, Board, BoardLayout, ExecutionKind, Project, ProjectMeta};
+    use dendri_validate::{MemoryProfileCatalog, ValidateOptions, validate_project};
+    use dendri_vm::{BoardVm, MemoryBoardIo, Value, VmConfig};
+
+    let board = Board {
+        id: "plc_oop".to_owned(),
+        profile: "plc-1200-open-1214".to_owned(),
+        authoring_language: AuthoringLanguage::St,
+        execution: ExecutionKind::PlcScan,
+        scan_period_us: Some(10_000),
+        layout: BoardLayout::default(),
+        program: parsed.value.program.clone(),
+        comments: parsed.value.comments.clone(),
+        assumptions: Vec::new(),
+        presentation: parsed.value.presentation.clone(),
+        span: Span::default(),
+    };
+    let project = Project {
+        meta: ProjectMeta {
+            schema_version: "2.0".to_owned(),
+            asl_version: "0.1.0".to_owned(),
+            requires: vec!["asl-core@1".to_owned(), "asl-oop@1".to_owned()],
+            name: "StOopTest".to_owned(),
+            author: String::new(),
+            description: String::new(),
+        },
+        libraries: Vec::new(),
+        packs: Vec::new(),
+        boards: vec![board.clone()],
+        components: Vec::new(),
+        wires: Vec::new(),
+        comments: Vec::new(),
+    };
+    let cat = MemoryProfileCatalog::builtin_reference();
+    let diag_bag = validate_project(&project, &cat, &ValidateOptions::default());
+    assert!(
+        !diag_bag.has_errors(),
+        "expected zero validation errors for ST asl-oop@1 project, got: {:?}",
+        diag_bag.all()
+    );
+
+    // 3. Execute on `BoardVm` and assert exact polymorphic dispatch + THIS + IN_OUT writeback!
+    let mut vm = BoardVm::new(&board, VmConfig::default()).expect("BoardVm compile");
+    let mut io = MemoryBoardIo::default();
+    vm.run_plc_scan(10_000, &mut io).expect("PLC scan");
+
+    // DcMotor clamps 150 -> 100, GetId() = 1 -> r1 = 101; GearMotor doubles 35 -> 70, GetId() = 2 -> r2 = 72
+    assert_eq!(vm.get_global("r1"), Some(&Value::Dint(101)));
+    assert_eq!(vm.get_global("r2"), Some(&Value::Dint(72)));
+    // IN_OUT writeback persisted mutations to both concrete FB globals!
+    assert_eq!(vm.get_global("after1"), Some(&Value::Dint(100)));
+    assert_eq!(vm.get_global("after2"), Some(&Value::Dint(70)));
 }

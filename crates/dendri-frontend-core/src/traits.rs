@@ -301,7 +301,7 @@ impl LanguageCapabilities {
         }
     }
 
-    /// Standard capabilities for the Wave 1 IEC 61131-3 ST frontend (`dendri-lang-st`, `DEF-006`).
+    /// Standard capabilities for the Wave 1 + Wave 2 Gate IEC 61131-3 ST frontend (`dendri-lang-st`, `DEF-006`, `DEF-004`).
     #[must_use]
     pub fn st(dialect: StCommentDialect, comment_encoding: CommentEncoding) -> Self {
         Self {
@@ -309,7 +309,7 @@ impl LanguageCapabilities {
             supports_nested_paren_comments: dialect.supports_nested_paren_comments(),
             supports_line_comments: dialect.supports_line_comments(),
             comment_encoding,
-            capabilities: vec!["asl-core@1".to_owned()],
+            capabilities: vec!["asl-core@1".to_owned(), "asl-oop@1".to_owned()],
             st_dialect: Some(dialect),
         }
     }
@@ -647,6 +647,118 @@ impl BoardContext {
         ctx
     }
 
+    /// Preconfigured [`BoardContext`] matching certified `esp32-devkitc-v4` (`int_bits = 32`,
+    /// 12-bit ADC1 + 8-bit DAC + 10-bit LEDC PWM + MicroPython `u16` codecs).
+    #[must_use]
+    pub fn esp32_devkitc_v4(board_id: impl Into<String>) -> Self {
+        let adc_12bit = Codec {
+            id: "esp32_adc1_12bit".to_owned(),
+            kind: CodecKind::Span,
+            d: 4_095,
+            n_max: 4_095,
+            source_ref: Some(
+                "Espressif ESP32 Technical Reference Manual §29.3 (12-bit SAR ADC1)".to_owned(),
+            ),
+        };
+        let mpy_adc_u16 = Codec {
+            id: "mpy_adc_u16".to_owned(),
+            kind: CodecKind::Span,
+            d: 65_535,
+            n_max: 65_535,
+            source_ref: Some(
+                "MicroPython machine.ADC.read_u16() normalized 16-bit unsigned span".to_owned(),
+            ),
+        };
+        let dac_8bit = Codec {
+            id: "esp32_dac_8bit".to_owned(),
+            kind: CodecKind::Span,
+            d: 255,
+            n_max: 255,
+            source_ref: Some(
+                "Espressif ESP32 Technical Reference Manual §29.5 (8-bit DAC1/DAC2)".to_owned(),
+            ),
+        };
+        let ledc_10bit = Codec {
+            id: "esp32_ledc_10bit".to_owned(),
+            kind: CodecKind::Span,
+            d: 1_023,
+            n_max: 1_023,
+            source_ref: Some(
+                "Espressif ESP32 Technical Reference Manual §14 (LEDC 10-bit PWM)".to_owned(),
+            ),
+        };
+        let mpy_pwm_u16 = Codec {
+            id: "mpy_pwm_u16".to_owned(),
+            kind: CodecKind::Span,
+            d: 65_535,
+            n_max: 65_535,
+            source_ref: Some(
+                "MicroPython machine.PWM.duty_u16() normalized 16-bit unsigned duty span"
+                    .to_owned(),
+            ),
+        };
+        let mut ctx = Self::new(board_id, "esp32-devkitc-v4", 32);
+        ctx.default_adc_codec = Some(adc_12bit.clone());
+        for c in [adc_12bit, mpy_adc_u16, dac_8bit, ledc_10bit, mpy_pwm_u16] {
+            ctx.codecs.insert(c.id.clone(), c);
+        }
+        ctx
+    }
+
+    /// Preconfigured [`BoardContext`] matching certified `raspberry-pi-pico` (`int_bits = 32`,
+    /// RP2040 12-bit SAR ADC + MicroPython `read_u16`/`duty_u16` codecs).
+    #[must_use]
+    pub fn raspberry_pi_pico(board_id: impl Into<String>) -> Self {
+        let adc_12bit = Codec {
+            id: "rp2040_adc_12bit".to_owned(),
+            kind: CodecKind::Span,
+            d: 4_095,
+            n_max: 4_095,
+            source_ref: Some(
+                "Raspberry Pi RP2040 Datasheet §4.9 (12-bit SAR ADC, 0..3.3 V)".to_owned(),
+            ),
+        };
+        let mpy_adc_u16 = Codec {
+            id: "mpy_adc_u16".to_owned(),
+            kind: CodecKind::Span,
+            d: 65_535,
+            n_max: 65_535,
+            source_ref: Some(
+                "MicroPython ports/rp2/machine_adc.c ADC.read_u16() normalized 16-bit span"
+                    .to_owned(),
+            ),
+        };
+        let mpy_pwm_u16 = Codec {
+            id: "mpy_pwm_u16".to_owned(),
+            kind: CodecKind::Span,
+            d: 65_535,
+            n_max: 65_535,
+            source_ref: Some(
+                "MicroPython ports/rp2/machine_pwm.c PWM.duty_u16() normalized 16-bit span"
+                    .to_owned(),
+            ),
+        };
+        let mut ctx = Self::new(board_id, "raspberry-pi-pico", 32);
+        ctx.default_adc_codec = Some(adc_12bit.clone());
+        for c in [adc_12bit, mpy_adc_u16, mpy_pwm_u16] {
+            ctx.codecs.insert(c.id.clone(), c);
+        }
+        ctx
+    }
+
+    /// Resolves a preconfigured [`BoardContext`] for any certified profile ID, falling back to
+    /// a generic 32-bit board context for custom profiles.
+    #[must_use]
+    pub fn for_profile(board_id: impl Into<String>, profile_id: &str) -> Self {
+        match profile_id {
+            "arduino-uno-r3" => Self::arduino_uno_r3(board_id),
+            "plc-1200-open-1214" => Self::plc_1200_open_1214(board_id),
+            "esp32-devkitc-v4" => Self::esp32_devkitc_v4(board_id),
+            "raspberry-pi-pico" => Self::raspberry_pi_pico(board_id),
+            other => Self::new(board_id, other, 32),
+        }
+    }
+
     /// Registers a bidirectional board port <-> IEC direct address mapping.
     pub fn register_iec_mapping(
         &mut self,
@@ -838,6 +950,27 @@ mod tests {
         assert_eq!(plc.port_for_iec("%IW64"), Some("IW64"));
         assert_eq!(plc.iec_for_port("Ia.0"), Some("%IX0.0"));
         assert_eq!(plc.iec_for_port("IW66"), Some("%IW66"));
+
+        let esp = BoardContext::for_profile("esp_main", "esp32-devkitc-v4");
+        assert_eq!(esp.int_bits, 32);
+        assert_eq!(esp.c_int_asl_type(), ScalarType::Dint);
+        assert_eq!(esp.default_adc_codec.as_ref().unwrap().d, 4_095);
+        assert!(esp.codecs.contains_key("mpy_adc_u16"));
+        assert!(esp.codecs.contains_key("mpy_pwm_u16"));
+        for codec in esp.codecs.values() {
+            assert!(codec.validate().is_ok());
+        }
+
+        let pico = BoardContext::for_profile("pico_main", "raspberry-pi-pico");
+        assert_eq!(pico.int_bits, 32);
+        assert_eq!(pico.c_int_asl_type(), ScalarType::Dint);
+        assert_eq!(pico.default_adc_codec.as_ref().unwrap().d, 4_095);
+        assert!(pico.codecs.contains_key("rp2040_adc_12bit"));
+        assert!(pico.codecs.contains_key("mpy_adc_u16"));
+        assert!(pico.codecs.contains_key("mpy_pwm_u16"));
+        for codec in pico.codecs.values() {
+            assert!(codec.validate().is_ok());
+        }
     }
 
     #[test]

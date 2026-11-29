@@ -1114,7 +1114,10 @@ fn build_export_bundle(
                 .types
                 .iter()
                 .filter(|td| match td {
-                    TypeDecl::Struct { .. } | TypeDecl::Enum { .. } => true,
+                    TypeDecl::Struct { .. }
+                    | TypeDecl::Enum { .. }
+                    | TypeDecl::Interface { .. }
+                    | TypeDecl::Implements { .. } => true,
                     TypeDecl::Foreign { name, .. } => name
                         .as_deref()
                         .is_some_and(|n| referenced_type_names.contains(n)),

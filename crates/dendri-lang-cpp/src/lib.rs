@@ -235,6 +235,7 @@ fn prefix_stmts(stmts: &mut [Stmt], prefix: &str) {
             }
             StmtKind::Assign { .. }
             | StmtKind::Call { .. }
+            | StmtKind::MethodCall { .. }
             | StmtKind::FbInvoke { .. }
             | StmtKind::Break
             | StmtKind::Continue
@@ -253,6 +254,8 @@ fn prefix_bundle_ids(bundle: &mut BoardProgramBundle, prefix: &str) {
         match td {
             TypeDecl::Struct { id, .. }
             | TypeDecl::Enum { id, .. }
+            | TypeDecl::Interface { id, .. }
+            | TypeDecl::Implements { id, .. }
             | TypeDecl::Foreign { id, .. } => prefix_node_id(id, prefix),
         }
     }

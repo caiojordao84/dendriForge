@@ -2303,6 +2303,179 @@ fn ladder_projection_sorts_cells_and_materializes_rail_against_mid_rung_reset() 
     assert!(!reparsed.value.program.pous.is_empty());
 }
 
+#[test]
+fn wave2_certified_esp32_and_pico_roundtrip_32bit_pins_and_validate() {
+    let fe = CppFrontend::new();
+    let catalog = MemoryProfileCatalog::builtin_reference();
+
+    // 1. ESP32 DevKitC v4 (32-bit int -> DINT, LED_BUILTIN -> GPIO2, analogRead(32) -> GPIO32, PWM -> GPIO4)
+    let esp_ctx = BoardContext::esp32_devkitc_v4("esp");
+    let esp_src = r#"#include <Arduino.h>
+#include <stdint.h>
+
+const int SENSOR_PIN = 32;
+const int PWM_PIN = 4;
+int ticks = 0;
+
+void setup() {
+    pinMode(LED_BUILTIN, OUTPUT);
+    pinMode(PWM_PIN, OUTPUT);
+}
+
+void loop() {
+    ticks = ticks + 1;
+    if (ticks > 10) {
+        digitalWrite(LED_BUILTIN, HIGH);
+    } else {
+        digitalWrite(LED_BUILTIN, LOW);
+    }
+    analogWrite(PWM_PIN, analogRead(SENSOR_PIN));
+    delay(10);
+}
+"#;
+    let esp_parsed = fe.parse(esp_src, &esp_ctx).expect("parse ESP32 C++");
+    assert!(
+        esp_parsed
+            .value
+            .program
+            .hardware
+            .iter()
+            .any(|h| h.pin == "GPIO2" && h.kind == HardwareKind::DigitalOut)
+    );
+    assert!(
+        esp_parsed
+            .value
+            .program
+            .hardware
+            .iter()
+            .any(|h| h.pin == "GPIO32" && h.kind == HardwareKind::AnalogIn)
+    );
+    assert!(
+        esp_parsed
+            .value
+            .program
+            .hardware
+            .iter()
+            .any(|h| h.pin == "GPIO4" && h.kind == HardwareKind::PwmOut)
+    );
+    assert!(
+        esp_parsed
+            .value
+            .program
+            .data
+            .iter()
+            .any(|d| d.name == "ticks" && d.ty == TypeRef::scalar(ScalarType::Dint))
+    );
+    verify_frontend_roundtrip(&fe, &esp_parsed.value, &esp_ctx).expect("ESP32 C++ roundtrip");
+
+    // 2. Raspberry Pi Pico (32-bit int -> DINT, LED_BUILTIN -> GP25, analogRead(26) -> GP26, PWM -> GP2)
+    let pico_ctx = BoardContext::raspberry_pi_pico("pico");
+    let pico_src = r#"#include <Arduino.h>
+#include <stdint.h>
+
+const int ADC_PIN = 26;
+const int PWM_PIN = 2;
+int samples = 0;
+
+void setup() {
+    pinMode(LED_BUILTIN, OUTPUT);
+    pinMode(PWM_PIN, OUTPUT);
+}
+
+void loop() {
+    samples = samples + 1;
+    digitalWrite(LED_BUILTIN, samples > 5);
+    analogWrite(PWM_PIN, analogRead(ADC_PIN));
+    delay(5);
+}
+"#;
+    let pico_parsed = fe.parse(pico_src, &pico_ctx).expect("parse Pico C++");
+    assert!(
+        pico_parsed
+            .value
+            .program
+            .hardware
+            .iter()
+            .any(|h| h.pin == "GP25" && h.kind == HardwareKind::DigitalOut)
+    );
+    assert!(
+        pico_parsed
+            .value
+            .program
+            .hardware
+            .iter()
+            .any(|h| h.pin == "GP26" && h.kind == HardwareKind::AnalogIn)
+    );
+    assert!(
+        pico_parsed
+            .value
+            .program
+            .hardware
+            .iter()
+            .any(|h| h.pin == "GP2" && h.kind == HardwareKind::PwmOut)
+    );
+    assert!(
+        pico_parsed
+            .value
+            .program
+            .data
+            .iter()
+            .any(|d| d.name == "samples" && d.ty == TypeRef::scalar(ScalarType::Dint))
+    );
+    verify_frontend_roundtrip(&fe, &pico_parsed.value, &pico_ctx).expect("Pico C++ roundtrip");
+
+    // 3. Validate both boards together through dendri-validate against builtin_reference()
+    let proj = Project {
+        meta: ProjectMeta {
+            schema_version: "2.0".to_owned(),
+            asl_version: "2.0".to_owned(),
+            requires: vec!["asl-core@1".to_owned()],
+            name: "wave2_cpp_boards".to_owned(),
+            author: String::new(),
+            description: String::new(),
+        },
+        libraries: vec![],
+        packs: vec![],
+        comments: vec![],
+        boards: vec![
+            Board {
+                id: "esp".to_owned(),
+                profile: "esp32-devkitc-v4".to_owned(),
+                authoring_language: AuthoringLanguage::Cpp,
+                execution: ExecutionKind::Cooperative,
+                scan_period_us: None,
+                layout: BoardLayout::default(),
+                program: esp_parsed.value.program,
+                comments: esp_parsed.value.comments,
+                assumptions: esp_parsed.value.assumptions,
+                presentation: esp_parsed.value.presentation,
+                span: Span::default(),
+            },
+            Board {
+                id: "pico".to_owned(),
+                profile: "raspberry-pi-pico".to_owned(),
+                authoring_language: AuthoringLanguage::Cpp,
+                execution: ExecutionKind::Cooperative,
+                scan_period_us: None,
+                layout: BoardLayout::default(),
+                program: pico_parsed.value.program,
+                comments: pico_parsed.value.comments,
+                assumptions: pico_parsed.value.assumptions,
+                presentation: pico_parsed.value.presentation,
+                span: Span::default(),
+            },
+        ],
+        components: vec![],
+        wires: vec![],
+    };
+    let bag = validate_project(&proj, &catalog, &ValidateOptions::default());
+    assert!(
+        !bag.has_errors(),
+        "unexpected validation errors on ESP32 + Pico C++ project: {:?}",
+        bag.all()
+    );
+}
+
 proptest! {
     #[test]
     fn proptest_lossless_asl_roundtrip_16bit_and_32bit(

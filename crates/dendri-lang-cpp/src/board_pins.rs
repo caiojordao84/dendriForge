@@ -20,6 +20,28 @@ const UNO_DIGITAL_PINS: &[&str] = &[
     "D0", "D1", "D2", "D3", "D4", "D5", "D6", "D7", "D8", "D9", "D10", "D11", "D12", "D13",
 ];
 
+/// Certified bidirectional GPIO/PWM pins on `esp32-devkitc-v4`.
+const ESP32_BIDIR_PINS: &[&str] = &[
+    "GPIO2", "GPIO4", "GPIO5", "GPIO12", "GPIO13", "GPIO14", "GPIO15", "GPIO16", "GPIO17",
+    "GPIO18", "GPIO19", "GPIO21", "GPIO22", "GPIO23", "GPIO25", "GPIO26", "GPIO27", "GPIO32",
+    "GPIO33",
+];
+
+/// Certified input-only ADC1 GPIO pins on `esp32-devkitc-v4` (ESP32 Datasheet §2.2).
+const ESP32_INPUT_ONLY_PINS: &[&str] = &["GPIO34", "GPIO35", "GPIO36", "GPIO39"];
+
+/// Certified ADC1 analog-input pins on `esp32-devkitc-v4`.
+const ESP32_ANALOG_PINS: &[&str] = &["GPIO32", "GPIO33", "GPIO34", "GPIO35", "GPIO36", "GPIO39"];
+
+/// Certified GPIO/PWM pins on `raspberry-pi-pico` (RP2040).
+const PICO_GPIO_PINS: &[&str] = &[
+    "GP0", "GP1", "GP2", "GP3", "GP4", "GP5", "GP6", "GP7", "GP8", "GP9", "GP10", "GP11", "GP12",
+    "GP15", "GP16", "GP17", "GP18", "GP19", "GP22", "GP25", "GP26", "GP27", "GP28",
+];
+
+/// Certified SAR ADC analog-input pins on `raspberry-pi-pico` (`ADC0..ADC2`).
+const PICO_ANALOG_PINS: &[&str] = &["GP26", "GP27", "GP28"];
+
 /// Direct AVR / ATmega328P MCU register identifiers preserved verbatim as `Foreign(F0)`.
 const AVR_REGISTERS: &[&str] = &[
     "PORTA", "PORTB", "PORTC", "PORTD", "PORTE", "PORTF", "PORTG", "PORTH", "PORTJ", "PORTK",
@@ -67,6 +89,18 @@ pub(crate) fn is_arduino_uno_r3(ctx: &BoardContext) -> bool {
     ctx.profile_id == "arduino-uno-r3"
 }
 
+/// Returns `true` iff `ctx` targets the certified `esp32-devkitc-v4` board profile.
+#[must_use]
+pub(crate) fn is_esp32_devkitc_v4(ctx: &BoardContext) -> bool {
+    ctx.profile_id == "esp32-devkitc-v4"
+}
+
+/// Returns `true` iff `ctx` targets the certified `raspberry-pi-pico` board profile.
+#[must_use]
+pub(crate) fn is_raspberry_pi_pico(ctx: &BoardContext) -> bool {
+    ctx.profile_id == "raspberry-pi-pico"
+}
+
 /// Returns `true` iff `ident` is a direct AVR/MCU register name (`PORTB`, `DDRB`, `TCCR0A`, etc.).
 #[must_use]
 pub(crate) fn is_avr_register(ident: &str) -> bool {
@@ -89,7 +123,7 @@ pub(crate) fn is_builtin_pin_ident(ident: &str) -> bool {
     ident == "LED_BUILTIN" || UNO_ANALOG_PINS.contains(&ident)
 }
 
-/// Resolves an integer pin literal (`0..=13` on Uno R3, `14..=19` -> `A0..A5`) to a canonical port ID.
+/// Resolves an integer pin literal (`0..=13` on Uno R3, `14..=19` -> `A0..A5`, `GPIO{n}` on ESP32, `GP{n}` on Pico) to a canonical port ID.
 #[must_use]
 pub(crate) fn resolve_pin_from_int(n: i128, ctx: &BoardContext) -> Option<String> {
     if n < 0 {
@@ -104,6 +138,20 @@ pub(crate) fn resolve_pin_from_int(n: i128, ctx: &BoardContext) -> Option<String
         }
         return None;
     }
+    if is_esp32_devkitc_v4(ctx) {
+        let candidate = format!("GPIO{n}");
+        if is_known_port(&candidate, ctx) {
+            return Some(candidate);
+        }
+        return None;
+    }
+    if is_raspberry_pi_pico(ctx) {
+        let candidate = format!("GP{n}");
+        if is_known_port(&candidate, ctx) {
+            return Some(candidate);
+        }
+        return None;
+    }
     if !ctx.port_to_iec.is_empty() {
         // PLC boards do not use bare Arduino pin integers unless matching a registered port.
         let candidate = format!("D{n}");
@@ -115,10 +163,16 @@ pub(crate) fn resolve_pin_from_int(n: i128, ctx: &BoardContext) -> Option<String
     if n <= 63 { Some(format!("D{n}")) } else { None }
 }
 
-/// Resolves a symbolic pin identifier (`A0..A5`, `LED_BUILTIN`, `D0..D13`, or PLC port IDs) to a canonical port ID.
+/// Resolves a symbolic pin identifier (`A0..A5`, `LED_BUILTIN`, `D0..D13`, `GPIO*`, `GP*`, or PLC port IDs) to a canonical port ID.
 #[must_use]
 pub(crate) fn resolve_pin_from_ident(ident: &str, ctx: &BoardContext) -> Option<String> {
     if ident == "LED_BUILTIN" {
+        if is_esp32_devkitc_v4(ctx) {
+            return Some("GPIO2".to_owned());
+        }
+        if is_raspberry_pi_pico(ctx) {
+            return Some("GP25".to_owned());
+        }
         return if is_known_port("D13", ctx) {
             Some("D13".to_owned())
         } else {
@@ -145,6 +199,12 @@ pub(crate) fn is_known_port(port: &str, ctx: &BoardContext) -> bool {
     if is_arduino_uno_r3(ctx) {
         return UNO_DIGITAL_PINS.contains(&port) || UNO_ANALOG_PINS.contains(&port);
     }
+    if is_esp32_devkitc_v4(ctx) {
+        return ESP32_BIDIR_PINS.contains(&port) || ESP32_INPUT_ONLY_PINS.contains(&port);
+    }
+    if is_raspberry_pi_pico(ctx) {
+        return PICO_GPIO_PINS.contains(&port);
+    }
     if !ctx.port_to_iec.is_empty() {
         return ctx.port_to_iec.contains_key(port);
     }
@@ -168,6 +228,12 @@ pub(crate) fn supports_pwm(port: &str, ctx: &BoardContext) -> bool {
     if is_arduino_uno_r3(ctx) {
         return UNO_PWM_PINS.contains(&port);
     }
+    if is_esp32_devkitc_v4(ctx) {
+        return ESP32_BIDIR_PINS.contains(&port);
+    }
+    if is_raspberry_pi_pico(ctx) {
+        return PICO_GPIO_PINS.contains(&port);
+    }
     if !ctx.port_to_iec.is_empty() {
         return port.starts_with("Qa.") || port.starts_with("QW");
     }
@@ -179,6 +245,12 @@ pub(crate) fn supports_pwm(port: &str, ctx: &BoardContext) -> bool {
 pub(crate) fn supports_analog_in(port: &str, ctx: &BoardContext) -> bool {
     if is_arduino_uno_r3(ctx) {
         return UNO_ANALOG_PINS.contains(&port);
+    }
+    if is_esp32_devkitc_v4(ctx) {
+        return ESP32_ANALOG_PINS.contains(&port);
+    }
+    if is_raspberry_pi_pico(ctx) {
+        return PICO_ANALOG_PINS.contains(&port);
     }
     if !ctx.port_to_iec.is_empty() {
         return port.starts_with("IW");
@@ -229,24 +301,30 @@ pub(crate) fn default_adc_codec_id(ctx: &BoardContext) -> Option<String> {
         })
 }
 
-/// Default PWM codec ID for `ctx` (`"pwm_8bit"` when declared on the board).
+/// Default PWM codec ID for `ctx` (`"pwm_8bit"` on Uno, `"esp32_ledc_10bit"` on ESP32,
+/// `"mpy_pwm_u16"` on Pico, or first `*pwm*` codec declared on the board).
 #[must_use]
 pub(crate) fn default_pwm_codec_id(ctx: &BoardContext) -> Option<String> {
     if ctx.codecs.contains_key("pwm_8bit") || is_arduino_uno_r3(ctx) {
         Some("pwm_8bit".to_owned())
+    } else if ctx.codecs.contains_key("esp32_ledc_10bit") {
+        Some("esp32_ledc_10bit".to_owned())
     } else {
         ctx.codecs.keys().find(|k| k.contains("pwm")).cloned()
     }
 }
 
-/// Converts a canonical board port ID into an idiomatic C++ pin expression (`"D13"` -> `"13"`, `"A0"` -> `"A0"`).
+/// Converts a canonical board port ID into an idiomatic C++ pin expression
+/// (`"D13"` -> `"13"`, `"GPIO2"` -> `"2"`, `"GP25"` -> `"25"`, `"A0"` -> `"A0"`).
 #[must_use]
 pub(crate) fn port_to_cpp_pin_expr(port: &str) -> String {
-    if let Some(rest) = port.strip_prefix('D')
-        && !rest.is_empty()
-        && rest.bytes().all(|b| b.is_ascii_digit())
-    {
-        return rest.to_owned();
+    for prefix in ["GPIO", "GP", "D"] {
+        if let Some(rest) = port.strip_prefix(prefix)
+            && !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
+        {
+            return rest.to_owned();
+        }
     }
     if port.contains('.') {
         return sanitize_port_ident(port);
@@ -260,10 +338,11 @@ pub(crate) fn sanitize_port_ident(port: &str) -> String {
     port.replace(['.', '-', '/'], "_")
 }
 
-/// Returns `true` iff `label` is the implicit default label for `pin` (`"D13"` on `"D13"`, `"A0"` on `"A0"`, `"LED_BUILTIN"` on `"D13"`).
+/// Returns `true` iff `label` is the implicit default label for `pin`
+/// (`"D13"` on `"D13"`, `"A0"` on `"A0"`, `"LED_BUILTIN"` on `"D13"`/`"GPIO2"`/`"GP25"`).
 #[must_use]
 pub(crate) fn is_implicit_pin_label(label: &str, pin: &str) -> bool {
-    label == pin || (label == "LED_BUILTIN" && pin == "D13")
+    label == pin || (label == "LED_BUILTIN" && matches!(pin, "D13" | "GPIO2" | "GP25"))
 }
 
 /// Returns the idiomatic C++ pin reference to emit inside `pinMode`/`digitalWrite`/`analogRead`/etc.

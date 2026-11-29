@@ -35,7 +35,8 @@ pub use project::{
 };
 pub use stmt::{CasePattern, ElifArm, Stmt, StmtKind, SwitchCase};
 pub use types::{
-    DataDecl, EnumVariant, FbKind, ScalarType, StorageScope, StructField, TypeDecl, TypeRef,
+    AccessModifier, DataDecl, EnumVariant, FbKind, MethodSignature, ScalarType, StorageScope,
+    StructField, TypeDecl, TypeRef,
 };
 pub use visual::{
     ActionQualifier, LadderBoxKind, LadderCell, LadderCellKind, LadderCoilKind, LadderCompareOp,

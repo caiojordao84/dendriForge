@@ -2,14 +2,31 @@
 
 use crate::profile_catalog::{BoardProfileMeta, DisplayCharset};
 use dendri_ast::{
-    ASL_ANALOG_FULL_SCALE, BinaryOp, CallArg, CasePattern, DataDecl, Expr, ExprKind, FbKind,
-    HardwareBinding, HardwareKind, LValue, LadderBoxKind, LadderCell, LadderCellKind,
-    LadderNetwork, Literal, ObKind, ParamDecl, Pou, PouBody, PouKind, PullMode, ScalarType,
-    SfcChart, Stmt, StmtKind, StorageScope, TypeRef, UnaryOp,
+    ASL_ANALOG_FULL_SCALE, AccessModifier, BinaryOp, CallArg, CasePattern, DataDecl, Expr,
+    ExprKind, FbKind, HardwareBinding, HardwareKind, LValue, LadderBoxKind, LadderCell,
+    LadderCellKind, LadderNetwork, Literal, MethodSignature, ObKind, ParamDecl, Pou, PouBody,
+    PouKind, PullMode, ScalarType, SfcChart, Stmt, StmtKind, StorageScope, TypeRef, UnaryOp,
 };
 use dendri_span::{Diagnostic, DiagnosticBag, ErrorCode, FileId, Span};
 use dendri_stdlib::{StdCatalog, StdSymbol, StdTypeRef};
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Declared `INTERFACE` signature table (`asl-oop@1`).
+#[derive(Debug, Clone)]
+pub(crate) struct InterfaceDef {
+    pub extends: Vec<String>,
+    pub methods: BTreeMap<String, MethodSignature>,
+    pub span: Span,
+}
+
+/// Declared Function Block `METHOD` metadata (`asl-oop@1`).
+#[derive(Debug, Clone)]
+pub(crate) struct MethodDef {
+    pub access: AccessModifier,
+    pub params: Vec<ParamDecl>,
+    pub return_type: TypeRef,
+    pub span: Span,
+}
 
 /// Resolved variable/hardware symbol entry inside a board or POU scope.
 #[derive(Debug, Clone)]
@@ -35,6 +52,7 @@ pub(crate) struct BoardTypeEnv<'a> {
     pub board_id: &'a str,
     pub file_id: Option<FileId>,
     pub allow_plc_direct_output_assign: bool,
+    pub has_oop_cap: bool,
     pub std_catalog: &'a StdCatalog,
     pub imports: Vec<String>,
     pub board_profile: Option<&'a BoardProfileMeta>,
@@ -43,7 +61,11 @@ pub(crate) struct BoardTypeEnv<'a> {
     pub structs: BTreeMap<String, BTreeMap<String, TypeRef>>,
     pub enums: BTreeMap<String, ScalarType>,
     pub foreign_types: BTreeSet<String>,
+    pub interfaces: BTreeMap<String, InterfaceDef>,
+    pub fb_implements: BTreeMap<String, Vec<String>>,
     pub user_fbs: BTreeMap<String, BTreeMap<String, TypeRef>>,
+    pub user_fb_all_fields: BTreeMap<String, BTreeMap<String, TypeRef>>,
+    pub fb_methods: BTreeMap<(String, String), MethodDef>,
     pub user_fcs: BTreeMap<String, (Vec<ParamDecl>, TypeRef)>,
     pub globals: BTreeMap<String, SymbolEntry>,
 }
@@ -97,6 +119,7 @@ impl<'a> BoardTypeEnv<'a> {
                 if !self.structs.contains_key(name)
                     && !self.enums.contains_key(name)
                     && !self.foreign_types.contains(name)
+                    && !self.interfaces.contains_key(name)
                 {
                     self.push_diag(
                         bag,
@@ -121,6 +144,98 @@ impl<'a> BoardTypeEnv<'a> {
         }
     }
 
+    /// Collects all methods required by `iface_name` transitively (with cycle protection).
+    pub(crate) fn collect_interface_methods(
+        &self,
+        iface_name: &str,
+    ) -> BTreeMap<String, MethodSignature> {
+        let mut out = BTreeMap::new();
+        let mut visited = BTreeSet::new();
+        self.collect_interface_methods_rec(iface_name, &mut visited, &mut out);
+        out
+    }
+
+    fn collect_interface_methods_rec(
+        &self,
+        iface_name: &str,
+        visited: &mut BTreeSet<String>,
+        out: &mut BTreeMap<String, MethodSignature>,
+    ) {
+        if !visited.insert(iface_name.to_owned()) {
+            return;
+        }
+        let Some(def) = self.interfaces.get(iface_name) else {
+            return;
+        };
+        for base in &def.extends {
+            self.collect_interface_methods_rec(base, visited, out);
+        }
+        for (name, sig) in &def.methods {
+            out.insert(name.clone(), sig.clone());
+        }
+    }
+
+    /// Returns `true` if `sub_iface` equals or transitively extends `super_iface`.
+    fn interface_extends(&self, sub_iface: &str, super_iface: &str) -> bool {
+        let mut visited = BTreeSet::new();
+        self.interface_extends_rec(sub_iface, super_iface, &mut visited)
+    }
+
+    fn interface_extends_rec(
+        &self,
+        cur: &str,
+        target: &str,
+        visited: &mut BTreeSet<String>,
+    ) -> bool {
+        if cur == target {
+            return true;
+        }
+        if !visited.insert(cur.to_owned()) {
+            return false;
+        }
+        let Some(def) = self.interfaces.get(cur) else {
+            return false;
+        };
+        def.extends
+            .iter()
+            .any(|b| self.interface_extends_rec(b, target, visited))
+    }
+
+    /// Returns `true` if `fb_name` transitively implements `iface_name`.
+    fn fb_implements_interface(&self, fb_name: &str, iface_name: &str) -> bool {
+        let Some(ifaces) = self.fb_implements.get(fb_name) else {
+            return false;
+        };
+        ifaces
+            .iter()
+            .any(|declared| self.interface_extends(declared, iface_name))
+    }
+
+    /// Type compatibility check including `asl-oop@1` interface conformance subtyping.
+    fn types_compatible(&self, expected: &TypeRef, actual: &TypeRef) -> bool {
+        if types_compatible(expected, actual) {
+            return true;
+        }
+        if let TypeRef::Named { name: iface } = expected
+            && self.interfaces.contains_key(iface)
+        {
+            match actual {
+                TypeRef::Fb {
+                    fb_kind: FbKind::User { fb_name },
+                } => return self.fb_implements_interface(fb_name, iface),
+                TypeRef::Named { name: sub_iface } if self.interfaces.contains_key(sub_iface) => {
+                    return self.interface_extends(sub_iface, iface);
+                }
+                TypeRef::Void
+                | TypeRef::Scalar { .. }
+                | TypeRef::Array { .. }
+                | TypeRef::Named { .. }
+                | TypeRef::Fb { .. } => {}
+            }
+        }
+        false
+    }
+
     /// Validates all data declarations in `decls` (types & initializers).
     pub(crate) fn validate_data_decls(
         &self,
@@ -128,12 +243,22 @@ impl<'a> BoardTypeEnv<'a> {
         locals: &BTreeMap<String, SymbolEntry>,
         bag: &mut DiagnosticBag,
     ) {
+        self.validate_data_decls_with_owner(decls, locals, None, bag);
+    }
+
+    fn validate_data_decls_with_owner(
+        &self,
+        decls: &[DataDecl],
+        locals: &BTreeMap<String, SymbolEntry>,
+        owner: Option<&str>,
+        bag: &mut DiagnosticBag,
+    ) {
         for d in decls {
             self.check_type_ref(&d.ty, d.span, bag);
             if let Some(init) = &d.initial {
                 self.check_duty_overflow(&d.ty, init, d.span, bag);
-                if let Some(init_ty) = self.infer_expr(init, Some(&d.ty), locals, bag)
-                    && !types_compatible(&d.ty, &init_ty)
+                if let Some(init_ty) = self.infer_expr(init, Some(&d.ty), locals, owner, bag)
+                    && !self.types_compatible(&d.ty, &init_ty)
                 {
                     self.push_diag(
                         bag,
@@ -152,8 +277,54 @@ impl<'a> BoardTypeEnv<'a> {
     /// Validates a single POU (locals, control flow, ISR safety, expressions, Ladder, SFC).
     pub(crate) fn validate_pou(&self, pou: &Pou, bag: &mut DiagnosticBag) {
         let mut locals = BTreeMap::new();
+        let current_fb_owner: Option<&str> = match &pou.kind {
+            PouKind::Method { owner_fb, .. } => Some(owner_fb.as_str()),
+            PouKind::Fb => Some(pou.name.as_str()),
+            PouKind::Ob { .. } | PouKind::Fc { .. } => None,
+        };
+
+        // Inside a `METHOD`, bind owner FB fields and `THIS` before params/locals.
+        if let PouKind::Method { owner_fb, .. } = &pou.kind {
+            if let Some(fields) = self.user_fb_all_fields.get(owner_fb) {
+                for (fname, fty) in fields {
+                    locals.insert(
+                        fname.clone(),
+                        SymbolEntry::Data {
+                            ty: fty.clone(),
+                            scope: StorageScope::Var,
+                        },
+                    );
+                }
+            }
+            locals.insert(
+                "THIS".to_owned(),
+                SymbolEntry::Param {
+                    ty: TypeRef::Fb {
+                        fb_kind: FbKind::User {
+                            fb_name: owner_fb.clone(),
+                        },
+                    },
+                    writable: true,
+                },
+            );
+        } else if matches!(pou.kind, PouKind::Fb) {
+            locals.insert(
+                "THIS".to_owned(),
+                SymbolEntry::Param {
+                    ty: TypeRef::Fb {
+                        fb_kind: FbKind::User {
+                            fb_name: pou.name.clone(),
+                        },
+                    },
+                    writable: true,
+                },
+            );
+        }
+
+        let mut own_decls = BTreeSet::new();
         for p in &pou.params {
             self.check_type_ref(&p.ty, pou.span, bag);
+            own_decls.insert(p.name.clone());
             locals.insert(
                 p.name.clone(),
                 SymbolEntry::Param {
@@ -162,11 +333,14 @@ impl<'a> BoardTypeEnv<'a> {
                 },
             );
         }
-        if let PouKind::Fc { return_type } = &pou.kind {
-            self.check_type_ref(return_type, pou.span, bag);
+        match &pou.kind {
+            PouKind::Fc { return_type } | PouKind::Method { return_type, .. } => {
+                self.check_type_ref(return_type, pou.span, bag);
+            }
+            PouKind::Ob { .. } | PouKind::Fb => {}
         }
         for l in &pou.locals {
-            if locals.contains_key(&l.name) {
+            if !own_decls.insert(l.name.clone()) {
                 self.push_diag(
                     bag,
                     ErrorCode::ErrDuplicateDecl,
@@ -185,7 +359,7 @@ impl<'a> BoardTypeEnv<'a> {
                 },
             );
         }
-        self.validate_data_decls(&pou.locals, &locals, bag);
+        self.validate_data_decls_with_owner(&pou.locals, &locals, current_fb_owner, bag);
 
         // If this POU is an SFC chart, register step names (`<Step>.X`, `<Step>.T`, `<Macro>.DONE`)
         if let PouBody::Chart(chart) = &pou.body {
@@ -206,7 +380,9 @@ impl<'a> BoardTypeEnv<'a> {
             }
         );
         let expected_return = match &pou.kind {
-            PouKind::Fc { return_type } => return_type.clone(),
+            PouKind::Fc { return_type } | PouKind::Method { return_type, .. } => {
+                return_type.clone()
+            }
             PouKind::Ob { .. } | PouKind::Fb => TypeRef::Void,
         };
 
@@ -215,6 +391,7 @@ impl<'a> BoardTypeEnv<'a> {
             in_isr,
             expected_return: &expected_return,
             pou_name: &pou.name,
+            current_fb_owner,
         };
 
         match &pou.body {
@@ -256,11 +433,13 @@ impl<'a> BoardTypeEnv<'a> {
                     stmt.span,
                     locals,
                     self.allow_plc_direct_output_assign,
+                    ctx.current_fb_owner,
                     bag,
                 ) {
                     self.check_duty_overflow(&target_ty, value, stmt.span, bag);
-                    if let Some(val_ty) = self.infer_expr(value, Some(&target_ty), locals, bag)
-                        && !types_compatible(&target_ty, &val_ty)
+                    if let Some(val_ty) =
+                        self.infer_expr(value, Some(&target_ty), locals, ctx.current_fb_owner, bag)
+                        && !self.types_compatible(&target_ty, &val_ty)
                     {
                         self.push_diag(
                             bag,
@@ -271,7 +450,7 @@ impl<'a> BoardTypeEnv<'a> {
                     }
                 } else {
                     // Still check RHS for secondary errors
-                    let _ = self.infer_expr(value, None, locals, bag);
+                    let _ = self.infer_expr(value, None, locals, ctx.current_fb_owner, bag);
                 }
             }
             StmtKind::Call { callee, args } => {
@@ -286,10 +465,49 @@ impl<'a> BoardTypeEnv<'a> {
                         ),
                     );
                 }
-                let _ = self.check_call(callee, args, stmt.span, true, locals, bag);
+                let _ = self.check_call(
+                    callee,
+                    args,
+                    stmt.span,
+                    true,
+                    locals,
+                    ctx.current_fb_owner,
+                    bag,
+                );
+            }
+            StmtKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } => {
+                if !self.has_oop_cap {
+                    self.push_diag(
+                        bag,
+                        ErrorCode::ErrUnsupportedCapability,
+                        stmt.span,
+                        format!(
+                            "method call `.{method}(...)` requires capability `asl-oop@1` in `[meta].requires`"
+                        ),
+                    );
+                }
+                if let Some(recv_ty) =
+                    self.infer_lvalue(receiver, stmt.span, locals, ctx.current_fb_owner, bag)
+                {
+                    let _ = self.check_method_call(
+                        &recv_ty,
+                        method,
+                        args,
+                        stmt.span,
+                        locals,
+                        ctx.current_fb_owner,
+                        bag,
+                    );
+                }
             }
             StmtKind::FbInvoke { instance, inputs } => {
-                let Some(inst_ty) = self.infer_lvalue(instance, stmt.span, locals, bag) else {
+                let Some(inst_ty) =
+                    self.infer_lvalue(instance, stmt.span, locals, ctx.current_fb_owner, bag)
+                else {
                     return;
                 };
                 let fb_fields = self.fb_fields_for_type(&inst_ty);
@@ -307,8 +525,9 @@ impl<'a> BoardTypeEnv<'a> {
                 }
                 for (name, expr) in inputs {
                     if let Some(field_ty) = fb_fields.get(name) {
-                        if let Some(val_ty) = self.infer_expr(expr, Some(field_ty), locals, bag)
-                            && !types_compatible(field_ty, &val_ty)
+                        if let Some(val_ty) =
+                            self.infer_expr(expr, Some(field_ty), locals, ctx.current_fb_owner, bag)
+                            && !self.types_compatible(field_ty, &val_ty)
                         {
                             self.push_diag(
                                 bag,
@@ -334,8 +553,9 @@ impl<'a> BoardTypeEnv<'a> {
                 else_body,
             } => {
                 let bool_ty = TypeRef::scalar(ScalarType::Bool);
-                if let Some(cty) = self.infer_expr(condition, Some(&bool_ty), locals, bag)
-                    && !types_compatible(&bool_ty, &cty)
+                if let Some(cty) =
+                    self.infer_expr(condition, Some(&bool_ty), locals, ctx.current_fb_owner, bag)
+                    && !self.types_compatible(&bool_ty, &cty)
                 {
                     self.push_diag(
                         bag,
@@ -346,8 +566,13 @@ impl<'a> BoardTypeEnv<'a> {
                 }
                 self.validate_stmts(then_body, ctx, locals, bag);
                 for arm in elif_arms {
-                    if let Some(cty) = self.infer_expr(&arm.condition, Some(&bool_ty), locals, bag)
-                        && !types_compatible(&bool_ty, &cty)
+                    if let Some(cty) = self.infer_expr(
+                        &arm.condition,
+                        Some(&bool_ty),
+                        locals,
+                        ctx.current_fb_owner,
+                        bag,
+                    ) && !self.types_compatible(&bool_ty, &cty)
                     {
                         self.push_diag(
                             bag,
@@ -365,15 +590,19 @@ impl<'a> BoardTypeEnv<'a> {
                 cases,
                 default,
             } => {
-                let scrut_ty = self.infer_expr(scrutinee, None, locals, bag);
+                let scrut_ty = self.infer_expr(scrutinee, None, locals, ctx.current_fb_owner, bag);
                 for c in cases {
                     for pat in &c.patterns {
                         match pat {
                             CasePattern::Value(e) => {
-                                if let Some(pty) =
-                                    self.infer_expr(e, scrut_ty.as_ref(), locals, bag)
-                                    && let Some(sty) = &scrut_ty
-                                    && !types_compatible(sty, &pty)
+                                if let Some(pty) = self.infer_expr(
+                                    e,
+                                    scrut_ty.as_ref(),
+                                    locals,
+                                    ctx.current_fb_owner,
+                                    bag,
+                                ) && let Some(sty) = &scrut_ty
+                                    && !self.types_compatible(sty, &pty)
                                 {
                                     self.push_diag(
                                         bag,
@@ -384,8 +613,20 @@ impl<'a> BoardTypeEnv<'a> {
                                 }
                             }
                             CasePattern::Range { start, end } => {
-                                let _ = self.infer_expr(start, scrut_ty.as_ref(), locals, bag);
-                                let _ = self.infer_expr(end, scrut_ty.as_ref(), locals, bag);
+                                let _ = self.infer_expr(
+                                    start,
+                                    scrut_ty.as_ref(),
+                                    locals,
+                                    ctx.current_fb_owner,
+                                    bag,
+                                );
+                                let _ = self.infer_expr(
+                                    end,
+                                    scrut_ty.as_ref(),
+                                    locals,
+                                    ctx.current_fb_owner,
+                                    bag,
+                                );
                             }
                         }
                     }
@@ -397,8 +638,9 @@ impl<'a> BoardTypeEnv<'a> {
             }
             StmtKind::While { condition, body } => {
                 let bool_ty = TypeRef::scalar(ScalarType::Bool);
-                if let Some(cty) = self.infer_expr(condition, Some(&bool_ty), locals, bag)
-                    && !types_compatible(&bool_ty, &cty)
+                if let Some(cty) =
+                    self.infer_expr(condition, Some(&bool_ty), locals, ctx.current_fb_owner, bag)
+                    && !self.types_compatible(&bool_ty, &cty)
                 {
                     self.push_diag(
                         bag,
@@ -425,12 +667,23 @@ impl<'a> BoardTypeEnv<'a> {
                     name: counter.clone(),
                     span: stmt.span,
                 };
-                let counter_ty =
-                    self.check_lvalue_writable(&counter_lv, stmt.span, locals, false, bag);
+                let counter_ty = self.check_lvalue_writable(
+                    &counter_lv,
+                    stmt.span,
+                    locals,
+                    false,
+                    ctx.current_fb_owner,
+                    bag,
+                );
                 for bound in [from, to, step] {
-                    if let Some(bty) = self.infer_expr(bound, counter_ty.as_ref(), locals, bag)
-                        && let Some(cty) = &counter_ty
-                        && !types_compatible(cty, &bty)
+                    if let Some(bty) = self.infer_expr(
+                        bound,
+                        counter_ty.as_ref(),
+                        locals,
+                        ctx.current_fb_owner,
+                        bag,
+                    ) && let Some(cty) = &counter_ty
+                        && !self.types_compatible(cty, &bty)
                     {
                         self.push_diag(
                             bag,
@@ -470,7 +723,7 @@ impl<'a> BoardTypeEnv<'a> {
             StmtKind::Return { value } => match (ctx.expected_return, value) {
                 (TypeRef::Void, None) => {}
                 (TypeRef::Void, Some(expr)) => {
-                    let _ = self.infer_expr(expr, None, locals, bag);
+                    let _ = self.infer_expr(expr, None, locals, ctx.current_fb_owner, bag);
                     self.push_diag(
                         bag,
                         ErrorCode::ErrReturnTypeMismatch,
@@ -493,8 +746,9 @@ impl<'a> BoardTypeEnv<'a> {
                     );
                 }
                 (expected, Some(expr)) => {
-                    if let Some(actual) = self.infer_expr(expr, Some(expected), locals, bag)
-                        && !types_compatible(expected, &actual)
+                    if let Some(actual) =
+                        self.infer_expr(expr, Some(expected), locals, ctx.current_fb_owner, bag)
+                        && !self.types_compatible(expected, &actual)
                     {
                         self.push_diag(
                             bag,
@@ -521,8 +775,9 @@ impl<'a> BoardTypeEnv<'a> {
                     );
                 }
                 let time_ty = TypeRef::scalar(ScalarType::Time);
-                if let Some(dty) = self.infer_expr(duration, Some(&time_ty), locals, bag)
-                    && !types_compatible(&time_ty, &dty)
+                if let Some(dty) =
+                    self.infer_expr(duration, Some(&time_ty), locals, ctx.current_fb_owner, bag)
+                    && !self.types_compatible(&time_ty, &dty)
                 {
                     self.push_diag(
                         bag,
@@ -561,8 +816,8 @@ impl<'a> BoardTypeEnv<'a> {
         match &cell.kind {
             LadderCellKind::Empty | LadderCellKind::Wire => {}
             LadderCellKind::Contact { target, .. } => {
-                if let Some(ty) = self.infer_lvalue(target, target.span(), locals, bag)
-                    && !types_compatible(&bool_ty, &ty)
+                if let Some(ty) = self.infer_lvalue(target, target.span(), locals, None, bag)
+                    && !self.types_compatible(&bool_ty, &ty)
                 {
                     self.push_diag(
                         bag,
@@ -575,8 +830,8 @@ impl<'a> BoardTypeEnv<'a> {
             LadderCellKind::Coil { target, .. } => {
                 // Coils MAY write to writable DigitalOut hardware tags as well as BOOL vars!
                 if let Some(ty) =
-                    self.check_lvalue_writable(target, target.span(), locals, true, bag)
-                    && !types_compatible(&bool_ty, &ty)
+                    self.check_lvalue_writable(target, target.span(), locals, true, None, bag)
+                    && !self.types_compatible(&bool_ty, &ty)
                 {
                     self.push_diag(
                         bag,
@@ -597,16 +852,16 @@ impl<'a> BoardTypeEnv<'a> {
                 LadderBoxKind::Fb {
                     instance, inputs, ..
                 } => {
-                    let _ = self.infer_lvalue(instance, instance.span(), locals, bag);
+                    let _ = self.infer_lvalue(instance, instance.span(), locals, None, bag);
                     for (_, expr) in inputs {
-                        let _ = self.infer_expr(expr, None, locals, bag);
+                        let _ = self.infer_expr(expr, None, locals, None, bag);
                     }
                 }
                 LadderBoxKind::Compare { left, right, .. } => {
-                    let lt = self.infer_expr(left, None, locals, bag);
-                    let rt = self.infer_expr(right, lt.as_ref(), locals, bag);
+                    let lt = self.infer_expr(left, None, locals, None, bag);
+                    let rt = self.infer_expr(right, lt.as_ref(), locals, None, bag);
                     if let (Some(l), Some(r)) = (lt, rt)
-                        && !types_compatible(&l, &r)
+                        && !self.types_compatible(&l, &r)
                     {
                         self.push_diag(
                             bag,
@@ -629,13 +884,26 @@ impl<'a> BoardTypeEnv<'a> {
                             span: value.span,
                         })
                         .collect();
-                    let ret =
-                        self.check_call(callee, &call_args, Span::default(), false, locals, bag);
+                    let ret = self.check_call(
+                        callee,
+                        &call_args,
+                        Span::default(),
+                        false,
+                        locals,
+                        None,
+                        bag,
+                    );
                     if let Some(out_lv) = output
-                        && let Some(out_ty) =
-                            self.check_lvalue_writable(out_lv, out_lv.span(), locals, true, bag)
+                        && let Some(out_ty) = self.check_lvalue_writable(
+                            out_lv,
+                            out_lv.span(),
+                            locals,
+                            true,
+                            None,
+                            bag,
+                        )
                         && let Some(ret_ty) = ret
-                        && !types_compatible(&out_ty, &ret_ty)
+                        && !self.types_compatible(&out_ty, &ret_ty)
                     {
                         self.push_diag(
                             bag,
@@ -665,8 +933,9 @@ impl<'a> BoardTypeEnv<'a> {
         for step in &chart.steps {
             for action in &step.actions {
                 if let Some(dur) = &action.duration
-                    && let Some(dty) = self.infer_expr(dur, Some(&time_ty), locals, bag)
-                    && !types_compatible(&time_ty, &dty)
+                    && let Some(dty) =
+                        self.infer_expr(dur, Some(&time_ty), locals, ctx.current_fb_owner, bag)
+                    && !self.types_compatible(&time_ty, &dty)
                 {
                     self.push_diag(
                         bag,
@@ -676,9 +945,15 @@ impl<'a> BoardTypeEnv<'a> {
                     );
                 }
                 if let Some(target) = &action.target
-                    && let Some(tty) =
-                        self.check_lvalue_writable(target, target.span(), locals, true, bag)
-                    && !types_compatible(&bool_ty, &tty)
+                    && let Some(tty) = self.check_lvalue_writable(
+                        target,
+                        target.span(),
+                        locals,
+                        true,
+                        ctx.current_fb_owner,
+                        bag,
+                    )
+                    && !self.types_compatible(&bool_ty, &tty)
                 {
                     self.push_diag(
                         bag,
@@ -692,8 +967,13 @@ impl<'a> BoardTypeEnv<'a> {
         }
 
         for tr in &chart.transitions {
-            if let Some(rty) = self.infer_expr(&tr.receptivity, Some(&bool_ty), locals, bag)
-                && !types_compatible(&bool_ty, &rty)
+            if let Some(rty) = self.infer_expr(
+                &tr.receptivity,
+                Some(&bool_ty),
+                locals,
+                ctx.current_fb_owner,
+                bag,
+            ) && !self.types_compatible(&bool_ty, &rty)
             {
                 self.push_diag(
                     bag,
@@ -722,6 +1002,7 @@ impl<'a> BoardTypeEnv<'a> {
         span: Span,
         locals: &BTreeMap<String, SymbolEntry>,
         allow_writable_hardware_coil: bool,
+        owner: Option<&str>,
         bag: &mut DiagnosticBag,
     ) -> Option<TypeRef> {
         let root = lvalue.root_name();
@@ -785,7 +1066,7 @@ impl<'a> BoardTypeEnv<'a> {
             ) => {}
             None => {}
         }
-        self.infer_lvalue(lvalue, span, locals, bag)
+        self.infer_lvalue(lvalue, span, locals, owner, bag)
     }
 
     fn infer_lvalue(
@@ -793,6 +1074,7 @@ impl<'a> BoardTypeEnv<'a> {
         lvalue: &LValue,
         fallback_span: Span,
         locals: &BTreeMap<String, SymbolEntry>,
+        owner: Option<&str>,
         bag: &mut DiagnosticBag,
     ) -> Option<TypeRef> {
         match lvalue {
@@ -810,8 +1092,8 @@ impl<'a> BoardTypeEnv<'a> {
                 } else {
                     *span
                 };
-                let base_ty = self.infer_lvalue(base, sp, locals, bag)?;
-                self.check_index_op(&base_ty, index, sp, locals, bag)
+                let base_ty = self.infer_lvalue(base, sp, locals, owner, bag)?;
+                self.check_index_op(&base_ty, index, sp, locals, owner, bag)
             }
             LValue::Field { base, field, span } => {
                 let sp = if span.is_empty() {
@@ -819,8 +1101,8 @@ impl<'a> BoardTypeEnv<'a> {
                 } else {
                     *span
                 };
-                let base_ty = self.infer_lvalue(base, sp, locals, bag)?;
-                self.check_field_access(&base_ty, field, sp, bag)
+                let base_ty = self.infer_lvalue(base, sp, locals, owner, bag)?;
+                self.check_field_access(&base_ty, field, sp, owner, bag)
             }
         }
     }
@@ -875,6 +1157,7 @@ impl<'a> BoardTypeEnv<'a> {
         expr: &Expr,
         expected: Option<&TypeRef>,
         locals: &BTreeMap<String, SymbolEntry>,
+        owner: Option<&str>,
         bag: &mut DiagnosticBag,
     ) -> Option<TypeRef> {
         match &expr.kind {
@@ -904,22 +1187,40 @@ impl<'a> BoardTypeEnv<'a> {
             },
             ExprKind::Ident(name) => self.resolve_ident_type(name, expr.span, locals, bag),
             ExprKind::Index { base, index } => {
-                let base_ty = self.infer_expr(base, None, locals, bag)?;
-                self.check_index_op(&base_ty, index, expr.span, locals, bag)
+                let base_ty = self.infer_expr(base, None, locals, owner, bag)?;
+                self.check_index_op(&base_ty, index, expr.span, locals, owner, bag)
             }
             ExprKind::Field { base, field } => {
-                let base_ty = self.infer_expr(base, None, locals, bag)?;
-                self.check_field_access(&base_ty, field, expr.span, bag)
+                let base_ty = self.infer_expr(base, None, locals, owner, bag)?;
+                self.check_field_access(&base_ty, field, expr.span, owner, bag)
             }
             ExprKind::Call { callee, args } => {
-                self.check_call(callee, args, expr.span, false, locals, bag)
+                self.check_call(callee, args, expr.span, false, locals, owner, bag)
+            }
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } => {
+                if !self.has_oop_cap {
+                    self.push_diag(
+                        bag,
+                        ErrorCode::ErrUnsupportedCapability,
+                        expr.span,
+                        format!(
+                            "method call `.{method}(...)` requires capability `asl-oop@1` in `[meta].requires`"
+                        ),
+                    );
+                }
+                let recv_ty = self.infer_expr(receiver, None, locals, owner, bag)?;
+                self.check_method_call(&recv_ty, method, args, expr.span, locals, owner, bag)
             }
             ExprKind::Unary { op, operand } => {
-                let op_ty = self.infer_expr(operand, expected, locals, bag)?;
+                let op_ty = self.infer_expr(operand, expected, locals, owner, bag)?;
                 match op {
                     UnaryOp::Not => {
                         let bool_ty = TypeRef::scalar(ScalarType::Bool);
-                        if !types_compatible(&bool_ty, &op_ty) {
+                        if !self.types_compatible(&bool_ty, &op_ty) {
                             self.push_diag(
                                 bag,
                                 ErrorCode::ErrTypeMismatch,
@@ -966,7 +1267,7 @@ impl<'a> BoardTypeEnv<'a> {
                 }
             }
             ExprKind::Binary { op, left, right } => {
-                self.check_binary_op(*op, left, right, expected, expr.span, locals, bag)
+                self.check_binary_op(*op, left, right, expected, expr.span, locals, owner, bag)
             }
             ExprKind::Foreign { text, .. } => {
                 if let Some(exp) = expected {
@@ -992,6 +1293,7 @@ impl<'a> BoardTypeEnv<'a> {
         index: &Expr,
         span: Span,
         locals: &BTreeMap<String, SymbolEntry>,
+        owner: Option<&str>,
         bag: &mut DiagnosticBag,
     ) -> Option<TypeRef> {
         let TypeRef::Array { elem, len } = base_ty else {
@@ -1004,7 +1306,7 @@ impl<'a> BoardTypeEnv<'a> {
             return None;
         };
 
-        let idx_ty = self.infer_expr(index, None, locals, bag);
+        let idx_ty = self.infer_expr(index, None, locals, owner, bag);
         if let Some(ty) = &idx_ty {
             let is_int =
                 matches!(ty, TypeRef::Scalar { ty: s } if s.is_signed_int() || s.is_unsigned_int());
@@ -1037,6 +1339,7 @@ impl<'a> BoardTypeEnv<'a> {
         base_ty: &TypeRef,
         field: &str,
         span: Span,
+        owner: Option<&str>,
         bag: &mut DiagnosticBag,
     ) -> Option<TypeRef> {
         match base_ty {
@@ -1082,7 +1385,14 @@ impl<'a> BoardTypeEnv<'a> {
                 );
                 None
             }
-            TypeRef::Fb { .. } => {
+            TypeRef::Fb { fb_kind } => {
+                if let FbKind::User { fb_name } = fb_kind
+                    && owner == Some(fb_name.as_str())
+                    && let Some(all_fields) = self.user_fb_all_fields.get(fb_name)
+                    && let Some(ft) = all_fields.get(field)
+                {
+                    return Some(ft.clone());
+                }
                 let fields = self.fb_fields_for_type(base_ty);
                 if let Some(ft) = fields.get(field) {
                     Some(ft.clone())
@@ -1117,15 +1427,16 @@ impl<'a> BoardTypeEnv<'a> {
         expected: Option<&TypeRef>,
         span: Span,
         locals: &BTreeMap<String, SymbolEntry>,
+        owner: Option<&str>,
         bag: &mut DiagnosticBag,
     ) -> Option<TypeRef> {
         let bool_ty = TypeRef::scalar(ScalarType::Bool);
         match op {
             BinaryOp::And | BinaryOp::Xor | BinaryOp::Or => {
-                let lt = self.infer_expr(left, Some(&bool_ty), locals, bag);
-                let rt = self.infer_expr(right, Some(&bool_ty), locals, bag);
+                let lt = self.infer_expr(left, Some(&bool_ty), locals, owner, bag);
+                let rt = self.infer_expr(right, Some(&bool_ty), locals, owner, bag);
                 if let Some(l) = lt
-                    && !types_compatible(&bool_ty, &l)
+                    && !self.types_compatible(&bool_ty, &l)
                 {
                     self.push_diag(
                         bag,
@@ -1135,7 +1446,7 @@ impl<'a> BoardTypeEnv<'a> {
                     );
                 }
                 if let Some(r) = rt
-                    && !types_compatible(&bool_ty, &r)
+                    && !self.types_compatible(&bool_ty, &r)
                 {
                     self.push_diag(
                         bag,
@@ -1152,9 +1463,9 @@ impl<'a> BoardTypeEnv<'a> {
             | BinaryOp::Ge
             | BinaryOp::Eq
             | BinaryOp::Ne => {
-                let lt = self.infer_expr(left, None, locals, bag)?;
-                let rt = self.infer_expr(right, Some(&lt), locals, bag)?;
-                if !types_compatible(&lt, &rt) {
+                let lt = self.infer_expr(left, None, locals, owner, bag)?;
+                let rt = self.infer_expr(right, Some(&lt), locals, owner, bag)?;
+                if !self.types_compatible(&lt, &rt) {
                     self.push_diag(
                         bag,
                         ErrorCode::ErrTypeMismatch,
@@ -1165,8 +1476,8 @@ impl<'a> BoardTypeEnv<'a> {
                 Some(bool_ty)
             }
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
-                let lt = self.infer_expr(left, expected, locals, bag)?;
-                let rt = self.infer_expr(right, Some(&lt), locals, bag)?;
+                let lt = self.infer_expr(left, expected, locals, owner, bag)?;
+                let rt = self.infer_expr(right, Some(&lt), locals, owner, bag)?;
                 // Strictly forbid mixing ANALOG/DUTY/CODE with plain integers (`01` §3.5)
                 let plain_ok = matches!(&lt, TypeRef::Scalar { ty } if ty.is_plain_numeric())
                     || matches!(
@@ -1178,7 +1489,7 @@ impl<'a> BoardTypeEnv<'a> {
                             BinaryOp::Add | BinaryOp::Sub
                         )
                     );
-                if !plain_ok || !types_compatible(&lt, &rt) {
+                if !plain_ok || !self.types_compatible(&lt, &rt) {
                     self.push_diag(
                         bag,
                         ErrorCode::ErrTypeMismatch,
@@ -1194,10 +1505,10 @@ impl<'a> BoardTypeEnv<'a> {
             | BinaryOp::BitAnd
             | BinaryOp::BitXor
             | BinaryOp::BitOr => {
-                let lt = self.infer_expr(left, expected, locals, bag)?;
-                let rt = self.infer_expr(right, Some(&lt), locals, bag)?;
+                let lt = self.infer_expr(left, expected, locals, owner, bag)?;
+                let rt = self.infer_expr(right, Some(&lt), locals, owner, bag)?;
                 let bit_ok = matches!(&lt, TypeRef::Scalar { ty } if ty.is_bitstring() || ty.is_unsigned_int() || ty.is_signed_int());
-                if !bit_ok || !types_compatible(&lt, &rt) {
+                if !bit_ok || !self.types_compatible(&lt, &rt) {
                     self.push_diag(
                         bag,
                         ErrorCode::ErrTypeMismatch,
@@ -1211,6 +1522,132 @@ impl<'a> BoardTypeEnv<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn check_method_call(
+        &self,
+        receiver_ty: &TypeRef,
+        method: &str,
+        args: &[CallArg],
+        span: Span,
+        locals: &BTreeMap<String, SymbolEntry>,
+        owner: Option<&str>,
+        bag: &mut DiagnosticBag,
+    ) -> Option<TypeRef> {
+        let (params, ret_ty, qualified_name): (Vec<ParamDecl>, TypeRef, String) = match receiver_ty
+        {
+            TypeRef::Fb {
+                fb_kind: FbKind::User { fb_name },
+            } => {
+                let Some(def) = self.fb_methods.get(&(fb_name.clone(), method.to_owned())) else {
+                    self.push_diag(
+                        bag,
+                        ErrorCode::ErrUnresolvedFunction,
+                        span,
+                        format!("Function Block `{fb_name}` has no method `{method}`"),
+                    );
+                    return None;
+                };
+                if def.access != AccessModifier::Public && owner != Some(fb_name.as_str()) {
+                    self.push_diag(
+                        bag,
+                        ErrorCode::ErrTypeMismatch,
+                        span,
+                        format!(
+                            "cannot call non-public method `{fb_name}.{method}` ({:?}) from outside `{fb_name}`",
+                            def.access
+                        ),
+                    );
+                }
+                (
+                    def.params.clone(),
+                    def.return_type.clone(),
+                    format!("{fb_name}.{method}"),
+                )
+            }
+            TypeRef::Named { name: iface } if self.interfaces.contains_key(iface) => {
+                let methods = self.collect_interface_methods(iface);
+                let Some(sig) = methods.get(method) else {
+                    self.push_diag(
+                        bag,
+                        ErrorCode::ErrUnresolvedFunction,
+                        span,
+                        format!("interface `{iface}` has no method `{method}`"),
+                    );
+                    return None;
+                };
+                (
+                    sig.params.clone(),
+                    sig.return_type.clone(),
+                    format!("{iface}.{method}"),
+                )
+            }
+            TypeRef::Void
+            | TypeRef::Scalar { .. }
+            | TypeRef::Array { .. }
+            | TypeRef::Named { .. }
+            | TypeRef::Fb { .. } => {
+                self.push_diag(
+                    bag,
+                    ErrorCode::ErrTypeMismatch,
+                    span,
+                    format!("type `{receiver_ty}` does not support method call `.{method}(...)`"),
+                );
+                return None;
+            }
+        };
+
+        if args.len() != params.len() {
+            self.push_diag(
+                bag,
+                ErrorCode::ErrArityMismatch,
+                span,
+                format!(
+                    "method `{qualified_name}` expects {} argument(s), found {}",
+                    params.len(),
+                    args.len()
+                ),
+            );
+            return Some(ret_ty);
+        }
+        for (idx, arg) in args.iter().enumerate() {
+            let param = if let Some(arg_name) = &arg.name {
+                if let Some(found) = params.iter().find(|p| &p.name == arg_name) {
+                    found
+                } else {
+                    self.push_diag(
+                        bag,
+                        ErrorCode::ErrArityMismatch,
+                        arg.span,
+                        format!(
+                            "unknown named argument `{arg_name}` in call to `{qualified_name}`"
+                        ),
+                    );
+                    continue;
+                }
+            } else if let Some(p) = params.get(idx) {
+                p
+            } else {
+                continue;
+            };
+            self.check_duty_overflow(&param.ty, &arg.value, arg.span, bag);
+            if let Some(actual) = self.infer_expr(&arg.value, Some(&param.ty), locals, owner, bag)
+                && !self.types_compatible(&param.ty, &actual)
+            {
+                self.push_diag(
+                    bag,
+                    ErrorCode::ErrTypeMismatch,
+                    arg.span,
+                    format!(
+                        "argument `{}` to `{qualified_name}` has type `{actual}`, expected `{}`",
+                        param.name, param.ty
+                    ),
+                );
+            }
+        }
+        Some(ret_ty)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn check_call(
         &self,
         callee: &str,
@@ -1218,6 +1655,7 @@ impl<'a> BoardTypeEnv<'a> {
         span: Span,
         _is_stmt: bool,
         locals: &BTreeMap<String, SymbolEntry>,
+        owner: Option<&str>,
         bag: &mut DiagnosticBag,
     ) -> Option<TypeRef> {
         // Special display sink built-in (`DISPLAY_PRINT(component_id_str, text_str)`):
@@ -1270,21 +1708,28 @@ impl<'a> BoardTypeEnv<'a> {
                 );
                 return Some(ret_ty.clone());
             }
-            for (arg, param) in args.iter().zip(params.iter()) {
-                if let Some(arg_name) = &arg.name
-                    && !params.iter().any(|p| &p.name == arg_name)
-                {
-                    self.push_diag(
-                        bag,
-                        ErrorCode::ErrArityMismatch,
-                        arg.span,
-                        format!("unknown named argument `{arg_name}` in call to `{callee}`"),
-                    );
+            for (idx, arg) in args.iter().enumerate() {
+                let param = if let Some(arg_name) = &arg.name {
+                    if let Some(found) = params.iter().find(|p| &p.name == arg_name) {
+                        found
+                    } else {
+                        self.push_diag(
+                            bag,
+                            ErrorCode::ErrArityMismatch,
+                            arg.span,
+                            format!("unknown named argument `{arg_name}` in call to `{callee}`"),
+                        );
+                        continue;
+                    }
+                } else if let Some(p) = params.get(idx) {
+                    p
+                } else {
                     continue;
-                }
+                };
                 self.check_duty_overflow(&param.ty, &arg.value, arg.span, bag);
-                if let Some(actual) = self.infer_expr(&arg.value, Some(&param.ty), locals, bag)
-                    && !types_compatible(&param.ty, &actual)
+                if let Some(actual) =
+                    self.infer_expr(&arg.value, Some(&param.ty), locals, owner, bag)
+                    && !self.types_compatible(&param.ty, &actual)
                 {
                     self.push_diag(
                         bag,
@@ -1330,11 +1775,11 @@ impl<'a> BoardTypeEnv<'a> {
             );
             for (arg, param) in args.iter().zip(sig.params.iter()) {
                 if param.ty == StdTypeRef::PinRef {
-                    let _ = self.infer_expr(&arg.value, None, locals, bag);
+                    let _ = self.infer_expr(&arg.value, None, locals, owner, bag);
                     continue;
                 }
                 if param.ty == StdTypeRef::AnyNum {
-                    if let Some(actual) = self.infer_expr(&arg.value, None, locals, bag)
+                    if let Some(actual) = self.infer_expr(&arg.value, None, locals, owner, bag)
                         && !matches!(actual, TypeRef::Scalar { ref ty } if ty.is_plain_numeric())
                     {
                         self.push_diag(
@@ -1348,8 +1793,9 @@ impl<'a> BoardTypeEnv<'a> {
                 }
                 let expected_ty = std_type_to_typeref(param.ty);
                 self.check_duty_overflow(&expected_ty, &arg.value, arg.span, bag);
-                if let Some(actual) = self.infer_expr(&arg.value, Some(&expected_ty), locals, bag)
-                    && !types_compatible(&expected_ty, &actual)
+                if let Some(actual) =
+                    self.infer_expr(&arg.value, Some(&expected_ty), locals, owner, bag)
+                    && !self.types_compatible(&expected_ty, &actual)
                 {
                     let code = if is_conversion {
                         ErrorCode::ErrInvalidCast
@@ -1462,6 +1908,7 @@ struct StmtCheckCtx<'a> {
     in_isr: bool,
     expected_return: &'a TypeRef,
     pou_name: &'a str,
+    current_fb_owner: Option<&'a str>,
 }
 
 fn is_int_like_target(ty: &TypeRef) -> bool {
@@ -1582,6 +2029,7 @@ fn eval_const_int(expr: &Expr) -> Option<i128> {
         | ExprKind::Index { .. }
         | ExprKind::Field { .. }
         | ExprKind::Call { .. }
+        | ExprKind::MethodCall { .. }
         | ExprKind::Unary {
             op: UnaryOp::Not | UnaryOp::BitNot,
             ..

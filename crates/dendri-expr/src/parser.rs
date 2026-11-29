@@ -68,6 +68,7 @@ fn expr_to_lvalue(expr: Expr) -> Result<LValue, ExprError> {
         }),
         ExprKind::Literal(_)
         | ExprKind::Call { .. }
+        | ExprKind::MethodCall { .. }
         | ExprKind::Unary { .. }
         | ExprKind::Binary { .. }
         | ExprKind::Foreign { .. } => Err(ExprError::InvalidLValue { span }),
@@ -178,14 +179,40 @@ impl Parser {
                         span: field_tok.span,
                     });
                 };
-                let span = lhs.span.merge(field_tok.span);
-                lhs = Expr::new(
-                    ExprKind::Field {
-                        base: Box::new(lhs),
-                        field,
-                    },
-                    span,
-                );
+                if self.peek_kind() == &TokenKind::LParen {
+                    self.bump(); // '('
+                    let mut args = Vec::new();
+                    if self.peek_kind() != &TokenKind::RParen {
+                        loop {
+                            let arg = self.parse_call_arg(depth.saturating_add(1))?;
+                            args.push(arg);
+                            if self.peek_kind() == &TokenKind::Comma {
+                                self.bump();
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    let close = self.expect(&TokenKind::RParen, "`)`")?;
+                    let span = lhs.span.merge(close.span);
+                    lhs = Expr::new(
+                        ExprKind::MethodCall {
+                            receiver: Box::new(lhs),
+                            method: field,
+                            args,
+                        },
+                        span,
+                    );
+                } else {
+                    let span = lhs.span.merge(field_tok.span);
+                    lhs = Expr::new(
+                        ExprKind::Field {
+                            base: Box::new(lhs),
+                            field,
+                        },
+                        span,
+                    );
+                }
                 continue;
             }
 

@@ -1,7 +1,7 @@
 //! ASL v2 static type system (`01-asl-ir-and-project-schema.md` §2, ADR-005).
 
 use crate::ident::NodeId;
-use crate::project::ForeignFidelity;
+use crate::project::{ForeignFidelity, ParamDecl};
 use dendri_span::Span;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -193,7 +193,33 @@ pub struct EnumVariant {
     pub value: i64,
 }
 
-/// User-defined type or declaration-level `Foreign` (`Decl::Foreign`, `01` §6.2).
+/// Access visibility modifier for Function Block methods (`asl-oop@1`, closes `DEF-004`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessModifier {
+    #[default]
+    Public,
+    Private,
+    Protected,
+}
+
+/// Method signature declared inside an IEC 61131-3 3rd-ed. `INTERFACE` (`asl-oop@1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MethodSignature {
+    pub name: String,
+    #[serde(default)]
+    pub params: Vec<ParamDecl>,
+    #[serde(default = "default_void_type")]
+    pub return_type: TypeRef,
+}
+
+const fn default_void_type() -> TypeRef {
+    TypeRef::Void
+}
+
+/// User-defined type, OOP interface/implements binding, or declaration-level `Foreign`
+/// (`Decl::Foreign`, `01` §6.2; `asl-oop@1`, closes `DEF-004`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TypeDecl {
@@ -212,7 +238,26 @@ pub enum TypeDecl {
         #[serde(skip)]
         span: Span,
     },
-    /// Declaration-level foreign construct (`Decl::Foreign`, e.g., `Servo s;` or C++ class w/ methods).
+    /// IEC 61131-3 3rd-edition `INTERFACE` declaration (`asl-oop@1`).
+    Interface {
+        id: NodeId,
+        name: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        extends: Vec<String>,
+        #[serde(default)]
+        methods: Vec<MethodSignature>,
+        #[serde(skip)]
+        span: Span,
+    },
+    /// Declares that user Function Block `fb_name` implements `interfaces` (`asl-oop@1`).
+    Implements {
+        id: NodeId,
+        fb_name: String,
+        interfaces: Vec<String>,
+        #[serde(skip)]
+        span: Span,
+    },
+    /// Declaration-level foreign construct (`Decl::Foreign`, e.g., `Servo s;`).
     Foreign {
         id: NodeId,
         name: Option<String>,

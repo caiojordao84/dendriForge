@@ -100,6 +100,12 @@ pub enum ExprKind {
         callee: String,
         args: Vec<CallArg>,
     },
+    /// FB / interface method invocation `receiver.method(args...)` (`asl-oop@1`, closes `DEF-004`).
+    MethodCall {
+        receiver: Box<Expr>,
+        method: String,
+        args: Vec<CallArg>,
+    },
     Unary {
         op: UnaryOp,
         operand: Box<Expr>,
@@ -146,6 +152,22 @@ impl Expr {
             },
             ExprKind::Call { callee, args } => ExprKind::Call {
                 callee: callee.clone(),
+                args: args
+                    .iter()
+                    .map(|a| CallArg {
+                        name: a.name.clone(),
+                        value: a.value.strip_spans(),
+                        span: Span::default(),
+                    })
+                    .collect(),
+            },
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } => ExprKind::MethodCall {
+                receiver: Box::new(receiver.strip_spans()),
+                method: method.clone(),
                 args: args
                     .iter()
                     .map(|a| CallArg {

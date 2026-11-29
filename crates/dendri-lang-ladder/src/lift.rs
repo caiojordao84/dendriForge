@@ -239,7 +239,9 @@ impl Lifter<'_> {
                                 });
                                 Some((cells, 1))
                             }
-                            ExprKind::Unary { .. } | ExprKind::Foreign { .. } => None,
+                            ExprKind::Unary { .. }
+                            | ExprKind::MethodCall { .. }
+                            | ExprKind::Foreign { .. } => None,
                         }
                     }
                     // Pattern 5d: EN-gated void call (`IF rail THEN callee(args...); END_IF;`)
@@ -267,7 +269,8 @@ impl Lifter<'_> {
                         Some((cells, 1))
                     }
                     // Any other nested statement inside IF is conservatively rejected
-                    StmtKind::FbInvoke { .. }
+                    StmtKind::MethodCall { .. }
+                    | StmtKind::FbInvoke { .. }
                     | StmtKind::If { .. }
                     | StmtKind::Switch { .. }
                     | StmtKind::While { .. }
@@ -338,6 +341,7 @@ impl Lifter<'_> {
 
             // Explicitly non-liftable structured constructs: stay intact as `Structured POU`!
             StmtKind::Call { .. }
+            | StmtKind::MethodCall { .. }
             | StmtKind::Switch { .. }
             | StmtKind::While { .. }
             | StmtKind::For { .. }
@@ -487,6 +491,7 @@ impl Lifter<'_> {
                         | Literal::String(_),
                     )
                     | ExprKind::Call { .. }
+                    | ExprKind::MethodCall { .. }
                     | ExprKind::Unary { .. }
                     | ExprKind::Binary { .. }
                     | ExprKind::Foreign { .. } => None,
@@ -573,6 +578,7 @@ impl Lifter<'_> {
                 Literal::Int(_) | Literal::Float(_) | Literal::TimeUs(_) | Literal::String(_),
             )
             | ExprKind::Call { .. }
+            | ExprKind::MethodCall { .. }
             | ExprKind::Foreign { .. } => None,
         }
     }
@@ -615,6 +621,7 @@ fn expr_to_lvalue(expr: &Expr) -> Option<LValue> {
         }),
         ExprKind::Literal(_)
         | ExprKind::Call { .. }
+        | ExprKind::MethodCall { .. }
         | ExprKind::Unary { .. }
         | ExprKind::Binary { .. }
         | ExprKind::Foreign { .. } => None,
@@ -656,6 +663,9 @@ fn expr_contains_foreign(expr: &Expr) -> bool {
         }
         ExprKind::Field { base, .. } => expr_contains_foreign(base),
         ExprKind::Call { args, .. } => args.iter().any(|a| expr_contains_foreign(&a.value)),
+        ExprKind::MethodCall { receiver, args, .. } => {
+            expr_contains_foreign(receiver) || args.iter().any(|a| expr_contains_foreign(&a.value))
+        }
         ExprKind::Unary { operand, .. } => expr_contains_foreign(operand),
         ExprKind::Binary { left, right, .. } => {
             expr_contains_foreign(left) || expr_contains_foreign(right)

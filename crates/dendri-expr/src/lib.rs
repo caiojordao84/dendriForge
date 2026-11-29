@@ -129,11 +129,35 @@ mod tests {
                 // Function calls (positional & named args)
                 (
                     ident_strategy(),
-                    prop::collection::vec((prop::option::of(ident_strategy()), inner), 0..=3),
+                    prop::collection::vec(
+                        (prop::option::of(ident_strategy()), inner.clone()),
+                        0..=3
+                    ),
                 )
                     .prop_map(|(callee, args)| Expr::new(
                         ExprKind::Call {
                             callee,
+                            args: args
+                                .into_iter()
+                                .map(|(name, value)| CallArg {
+                                    name,
+                                    value,
+                                    span: Span::default(),
+                                })
+                                .collect(),
+                        },
+                        Span::default()
+                    )),
+                // Method calls (`asl-oop@1`, positional & named args)
+                (
+                    inner.clone(),
+                    ident_strategy(),
+                    prop::collection::vec((prop::option::of(ident_strategy()), inner), 0..=2),
+                )
+                    .prop_map(|(receiver, method, args)| Expr::new(
+                        ExprKind::MethodCall {
+                            receiver: Box::new(receiver),
+                            method,
                             args: args
                                 .into_iter()
                                 .map(|(name, value)| CallArg {
@@ -239,5 +263,17 @@ mod tests {
             lv,
             LValue::Field { ref field, .. } if field == "speed"
         ));
+    }
+
+    #[test]
+    fn method_call_expression_round_trips_and_rejects_lvalue() {
+        let parsed = parse_expr("motors[0].set_speed(target := 120).get_speed()").unwrap();
+        assert_eq!(
+            print_expr(&parsed),
+            "motors[0].set_speed(target := 120).get_speed()"
+        );
+        let reparsed = parse_expr(&print_expr(&parsed)).unwrap();
+        assert_eq!(reparsed.strip_spans(), parsed.strip_spans());
+        assert!(parse_lvalue("motor.get_speed()").is_err());
     }
 }

@@ -1363,13 +1363,7 @@ fn export_name(name: &str, language: &ExportLang) -> String {
 }
 
 fn context_for(board: &Board) -> BoardContext {
-    if board.profile == "arduino-uno-r3" {
-        BoardContext::arduino_uno_r3(&board.id)
-    } else if board.profile == "plc-1200-open-1214" {
-        BoardContext::plc_1200_open_1214(&board.id)
-    } else {
-        BoardContext::new(&board.id, board.profile.as_str(), 32)
-    }
+    BoardContext::for_profile(&board.id, board.profile.as_str())
 }
 
 fn render_diagnostics(diagnostics: &[dendri_span::Diagnostic]) -> String {

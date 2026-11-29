@@ -257,6 +257,99 @@ pub fn plc_1200_open_1214_electrical() -> BoardElectricalProfile {
     }
 }
 
+/// Reference electrical profile for `esp32-devkitc-v4` (ESP32-WROOM-32 @ 3.3 V, 240 MHz).
+///
+/// Datasheet refs: Espressif ESP32 Series Datasheet v4.5 Tables 5-1 & 5-2 (`VDD = 3.3 V`,
+/// `V_IH = 0.75 * VDD = 2.475 V`, `V_IL = 0.25 * VDD = 0.825 V`, `I_max = 40 mA` max source,
+/// `V_abs_max = 3.6 V`, `V_abs_min = -0.3 V`, internal pull-up / pull-down `45 kΩ` typ).
+#[must_use]
+pub fn esp32_devkitc_v4_electrical() -> BoardElectricalProfile {
+    let mut pwm_channels = BTreeMap::new();
+    let ledc = linear_pwm(
+        1_000,
+        "Espressif ESP32 TRM §14 LEDC PWM (1 kHz default, 3.3 V push-pull)",
+    );
+    for pin in [
+        "GPIO2", "GPIO4", "GPIO5", "GPIO12", "GPIO13", "GPIO14", "GPIO15", "GPIO16", "GPIO17",
+        "GPIO18", "GPIO19", "GPIO21", "GPIO22", "GPIO23", "GPIO25", "GPIO26", "GPIO27", "GPIO32",
+        "GPIO33",
+    ] {
+        pwm_channels.insert(pin.to_owned(), ledc.clone());
+    }
+
+    BoardElectricalProfile {
+        profile_id: "esp32-devkitc-v4".to_owned(),
+        logic_high_v: 3.3,
+        logic_low_v: 0.0,
+        v_ih_v: 2.475,
+        v_il_v: 0.825,
+        pin_r_out_ohm: 30.0,
+        pin_r_in_ohm: 10_000_000.0,
+        pin_i_max_a: 0.040,
+        v_abs_max_v: 3.6,
+        v_abs_min_v: -0.3,
+        pullup_ohm: 45_000.0,
+        pulldown_ohm: 45_000.0,
+        default_adc_range: ChannelRange {
+            signal: SignalKind::Voltage,
+            low: 0.0,
+            high: 3.3,
+            live_zero: false,
+            hardware_normalizes_live_zero: false,
+        },
+        pwm_channels,
+        source_ref:
+            "Espressif ESP32 Series Datasheet v4.5 Tables 5-1 & 5-2 (DC Characteristics, VDD = 3.3 V)"
+                .to_owned(),
+    }
+}
+
+/// Reference electrical profile for `raspberry-pi-pico` (RP2040 @ 3.3 V, 125 MHz).
+///
+/// Datasheet refs: Raspberry Pi RP2040 Datasheet §5.5.3 Tables 621–623 (`IOVDD = 3.3 V`,
+/// `V_IH = 2.0 V`, `V_IL = 0.8 V`, `I_max = 12 mA` max configurable drive strength,
+/// `V_abs_max = 3.63 V`, `V_abs_min = -0.3 V`, internal pull-up / pull-down `50–80 kΩ` typ `65 kΩ`).
+#[must_use]
+pub fn raspberry_pi_pico_electrical() -> BoardElectricalProfile {
+    let mut pwm_channels = BTreeMap::new();
+    let rp_pwm = linear_pwm(
+        1_000,
+        "Raspberry Pi RP2040 Datasheet §4.5 PWM slices (1 kHz default, 3.3 V push-pull)",
+    );
+    for pin in [
+        "GP0", "GP1", "GP2", "GP3", "GP4", "GP5", "GP6", "GP7", "GP8", "GP9", "GP10", "GP11",
+        "GP12", "GP15", "GP16", "GP17", "GP18", "GP19", "GP22", "GP25", "GP26", "GP27", "GP28",
+    ] {
+        pwm_channels.insert(pin.to_owned(), rp_pwm.clone());
+    }
+
+    BoardElectricalProfile {
+        profile_id: "raspberry-pi-pico".to_owned(),
+        logic_high_v: 3.3,
+        logic_low_v: 0.0,
+        v_ih_v: 2.0,
+        v_il_v: 0.8,
+        pin_r_out_ohm: 35.0,
+        pin_r_in_ohm: 10_000_000.0,
+        pin_i_max_a: 0.012,
+        v_abs_max_v: 3.63,
+        v_abs_min_v: -0.3,
+        pullup_ohm: 65_000.0,
+        pulldown_ohm: 65_000.0,
+        default_adc_range: ChannelRange {
+            signal: SignalKind::Voltage,
+            low: 0.0,
+            high: 3.3,
+            live_zero: false,
+            hardware_normalizes_live_zero: false,
+        },
+        pwm_channels,
+        source_ref:
+            "Raspberry Pi RP2040 Datasheet §5.5.3 Tables 621-623 (DC Characteristics, IOVDD = 3.3 V)"
+                .to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

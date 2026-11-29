@@ -197,7 +197,10 @@ impl<'a> LadderValidator<'a> {
                 }
                 self.structs.insert(name.clone(), map);
             }
-            TypeDecl::Enum { id, span, .. } | TypeDecl::Foreign { id, span, .. } => {
+            TypeDecl::Enum { id, span, .. }
+            | TypeDecl::Interface { id, span, .. }
+            | TypeDecl::Implements { id, span, .. }
+            | TypeDecl::Foreign { id, span, .. } => {
                 self.record_id(id, *span);
             }
         }
@@ -209,7 +212,9 @@ impl<'a> LadderValidator<'a> {
             self.record_id(&local.id, local.span);
         }
         let ret_ty = match &pou.kind {
-            PouKind::Fc { return_type } => return_type.clone(),
+            PouKind::Fc { return_type } | PouKind::Method { return_type, .. } => {
+                return_type.clone()
+            }
             PouKind::Ob { .. } | PouKind::Fb => TypeRef::Void,
         };
         if matches!(pou.kind, PouKind::Fb) {
@@ -287,6 +292,7 @@ impl<'a> LadderValidator<'a> {
                 }
                 StmtKind::Assign { .. }
                 | StmtKind::Call { .. }
+                | StmtKind::MethodCall { .. }
                 | StmtKind::FbInvoke { .. }
                 | StmtKind::Break
                 | StmtKind::Continue
@@ -698,6 +704,12 @@ impl<'a> LadderValidator<'a> {
                         let _ = self.infer_expr_type(&a.value, locals, imports);
                     }
                 }
+                StmtKind::MethodCall { receiver, args, .. } => {
+                    let _ = self.resolve_lvalue_type(receiver, locals);
+                    for a in args {
+                        let _ = self.infer_expr_type(&a.value, locals, imports);
+                    }
+                }
                 StmtKind::Assign { target, value } => {
                     self.check_lvalue_writable(target, locals, false);
                     let _ = self.resolve_lvalue_type(target, locals);
@@ -965,6 +977,13 @@ impl<'a> LadderValidator<'a> {
             ExprKind::Field { base, field } => {
                 let base_ty = self.infer_expr_type(base, locals, imports)?;
                 self.resolve_member_type(&base_ty, field, expr.span)
+            }
+            ExprKind::MethodCall { receiver, args, .. } => {
+                let _ = self.infer_expr_type(receiver, locals, imports);
+                for a in args {
+                    let _ = self.infer_expr_type(&a.value, locals, imports);
+                }
+                None
             }
             ExprKind::Unary { op, operand } => {
                 let t = self.infer_expr_type(operand, locals, imports);

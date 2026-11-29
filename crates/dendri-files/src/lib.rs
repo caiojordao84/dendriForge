@@ -1152,7 +1152,10 @@ fn foreign_in_program(program: &dendri_ast::BoardProgram) -> u32 {
 
 fn foreign_in_type(decl: &TypeDecl) -> u32 {
     match decl {
-        TypeDecl::Struct { .. } | TypeDecl::Enum { .. } => 0,
+        TypeDecl::Struct { .. }
+        | TypeDecl::Enum { .. }
+        | TypeDecl::Interface { .. }
+        | TypeDecl::Implements { .. } => 0,
         TypeDecl::Foreign { .. } => 1,
     }
 }
@@ -1241,7 +1244,7 @@ fn foreign_in_box(kind: &LadderBoxKind) -> u32 {
 fn foreign_in_stmt(statement: &Stmt) -> u32 {
     match &statement.kind {
         StmtKind::Assign { value, .. } => foreign_in_expr(value),
-        StmtKind::Call { args, .. } => {
+        StmtKind::Call { args, .. } | StmtKind::MethodCall { args, .. } => {
             let mut count = 0u32;
             for arg in args {
                 count = count.saturating_add(foreign_in_expr(&arg.value));
@@ -1341,6 +1344,13 @@ fn foreign_in_expr(expr: &Expr) -> u32 {
         ExprKind::Field { base, .. } => foreign_in_expr(base),
         ExprKind::Call { args, .. } => {
             let mut count = 0u32;
+            for arg in args {
+                count = count.saturating_add(foreign_in_expr(&arg.value));
+            }
+            count
+        }
+        ExprKind::MethodCall { receiver, args, .. } => {
+            let mut count = foreign_in_expr(receiver);
             for arg in args {
                 count = count.saturating_add(foreign_in_expr(&arg.value));
             }

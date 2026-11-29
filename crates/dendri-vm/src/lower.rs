@@ -33,6 +33,11 @@ pub(crate) enum Instr {
         callee: String,
         args: Vec<CallArg>,
     },
+    MethodCallStmt {
+        receiver: LValue,
+        method: String,
+        args: Vec<CallArg>,
+    },
     FbInvoke {
         instance: LValue,
         inputs: Vec<(String, Expr)>,
@@ -185,6 +190,8 @@ pub(crate) struct CompiledBoard {
     pub ordered_data: Vec<DataDecl>,
     pub pous: Vec<CompiledPou>,
     pub pou_by_name: BTreeMap<String, usize>,
+    /// Function Block methods keyed by `(owner_fb_name, method_name)` (`asl-oop@1`).
+    pub fb_methods: BTreeMap<(String, String), usize>,
     pub startup_pou: Option<usize>,
     pub main_pou: Option<usize>,
     pub cyclic_ints: Vec<(usize, u64)>,
@@ -244,12 +251,16 @@ pub(crate) fn compile_board(board: &Board) -> Result<CompiledBoard, RuntimeError
             for p in &pou.params {
                 f.insert(p.name.clone(), p.ty.clone());
             }
+            for l in &pou.locals {
+                f.insert(l.name.clone(), l.ty.clone());
+            }
             user_fb_fields.insert(pou.name.clone(), f);
         }
     }
 
     let mut compiled_pous = Vec::with_capacity(all_pous.len());
     let mut pou_by_name = BTreeMap::new();
+    let mut fb_methods = BTreeMap::new();
     let mut startup_pou = None;
     let mut main_pou = None;
     let mut cyclic_ints = Vec::new();
@@ -261,16 +272,24 @@ pub(crate) fn compile_board(board: &Board) -> Result<CompiledBoard, RuntimeError
 
     for pou in all_pous {
         let pou_idx = compiled_pous.len();
-        pou_by_name.insert(pou.name.clone(), pou_idx);
 
         match &pou.kind {
             PouKind::Ob {
                 ob: ObKind::Startup,
-            } => startup_pou = Some(pou_idx),
-            PouKind::Ob { ob: ObKind::Main } => main_pou = Some(pou_idx),
+            } => {
+                pou_by_name.insert(pou.name.clone(), pou_idx);
+                startup_pou = Some(pou_idx);
+            }
+            PouKind::Ob { ob: ObKind::Main } => {
+                pou_by_name.insert(pou.name.clone(), pou_idx);
+                main_pou = Some(pou_idx);
+            }
             PouKind::Ob {
                 ob: ObKind::CyclicInt { period_us },
-            } => cyclic_ints.push((pou_idx, *period_us)),
+            } => {
+                pou_by_name.insert(pou.name.clone(), pou_idx);
+                cyclic_ints.push((pou_idx, *period_us));
+            }
             PouKind::Ob {
                 ob:
                     ObKind::HwInt {
@@ -278,11 +297,22 @@ pub(crate) fn compile_board(board: &Board) -> Result<CompiledBoard, RuntimeError
                         edge,
                         priority,
                     },
-            } => hw_ints.push((pou_idx, pin_label.clone(), *edge, *priority)),
+            } => {
+                pou_by_name.insert(pou.name.clone(), pou_idx);
+                hw_ints.push((pou_idx, pin_label.clone(), *edge, *priority));
+            }
             PouKind::Ob {
                 ob: ObKind::CommEvent { bus_id },
-            } => comm_events.push((pou_idx, bus_id.clone())),
-            PouKind::Fc { .. } | PouKind::Fb => {}
+            } => {
+                pou_by_name.insert(pou.name.clone(), pou_idx);
+                comm_events.push((pou_idx, bus_id.clone()));
+            }
+            PouKind::Fc { .. } | PouKind::Fb => {
+                pou_by_name.insert(pou.name.clone(), pou_idx);
+            }
+            PouKind::Method { owner_fb, .. } => {
+                fb_methods.insert((owner_fb.clone(), pou.name.clone()), pou_idx);
+            }
         }
 
         let (instrs, rail_count) = match &pou.body {
@@ -321,6 +351,7 @@ pub(crate) fn compile_board(board: &Board) -> Result<CompiledBoard, RuntimeError
         ordered_data,
         pous: compiled_pous,
         pou_by_name,
+        fb_methods,
         startup_pou,
         main_pou,
         cyclic_ints,
@@ -436,6 +467,17 @@ impl StmtLowerer {
             StmtKind::Call { callee, args } => {
                 self.emit(Instr::CallStmt {
                     callee: callee.clone(),
+                    args: args.clone(),
+                });
+            }
+            StmtKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } => {
+                self.emit(Instr::MethodCallStmt {
+                    receiver: receiver.clone(),
+                    method: method.clone(),
                     args: args.clone(),
                 });
             }

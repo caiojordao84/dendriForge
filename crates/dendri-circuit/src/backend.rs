@@ -4,8 +4,8 @@
 //! (`02-simulation-and-electrical-engine.md` §3.3).
 
 use crate::boundary::{
-    BoardElectricalProfile, BoardPinSpec, arduino_uno_r3_electrical, plc_1200_open_1214_electrical,
-    voltage_to_analog_round_half_even,
+    BoardElectricalProfile, BoardPinSpec, arduino_uno_r3_electrical, esp32_devkitc_v4_electrical,
+    plc_1200_open_1214_electrical, raspberry_pi_pico_electrical, voltage_to_analog_round_half_even,
 };
 use crate::devices::{
     CapacitorParams, ComponentSpec, CurrentSourceDcParams, DiodeParams, InductorParams,
@@ -60,11 +60,13 @@ impl BoardCircuitSpec {
     }
 }
 
-/// Default reference electrical profile resolver for Phase 3 headless scenarios.
+/// Default reference electrical profile resolver for headless and editor scenarios.
 #[must_use]
 pub fn default_electrical_profile(profile_id: &str) -> BoardElectricalProfile {
     match profile_id {
         "plc-1200-open-1214" => plc_1200_open_1214_electrical(),
+        "esp32-devkitc-v4" => esp32_devkitc_v4_electrical(),
+        "raspberry-pi-pico" => raspberry_pi_pico_electrical(),
         _ => arduino_uno_r3_electrical(),
     }
 }
@@ -143,7 +145,17 @@ impl SpiceCircuitBackend {
         )?;
         self.circuit.connect(&vcc_comp, "NEG", &bid, "GND");
         self.circuit.connect(&vcc_comp, "POS", &bid, "VCC");
-        if (spec.profile.logic_high_v - 5.0).abs() < 0.2 {
+        if (spec.profile.logic_high_v - 3.3).abs() < 0.2 {
+            self.circuit.connect(&vcc_comp, "POS", &bid, "3V3");
+            let vbus_comp = format!("__board_{bid}_5v");
+            self.circuit.add_component(
+                &vbus_comp,
+                ComponentSpec::VoltageSourceDc(VoltageSourceDcParams::ideal(5.0)),
+            )?;
+            self.circuit.connect(&vbus_comp, "NEG", &bid, "GND");
+            self.circuit.connect(&vbus_comp, "POS", &bid, "5V");
+            self.circuit.connect(&vbus_comp, "POS", &bid, "VBUS");
+        } else if (spec.profile.logic_high_v - 5.0).abs() < 0.2 {
             self.circuit.connect(&vcc_comp, "POS", &bid, "5V");
         } else if (spec.profile.logic_high_v - 24.0).abs() < 0.5 {
             self.circuit.connect(&vcc_comp, "POS", &bid, "24V");

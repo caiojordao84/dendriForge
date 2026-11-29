@@ -10,12 +10,12 @@
 
 use crate::lexer::{fits_scalar_int_range, lex_st};
 use dendri_ast::{
-    BinaryOp, BoardProgram, CallArg, CasePattern, Codec, CodecError, CodecKind, Comment,
-    CommentAnchor, CommentPlacement as AstCommentPlacement, CommentStyle, DataDecl, Expr, ExprKind,
-    FbKind, ForeignFidelity, HardwareBinding, HardwareKind, LValue, LadderBoxKind, LadderCell,
-    LadderCellKind, LadderCoilKind, LadderCompareOp, LadderContactKind, LadderNetwork, Literal,
-    ModuleDecl, NodeId, ParamDecl, ParamDirection, Pou, PouBody, PouKind, ScalarType, SfcChart,
-    Stmt, StmtKind, StorageScope, TypeDecl, TypeRef, UnaryOp,
+    AccessModifier, BinaryOp, BoardProgram, CallArg, CasePattern, Codec, CodecError, CodecKind,
+    Comment, CommentAnchor, CommentPlacement as AstCommentPlacement, CommentStyle, DataDecl, Expr,
+    ExprKind, FbKind, ForeignFidelity, HardwareBinding, HardwareKind, LValue, LadderBoxKind,
+    LadderCell, LadderCellKind, LadderCoilKind, LadderCompareOp, LadderContactKind, LadderNetwork,
+    Literal, ModuleDecl, NodeId, ParamDecl, ParamDirection, Pou, PouBody, PouKind, ScalarType,
+    SfcChart, Stmt, StmtKind, StorageScope, TypeDecl, TypeRef, UnaryOp,
 };
 use dendri_frontend_core::{
     BoardContext, BoardProgramBundle, CommentPlacement, ForeignExportDecision, ForeignLevel,
@@ -257,6 +257,10 @@ impl EmitTypeEnv {
                         globals.insert(vkey, TypeRef::Named { name: name.clone() });
                     }
                 }
+                TypeDecl::Interface { name, .. } => {
+                    used_global_names.insert(name.to_ascii_uppercase());
+                }
+                TypeDecl::Implements { .. } => {}
                 TypeDecl::Foreign { name, .. } => {
                     if let Some(n) = name {
                         used_global_names.insert(n.to_ascii_uppercase());
@@ -293,7 +297,7 @@ impl EmitTypeEnv {
                     }
                     user_fbs.insert(key, fields);
                 }
-                PouKind::Ob { .. } => {}
+                PouKind::Ob { .. } | PouKind::Method { .. } => {}
             }
         }
 
@@ -592,13 +596,8 @@ impl<'a> Emitter<'a> {
             self.push_blank_line_if_needed();
         }
 
-        // 7. POUs (`PROGRAM`, `FUNCTION`, `FUNCTION_BLOCK`)
-        for (idx, pou) in program.pous.iter().enumerate() {
-            if idx > 0 {
-                self.push_blank_line_if_needed();
-            }
-            self.emit_pou(pou, 0);
-        }
+        // 7. POUs (`PROGRAM`, `FUNCTION`, `FUNCTION_BLOCK` + nested `METHOD`s)
+        self.emit_pou_slice(&program.pous, &program.types, 0, true);
 
         // 8. Board-level Body comments & any unvisited comments (guarantees C1 100%)
         let body_indices = self.comment_index.body.clone();
@@ -624,6 +623,52 @@ impl<'a> Emitter<'a> {
                 break;
             };
             match td {
+                TypeDecl::Interface {
+                    id,
+                    name,
+                    extends,
+                    methods,
+                    ..
+                } => {
+                    self.emit_presented_blank_lines(id);
+                    self.emit_leading_comments(id, indent);
+                    let trailing = self.emit_multiline_trailing_as_leading(id, indent);
+                    self.push_indent(indent);
+                    self.out.push_str("INTERFACE ");
+                    self.out.push_str(name);
+                    if !extends.is_empty() {
+                        self.out.push_str(" EXTENDS ");
+                        self.out.push_str(&extends.join(", "));
+                    }
+                    self.emit_inline_trailing_suffixes(&trailing);
+                    self.out.push('\n');
+                    self.last_line_was_line_comment = false;
+
+                    let m_indent = indent.saturating_add(1);
+                    for sig in methods {
+                        self.push_indent(m_indent);
+                        self.out.push_str("METHOD ");
+                        self.out.push_str(&sig.name);
+                        if sig.return_type != TypeRef::Void {
+                            self.out.push_str(" : ");
+                            write_type_ref(&sig.return_type, &mut self.out);
+                        }
+                        self.out.push('\n');
+                        self.emit_param_blocks(&sig.params, m_indent.saturating_add(1));
+                        self.push_indent(m_indent);
+                        self.out.push_str("END_METHOD\n");
+                    }
+                    self.emit_dangling_comments(id, m_indent);
+                    self.push_indent(indent);
+                    self.out.push_str("END_INTERFACE\n");
+                    self.last_line_was_line_comment = false;
+                    self.push_blank_line_if_needed();
+                    idx = idx.saturating_add(1);
+                }
+                TypeDecl::Implements { .. } => {
+                    // Emitted inline on the owning `FUNCTION_BLOCK <Name> IMPLEMENTS ...` header.
+                    idx = idx.saturating_add(1);
+                }
                 TypeDecl::Foreign {
                     id,
                     language,
@@ -736,7 +781,9 @@ impl<'a> Emitter<'a> {
                                 self.last_line_was_line_comment = false;
                                 idx = idx.saturating_add(1);
                             }
-                            TypeDecl::Foreign { .. } => break,
+                            TypeDecl::Interface { .. }
+                            | TypeDecl::Implements { .. }
+                            | TypeDecl::Foreign { .. } => break,
                         }
                     }
                     self.push_indent(indent);
@@ -870,15 +917,82 @@ impl<'a> Emitter<'a> {
         if !module.data.is_empty() {
             self.emit_data_blocks(&module.data, 1, true);
         }
-        for pou in &module.pous {
-            self.emit_pou(pou, 1);
-        }
+        self.emit_pou_slice(&module.pous, &module.types, 1, false);
         self.emit_dangling_comments(&module.id, 1);
         self.out.push_str("END_NAMESPACE\n");
         self.last_line_was_line_comment = false;
     }
 
-    fn emit_pou(&mut self, pou: &Pou, indent: usize) {
+    fn emit_pou_slice(
+        &mut self,
+        pous: &[Pou],
+        types: &[TypeDecl],
+        indent: usize,
+        blank_between: bool,
+    ) {
+        let mut implements_by_fb: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for td in types {
+            if let TypeDecl::Implements {
+                fb_name,
+                interfaces,
+                ..
+            } = td
+            {
+                implements_by_fb
+                    .entry(fb_name.to_ascii_uppercase())
+                    .or_default()
+                    .extend(interfaces.iter().cloned());
+            }
+        }
+        let fb_names_in_scope: BTreeSet<String> = pous
+            .iter()
+            .filter(|p| matches!(p.kind, PouKind::Fb))
+            .map(|p| p.name.to_ascii_uppercase())
+            .collect();
+
+        let mut emitted_count = 0usize;
+        for pou in pous {
+            if let PouKind::Method { owner_fb, .. } = &pou.kind
+                && fb_names_in_scope.contains(&owner_fb.to_ascii_uppercase())
+            {
+                continue;
+            }
+            if blank_between && emitted_count > 0 {
+                self.push_blank_line_if_needed();
+            }
+            let impls = if matches!(pou.kind, PouKind::Fb) {
+                implements_by_fb
+                    .get(&pou.name.to_ascii_uppercase())
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[])
+            } else {
+                &[]
+            };
+            let nested_methods: Vec<&Pou> = if matches!(pou.kind, PouKind::Fb) {
+                pous.iter()
+                    .filter(|m| {
+                        matches!(
+                            &m.kind,
+                            PouKind::Method { owner_fb, .. }
+                                if owner_fb.eq_ignore_ascii_case(&pou.name)
+                        )
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            self.emit_pou(pou, indent, impls, &nested_methods);
+            emitted_count = emitted_count.saturating_add(1);
+        }
+    }
+
+    fn emit_pou(
+        &mut self,
+        pou: &Pou,
+        indent: usize,
+        implements: &[String],
+        nested_methods: &[&Pou],
+    ) {
         self.emit_presented_blank_lines(&pou.id);
         self.emit_leading_comments(&pou.id, indent);
         let trailing = self.emit_multiline_trailing_as_leading(&pou.id, indent);
@@ -912,7 +1026,33 @@ impl<'a> Emitter<'a> {
             PouKind::Fb => {
                 self.out.push_str("FUNCTION_BLOCK ");
                 self.out.push_str(&pou.name);
+                if !implements.is_empty() {
+                    self.out.push_str(" IMPLEMENTS ");
+                    self.out.push_str(&implements.join(", "));
+                }
                 ("END_FUNCTION_BLOCK", None)
+            }
+            PouKind::Method {
+                access,
+                return_type,
+                ..
+            } => {
+                self.out.push_str("METHOD ");
+                match access {
+                    AccessModifier::Public => {}
+                    AccessModifier::Private => self.out.push_str("PRIVATE "),
+                    AccessModifier::Protected => self.out.push_str("PROTECTED "),
+                }
+                self.out.push_str(&pou.name);
+                let ret_name = if *return_type != TypeRef::Void {
+                    self.current_return_type = Some(return_type.clone());
+                    self.out.push_str(" : ");
+                    write_type_ref(return_type, &mut self.out);
+                    Some(pou.name.as_str())
+                } else {
+                    None
+                };
+                ("END_METHOD", ret_name)
             }
         };
         self.emit_inline_trailing_suffixes(&trailing);
@@ -963,6 +1103,10 @@ impl<'a> Emitter<'a> {
             PouBody::Chart(chart) => {
                 self.emit_derived_chart(chart, inner_indent);
             }
+        }
+
+        for method in nested_methods {
+            self.emit_pou(method, inner_indent, &[], &[]);
         }
 
         self.emit_dangling_comments(&pou.id, inner_indent);
@@ -1039,6 +1183,35 @@ impl<'a> Emitter<'a> {
                     }
                     let exp = arg_tys.get(i).and_then(|t| t.as_ref());
                     line.push_str(&self.format_expr_typed(&arg.value, 0, exp));
+                }
+                line.push_str(");");
+                self.emit_single_line_stmt_with_inner(
+                    &stmt.id,
+                    line,
+                    &inner_comments,
+                    &trailing,
+                    indent,
+                );
+            }
+            StmtKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } => {
+                let mut line = String::new();
+                self.write_lvalue_to(receiver, &mut line);
+                line.push('.');
+                line.push_str(method);
+                line.push('(');
+                for (i, arg) in args.iter().enumerate() {
+                    if i > 0 {
+                        line.push_str(", ");
+                    }
+                    if let Some(name) = &arg.name {
+                        line.push_str(name);
+                        line.push_str(" := ");
+                    }
+                    line.push_str(&self.format_expr_typed(&arg.value, 0, None));
                 }
                 line.push_str(");");
                 self.emit_single_line_stmt_with_inner(
@@ -1646,6 +1819,7 @@ impl<'a> Emitter<'a> {
                 }
                 None
             }
+            ExprKind::MethodCall { .. } => None,
             ExprKind::Unary { op, operand } => match op {
                 UnaryOp::Not => Some(TypeRef::scalar(ScalarType::Bool)),
                 UnaryOp::Neg | UnaryOp::Pos | UnaryOp::BitNot => self.infer_emit_expr_type(operand),
@@ -1919,6 +2093,7 @@ impl<'a> Emitter<'a> {
                 | StmtKind::While { .. }
                 | StmtKind::Assign { .. }
                 | StmtKind::Call { .. }
+                | StmtKind::MethodCall { .. }
                 | StmtKind::FbInvoke { .. }
                 | StmtKind::Break
                 | StmtKind::Return { .. }
@@ -1991,6 +2166,34 @@ impl<'a> Emitter<'a> {
                 }
                 buf.push('.');
                 buf.push_str(field);
+            }
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } => {
+                let wrap_base = expr_prec(&receiver.kind) < 110;
+                if wrap_base {
+                    buf.push('(');
+                }
+                self.write_expr_to(receiver, 0, None, buf);
+                if wrap_base {
+                    buf.push(')');
+                }
+                buf.push('.');
+                buf.push_str(method);
+                buf.push('(');
+                for (i, arg) in args.iter().enumerate() {
+                    if i > 0 {
+                        buf.push_str(", ");
+                    }
+                    if let Some(name) = &arg.name {
+                        buf.push_str(name);
+                        buf.push_str(" := ");
+                    }
+                    self.write_expr_to(&arg.value, 0, None, buf);
+                }
+                buf.push(')');
             }
             ExprKind::Call { callee, args } => {
                 let arg_tys = self.call_arg_expected_types(callee, args, expected);
@@ -2570,6 +2773,7 @@ fn eval_const_int_expr(expr: &Expr) -> Option<i128> {
         | ExprKind::Index { .. }
         | ExprKind::Field { .. }
         | ExprKind::Call { .. }
+        | ExprKind::MethodCall { .. }
         | ExprKind::Unary { .. }
         | ExprKind::Binary { .. }
         | ExprKind::Foreign { .. } => None,
@@ -2779,7 +2983,7 @@ const fn expr_prec(kind: &ExprKind) -> u8 {
         | ExprKind::Ident(_)
         | ExprKind::Call { .. }
         | ExprKind::Foreign { .. } => 120,
-        ExprKind::Index { .. } | ExprKind::Field { .. } => 110,
+        ExprKind::Index { .. } | ExprKind::Field { .. } | ExprKind::MethodCall { .. } => 110,
         ExprKind::Unary { .. } => 100,
         ExprKind::Binary { op, .. } => binary_prec(*op),
     }

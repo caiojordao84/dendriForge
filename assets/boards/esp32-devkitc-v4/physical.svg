@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:df="https://dendriforge.dev/ns/svg/v2" viewBox="0 0 336 144">
+  <metadata>
+    <df:provenance source="original" symbol-ref="IEC 61082-MCU-BLOCK" reviewed-by="caio" reviewed-on="2026-11-28" ml-restricted="false"/>
+  </metadata>
+  <g id="body">
+    <rect x="12" y="4" width="316" height="136" rx="4" fill="#1e293b" stroke="#64748b" stroke-width="2"/>
+    <rect x="4" y="54" width="28" height="36" rx="2" fill="#94a3b8" stroke="#cbd5e1" stroke-width="1.5"/>
+    <rect x="42" y="34" width="16" height="16" rx="2" fill="#0f172a" stroke="#94a3b8" stroke-width="1"/>
+    <circle cx="50" cy="42" r="4" fill="#e2e8f0"/>
+    <rect x="42" y="94" width="16" height="16" rx="2" fill="#0f172a" stroke="#94a3b8" stroke-width="1"/>
+    <circle cx="50" cy="102" r="4" fill="#e2e8f0"/>
+    <rect x="76" y="6" width="160" height="12" rx="1" fill="#020617" stroke="#334155" stroke-width="1"/>
+    <rect x="76" y="126" width="160" height="12" rx="1" fill="#020617" stroke="#334155" stroke-width="1"/>
+    <rect x="100" y="52" width="28" height="28" rx="2" fill="#0f172a" stroke="#475569" stroke-width="1"/>
+    <rect x="148" y="44" width="18" height="12" rx="1" fill="#0f172a" stroke="#475569" stroke-width="1"/>
+    <rect x="64" y="60" width="10" height="6" rx="1.5" fill="#ef4444" id="led-power"/>
+    <rect x="64" y="78" width="10" height="6" rx="1.5" fill="#38bdf8" id="led-gpio2"/>
+    <rect x="242" y="28" width="60" height="88" rx="2" fill="#94a3b8" stroke="#e2e8f0" stroke-width="1.5"/>
+    <rect x="252" y="42" width="40" height="60" rx="1" fill="#cbd5e1" stroke="#64748b" stroke-width="1"/>
+    <path d="M 304 34 L 320 34 L 320 44 L 308 44 L 308 54 L 320 54 L 320 64 L 308 64 L 308 74 L 320 74 L 320 84 L 308 84 L 308 94 L 320 94 L 320 108" fill="none" stroke="#eab308" stroke-width="2"/>
+    <circle cx="24" cy="16" r="4" fill="#0f172a" stroke="#cbd5e1" stroke-width="1"/>
+    <circle cx="24" cy="128" r="4" fill="#0f172a" stroke="#cbd5e1" stroke-width="1"/>
+  </g>
+  <g id="df-pins">
+    <circle id="pin:3V3" class="df-pin-power" cx="84" cy="12" r="4"/>
+    <circle id="pin:GPIO36" class="df-pin-analog" cx="96" cy="12" r="4"/>
+    <circle id="pin:GPIO39" class="df-pin-analog" cx="108" cy="12" r="4"/>
+    <circle id="pin:GPIO34" class="df-pin-analog" cx="120" cy="12" r="4"/>
+    <circle id="pin:GPIO35" class="df-pin-analog" cx="132" cy="12" r="4"/>
+    <circle id="pin:GPIO32" class="df-pin-analog" cx="144" cy="12" r="4"/>
+    <circle id="pin:GPIO33" class="df-pin-analog" cx="156" cy="12" r="4"/>
+    <circle id="pin:GPIO25" class="df-pin-analog" cx="168" cy="12" r="4"/>
+    <circle id="pin:GPIO26" class="df-pin-analog" cx="180" cy="12" r="4"/>
+    <circle id="pin:GPIO27" class="df-pin-pwm" cx="192" cy="12" r="4"/>
+    <circle id="pin:GPIO14" class="df-pin-digital" cx="204" cy="12" r="4"/>
+    <circle id="pin:GPIO12" class="df-pin-pwm" cx="216" cy="12" r="4"/>
+    <circle id="pin:GPIO13" class="df-pin-pwm" cx="228" cy="12" r="4"/>
+    <circle id="pin:5V" class="df-pin-power" cx="84" cy="132" r="4"/>
+    <circle id="pin:GND" class="df-pin-gnd" cx="96" cy="132" r="4"/>
+    <circle id="pin:GPIO23" class="df-pin-comm" cx="108" cy="132" r="4"/>
+    <circle id="pin:GPIO22" class="df-pin-comm" cx="120" cy="132" r="4"/>
+    <circle id="pin:GPIO21" class="df-pin-comm" cx="132" cy="132" r="4"/>
+    <circle id="pin:GPIO19" class="df-pin-comm" cx="144" cy="132" r="4"/>
+    <circle id="pin:GPIO18" class="df-pin-comm" cx="156" cy="132" r="4"/>
+    <circle id="pin:GPIO5" class="df-pin-comm" cx="168" cy="132" r="4"/>
+    <circle id="pin:GPIO17" class="df-pin-comm" cx="180" cy="132" r="4"/>
+    <circle id="pin:GPIO16" class="df-pin-comm" cx="192" cy="132" r="4"/>
+    <circle id="pin:GPIO4" class="df-pin-pwm" cx="204" cy="132" r="4"/>
+    <circle id="pin:GPIO2" class="df-pin-pwm" cx="216" cy="132" r="4"/>
+    <circle id="pin:GPIO15" class="df-pin-pwm" cx="228" cy="132" r="4"/>
+  </g>
+</svg>

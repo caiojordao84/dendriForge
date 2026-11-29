@@ -39,18 +39,15 @@ schema_version = "2.0"
 #   `assets/templates/`, rolling backups in user data dir, portable `.dendri-trash/`, off-thread
 #   badges, external-change conflict detection, and `fuzz/fuzz_targets/files_paths.rs`) and UI
 #   app `crates/dendri-editor/src/app/files.rs`.
-
-[[deferral]]
-id                 = "DEF-004"
-title              = "asl-oop capability design (IEC 61131-3 3rd-edition FB methods and interfaces)"
-owner_milestone    = "wave-2-gate"
-deadline_milestone = "wave-2-gate"
-reason             = "Prerequisite for MicroPython (Wave 2) and full C++ class-with-methods lifting; must close at wave-2-gate strictly prior to phase-9"
-refs               = [
-    "docs/architecture/01-asl-ir-and-project-schema.md#61-module-model-domain-split-stdlib--versioned-capabilities",
-    "docs/architecture/04-frontends-visual-and-sync.md#32-wave-1-module--domain-split-stdlib-mapping",
-    "docs/architecture/05-ide-and-roadmap.md#52-the-deferral-ledger-docsdeferralstoml--docsmilestonetoml",
-]
+# - DEF-004 (closed in wave-2-gate): Versioned `asl-oop@1` capability implemented across
+#   `dendri-ast` (`TypeDecl::{Interface, Implements}`, `PouKind::Method`, `AccessModifier`,
+#   `MethodSignature`, `ExprKind::MethodCall`, `StmtKind::MethodCall`), `dendri-expr` (Pratt
+#   parser & canonical printer), `dendri-project` (strict TOML wire format), `dendri-validate`
+#   (capability gating, interface `EXTENDS` acyclicity, `IMPLEMENTS` contract verification,
+#   visibility & `THIS` checking), `dendri-vm` (polymorphic dispatch, `THIS` & `IN_OUT` writeback,
+#   cooperative yield inside methods), `dendri-lang-st` (IEC 61131-3 Ed. 3 lossless roundtrip),
+#   and `dendri-lang-cpp`, verified in `crates/dendri-validate/tests/oop_capability.rs`,
+#   `crates/dendri-vm/tests/oop_runtime.rs`, and `crates/dendri-lang-st/tests/conformance.rs`.
 
 [[deferral]]
 id                 = "DEF-005"

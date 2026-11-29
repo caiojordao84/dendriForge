@@ -983,11 +983,7 @@ fn inspector_row_color(panel: Inspector, row: &str, colors: &ThemePalette) -> Co
 }
 
 fn context_for(board: &Board) -> BoardContext {
-    if board.profile == "arduino-uno-r3" {
-        BoardContext::arduino_uno_r3(&board.id)
-    } else {
-        BoardContext::new(&board.id, board.profile.as_str(), 32)
-    }
+    BoardContext::for_profile(&board.id, board.profile.as_str())
 }
 
 fn messages(diagnostics: &[Diagnostic]) -> Vec<String> {
@@ -1060,6 +1056,24 @@ fn format_stmt(stmt: &Stmt, depth: usize, out: &mut Vec<String>) {
                 })
                 .collect();
             out.push(format!("{pad}{callee}({});", rendered.join(", ")));
+        }
+        StmtKind::MethodCall {
+            receiver,
+            method,
+            args,
+        } => {
+            let rendered: Vec<String> = args
+                .iter()
+                .map(|arg| match &arg.name {
+                    Some(name) => format!("{name} := {}", format_expr(&arg.value)),
+                    None => format_expr(&arg.value),
+                })
+                .collect();
+            out.push(format!(
+                "{pad}{}.{method}({});",
+                format_lvalue(receiver),
+                rendered.join(", ")
+            ));
         }
         StmtKind::FbInvoke { instance, inputs } => {
             let rendered: Vec<String> = inputs
@@ -1202,6 +1216,24 @@ fn format_expr(expr: &Expr) -> String {
                 .collect();
             format!("{callee}({})", rendered.join(", "))
         }
+        ExprKind::MethodCall {
+            receiver,
+            method,
+            args,
+        } => {
+            let rendered: Vec<String> = args
+                .iter()
+                .map(|arg| match &arg.name {
+                    Some(name) => format!("{name} := {}", format_expr(&arg.value)),
+                    None => format_expr(&arg.value),
+                })
+                .collect();
+            format!(
+                "{}.{method}({})",
+                format_expr(receiver),
+                rendered.join(", ")
+            )
+        }
         ExprKind::Unary { op, operand } => {
             let op_text = match op {
                 UnaryOp::Neg => "-",
@@ -1322,6 +1354,12 @@ fn type_symbol(decl: &TypeDecl) -> String {
     match decl {
         TypeDecl::Struct { name, .. } => format!("Type {name}"),
         TypeDecl::Enum { name, .. } => format!("Type {name}"),
+        TypeDecl::Interface { name, .. } => format!("Interface {name}"),
+        TypeDecl::Implements {
+            fb_name,
+            interfaces,
+            ..
+        } => format!("Implements {fb_name} : {}", interfaces.join(", ")),
         TypeDecl::Foreign { name, text, .. } => {
             let title = name.clone().unwrap_or_else(|| text.clone());
             format!("Foreign {title}")
@@ -1331,7 +1369,10 @@ fn type_symbol(decl: &TypeDecl) -> String {
 
 fn foreign_line(decl: &TypeDecl) -> Option<String> {
     match decl {
-        TypeDecl::Struct { .. } | TypeDecl::Enum { .. } => None,
+        TypeDecl::Struct { .. }
+        | TypeDecl::Enum { .. }
+        | TypeDecl::Interface { .. }
+        | TypeDecl::Implements { .. } => None,
         TypeDecl::Foreign {
             name,
             language,

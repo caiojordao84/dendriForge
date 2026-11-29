@@ -15,18 +15,20 @@ pub use profile_catalog::{
 };
 
 use crate::validate_comments::{CommentValidationCtx, validate_comment};
-use crate::validate_types::{BoardTypeEnv, SymbolEntry, hardware_binding_type};
+use crate::validate_types::{
+    BoardTypeEnv, InterfaceDef, MethodDef, SymbolEntry, hardware_binding_type,
+};
 use dendri_ast::{
-    AuthoringLanguage, Board, CodecError, CommentEncoding, Endpoint, ExecutionKind, Expr, ExprKind,
-    HardwareKind, LadderBoxKind, LadderCell, LadderCellKind, NodeId, ObKind, Pou, PouBody, PouKind,
-    Project, Stmt, StmtKind, TypeDecl, is_valid_instance_id, is_valid_profile_id,
+    AccessModifier, AuthoringLanguage, Board, CodecError, CommentEncoding, Endpoint, ExecutionKind,
+    Expr, ExprKind, HardwareKind, LadderBoxKind, LadderCell, LadderCellKind, NodeId, ObKind, Pou,
+    PouBody, PouKind, Project, Stmt, StmtKind, TypeDecl, is_valid_instance_id, is_valid_profile_id,
 };
 use dendri_span::{Diagnostic, DiagnosticBag, ErrorCode, FileId, Span};
 use dendri_stdlib::StdCatalog;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Supported ASL capability modules in the current engine release.
-pub const SUPPORTED_CAPABILITIES: &[&str] = &["asl-core@1"];
+pub const SUPPORTED_CAPABILITIES: &[&str] = &["asl-core@1", "asl-oop@1"];
 
 /// Configurable validation options (export checks, encoding target, recursion limit).
 #[derive(Debug, Clone)]
@@ -278,6 +280,7 @@ pub fn validate_project(
     }
 
     // 6. Per-board semantic validation
+    let has_oop_cap = project.meta.requires.iter().any(|c| c == "asl-oop@1");
     for board in &project.boards {
         let board_profile = board_profile_by_inst.get(board.id.as_str()).copied();
         let empty_wired = BTreeSet::new();
@@ -292,6 +295,7 @@ pub fn validate_project(
             &std_catalog,
             &comment_ctx,
             &mut seen_comment_ids,
+            has_oop_cap,
             options,
             &mut bag,
         );
@@ -384,6 +388,7 @@ fn validate_board(
     std_catalog: &StdCatalog,
     comment_ctx: &CommentValidationCtx<'_>,
     seen_comment_ids: &mut BTreeSet<String>,
+    has_oop_cap: bool,
     options: &ValidateOptions,
     bag: &mut DiagnosticBag,
 ) {
@@ -600,6 +605,7 @@ fn validate_board(
         board_id: bid,
         file_id: options.file_id,
         allow_plc_direct_output_assign: board.execution == ExecutionKind::PlcScan,
+        has_oop_cap,
         std_catalog,
         imports: board.program.imports.clone(),
         board_profile,
@@ -608,7 +614,11 @@ fn validate_board(
         structs: BTreeMap::new(),
         enums: BTreeMap::new(),
         foreign_types: BTreeSet::new(),
+        interfaces: BTreeMap::new(),
+        fb_implements: BTreeMap::new(),
         user_fbs: BTreeMap::new(),
+        user_fb_all_fields: BTreeMap::new(),
+        fb_methods: BTreeMap::new(),
         user_fcs: BTreeMap::new(),
         globals,
     };
@@ -619,6 +629,7 @@ fn validate_board(
         .iter()
         .chain(board.program.modules.iter().flat_map(|m| m.types.iter()));
     let mut seen_types = BTreeSet::new();
+    let mut pending_implements: Vec<(&str, &[String], Span)> = Vec::new();
     for td in all_types {
         match td {
             TypeDecl::Struct {
@@ -661,6 +672,77 @@ fn validate_board(
                     );
                 }
                 env.enums.insert(name.clone(), backing.clone());
+            }
+            TypeDecl::Interface {
+                name,
+                extends,
+                methods,
+                span,
+                ..
+            } => {
+                if !has_oop_cap {
+                    push(
+                        bag,
+                        ErrorCode::ErrUnsupportedCapability,
+                        *span,
+                        format!(
+                            "interface `{name}` requires capability `asl-oop@1` in `[meta].requires`"
+                        ),
+                    );
+                }
+                if hw_labels.contains(name) {
+                    push(
+                        bag,
+                        ErrorCode::ErrNameCollision,
+                        *span,
+                        format!("interface `{name}` collides with hardware label `{name}`"),
+                    );
+                }
+                if !seen_types.insert(name.clone()) {
+                    push(
+                        bag,
+                        ErrorCode::ErrDuplicateDecl,
+                        *span,
+                        format!("duplicate interface declaration `{name}`"),
+                    );
+                }
+                let mut method_map = BTreeMap::new();
+                for sig in methods {
+                    if method_map.insert(sig.name.clone(), sig.clone()).is_some() {
+                        push(
+                            bag,
+                            ErrorCode::ErrDuplicateDecl,
+                            *span,
+                            format!("duplicate method `{}` in interface `{name}`", sig.name),
+                        );
+                    }
+                }
+                env.interfaces.insert(
+                    name.clone(),
+                    InterfaceDef {
+                        extends: extends.clone(),
+                        methods: method_map,
+                        span: *span,
+                    },
+                );
+            }
+            TypeDecl::Implements {
+                fb_name,
+                interfaces,
+                span,
+                ..
+            } => {
+                if !has_oop_cap {
+                    push(
+                        bag,
+                        ErrorCode::ErrUnsupportedCapability,
+                        *span,
+                        format!(
+                            "`IMPLEMENTS` clause on `{fb_name}` requires capability `asl-oop@1` in `[meta].requires`"
+                        ),
+                    );
+                }
+                pending_implements.push((fb_name.as_str(), interfaces.as_slice(), *span));
             }
             TypeDecl::Foreign { name, .. } => {
                 if let Some(n) = name {
@@ -713,41 +795,125 @@ fn validate_board(
         .chain(board.program.modules.iter().flat_map(|m| m.pous.iter()))
         .collect();
     let mut seen_pous = BTreeSet::new();
+    let mut seen_methods = BTreeSet::new();
+    let mut pending_methods: Vec<(&str, &str, Span)> = Vec::new();
     for pou in &all_pous {
-        if hw_labels.contains(&pou.name) {
-            push(
-                bag,
-                ErrorCode::ErrNameCollision,
-                pou.span,
-                format!(
-                    "POU `{}` collides with hardware label `{}`",
-                    pou.name, pou.name
-                ),
-            );
-        }
-        if !seen_pous.insert(pou.name.clone()) {
-            push(
-                bag,
-                ErrorCode::ErrDuplicateDecl,
-                pou.span,
-                format!("duplicate POU declaration `{}`", pou.name),
-            );
-        }
         match &pou.kind {
+            PouKind::Method {
+                owner_fb,
+                access,
+                return_type,
+            } => {
+                if !has_oop_cap {
+                    push(
+                        bag,
+                        ErrorCode::ErrUnsupportedCapability,
+                        pou.span,
+                        format!(
+                            "method `{owner_fb}.{}` requires capability `asl-oop@1` in `[meta].requires`",
+                            pou.name
+                        ),
+                    );
+                }
+                if !seen_methods.insert((owner_fb.clone(), pou.name.clone())) {
+                    push(
+                        bag,
+                        ErrorCode::ErrDuplicateDecl,
+                        pou.span,
+                        format!(
+                            "duplicate method `{}` on Function Block `{owner_fb}`",
+                            pou.name
+                        ),
+                    );
+                }
+                env.fb_methods.insert(
+                    (owner_fb.clone(), pou.name.clone()),
+                    MethodDef {
+                        access: *access,
+                        params: pou.params.clone(),
+                        return_type: return_type.clone(),
+                        span: pou.span,
+                    },
+                );
+                pending_methods.push((owner_fb.as_str(), pou.name.as_str(), pou.span));
+            }
             PouKind::Fc { return_type } => {
+                if hw_labels.contains(&pou.name) {
+                    push(
+                        bag,
+                        ErrorCode::ErrNameCollision,
+                        pou.span,
+                        format!(
+                            "POU `{}` collides with hardware label `{}`",
+                            pou.name, pou.name
+                        ),
+                    );
+                }
+                if !seen_pous.insert(pou.name.clone()) {
+                    push(
+                        bag,
+                        ErrorCode::ErrDuplicateDecl,
+                        pou.span,
+                        format!("duplicate POU declaration `{}`", pou.name),
+                    );
+                }
                 env.user_fcs
                     .insert(pou.name.clone(), (pou.params.clone(), return_type.clone()));
             }
             PouKind::Fb => {
+                if hw_labels.contains(&pou.name) {
+                    push(
+                        bag,
+                        ErrorCode::ErrNameCollision,
+                        pou.span,
+                        format!(
+                            "POU `{}` collides with hardware label `{}`",
+                            pou.name, pou.name
+                        ),
+                    );
+                }
+                if !seen_pous.insert(pou.name.clone()) {
+                    push(
+                        bag,
+                        ErrorCode::ErrDuplicateDecl,
+                        pou.span,
+                        format!("duplicate POU declaration `{}`", pou.name),
+                    );
+                }
                 let mut fb_fields = BTreeMap::new();
                 for p in &pou.params {
                     fb_fields.insert(p.name.clone(), p.ty.clone());
                 }
+                let mut fb_all_fields = fb_fields.clone();
+                for l in &pou.locals {
+                    fb_all_fields.insert(l.name.clone(), l.ty.clone());
+                }
                 env.user_fbs.insert(pou.name.clone(), fb_fields);
+                env.user_fb_all_fields
+                    .insert(pou.name.clone(), fb_all_fields);
             }
             PouKind::Ob {
                 ob: ObKind::HwInt { pin_label, .. },
             } => {
+                if hw_labels.contains(&pou.name) {
+                    push(
+                        bag,
+                        ErrorCode::ErrNameCollision,
+                        pou.span,
+                        format!(
+                            "POU `{}` collides with hardware label `{}`",
+                            pou.name, pou.name
+                        ),
+                    );
+                }
+                if !seen_pous.insert(pou.name.clone()) {
+                    push(
+                        bag,
+                        ErrorCode::ErrDuplicateDecl,
+                        pou.span,
+                        format!("duplicate POU declaration `{}`", pou.name),
+                    );
+                }
                 if !hw_labels.contains(pin_label) {
                     push(
                         bag,
@@ -763,9 +929,32 @@ fn validate_board(
             PouKind::Ob {
                 ob:
                     ObKind::Startup | ObKind::Main | ObKind::CyclicInt { .. } | ObKind::CommEvent { .. },
-            } => {}
+            } => {
+                if hw_labels.contains(&pou.name) {
+                    push(
+                        bag,
+                        ErrorCode::ErrNameCollision,
+                        pou.span,
+                        format!(
+                            "POU `{}` collides with hardware label `{}`",
+                            pou.name, pou.name
+                        ),
+                    );
+                }
+                if !seen_pous.insert(pou.name.clone()) {
+                    push(
+                        bag,
+                        ErrorCode::ErrDuplicateDecl,
+                        pou.span,
+                        format!("duplicate POU declaration `{}`", pou.name),
+                    );
+                }
+            }
         }
     }
+
+    // 5b. Validate `asl-oop@1` interfaces, extends acyclicity, method owners, and `IMPLEMENTS` contracts
+    validate_oop_contracts(&mut env, &pending_methods, &pending_implements, bag);
 
     // 6. Validate data declarations & every POU body
     let empty_locals = BTreeMap::new();
@@ -819,6 +1008,184 @@ fn validate_board(
             bag,
         );
     }
+}
+
+fn validate_oop_contracts(
+    env: &mut BoardTypeEnv<'_>,
+    pending_methods: &[(&str, &str, Span)],
+    pending_implements: &[(&str, &[String], Span)],
+    bag: &mut DiagnosticBag,
+) {
+    // 1. Validate interface `extends` targets, acyclicity, and method signature types
+    let iface_snapshot: Vec<(String, InterfaceDef)> = env
+        .interfaces
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+
+    for (iface_name, def) in &iface_snapshot {
+        for base in &def.extends {
+            if !env.interfaces.contains_key(base) {
+                env.push_diag(
+                    bag,
+                    ErrorCode::ErrUnknownType,
+                    def.span,
+                    format!("interface `{iface_name}` extends unknown interface `{base}`"),
+                );
+            }
+        }
+        // Check for inheritance cycle involving `iface_name`
+        let mut visiting = BTreeSet::new();
+        if iface_has_cycle(iface_name, &env.interfaces, &mut visiting) {
+            env.push_diag(
+                bag,
+                ErrorCode::ErrImportCycle,
+                def.span,
+                format!("cyclic interface inheritance involving `{iface_name}`"),
+            );
+        }
+        for sig in def.methods.values() {
+            for p in &sig.params {
+                env.check_type_ref(&p.ty, def.span, bag);
+            }
+            env.check_type_ref(&sig.return_type, def.span, bag);
+        }
+    }
+
+    // 2. Verify every `PouKind::Method` targets a declared user Function Block
+    for &(owner_fb, method_name, span) in pending_methods {
+        if !env.user_fbs.contains_key(owner_fb) {
+            env.push_diag(
+                bag,
+                ErrorCode::ErrUnknownType,
+                span,
+                format!(
+                    "method `{method_name}` declares unknown owner Function Block `{owner_fb}`"
+                ),
+            );
+        }
+    }
+
+    // 3. Verify `IMPLEMENTS` clauses: FB exists, interfaces exist, and every transitive
+    //    interface method is implemented as PUBLIC with matching signature.
+    for &(fb_name, ifaces, span) in pending_implements {
+        if !env.user_fbs.contains_key(fb_name) {
+            env.push_diag(
+                bag,
+                ErrorCode::ErrUnknownType,
+                span,
+                format!("`IMPLEMENTS` references unknown Function Block `{fb_name}`"),
+            );
+            continue;
+        }
+        for iface_name in ifaces {
+            if !env.interfaces.contains_key(iface_name) {
+                env.push_diag(
+                    bag,
+                    ErrorCode::ErrUnknownType,
+                    span,
+                    format!(
+                        "Function Block `{fb_name}` implements unknown interface `{iface_name}`"
+                    ),
+                );
+                continue;
+            }
+            env.fb_implements
+                .entry(fb_name.to_owned())
+                .or_default()
+                .push(iface_name.clone());
+
+            let required = env.collect_interface_methods(iface_name);
+            for (req_name, req_sig) in required {
+                let key = (fb_name.to_owned(), req_name.clone());
+                let Some(impl_def) = env.fb_methods.get(&key) else {
+                    env.push_diag(
+                        bag,
+                        ErrorCode::ErrUnresolvedFunction,
+                        span,
+                        format!(
+                            "Function Block `{fb_name}` implements `{iface_name}` but is missing method `{req_name}`"
+                        ),
+                    );
+                    continue;
+                };
+                if impl_def.access != AccessModifier::Public {
+                    env.push_diag(
+                        bag,
+                        ErrorCode::ErrTypeMismatch,
+                        impl_def.span,
+                        format!(
+                            "method `{fb_name}.{req_name}` implementing `{iface_name}` must be PUBLIC"
+                        ),
+                    );
+                }
+                if impl_def.params.len() != req_sig.params.len() {
+                    env.push_diag(
+                        bag,
+                        ErrorCode::ErrArityMismatch,
+                        impl_def.span,
+                        format!(
+                            "method `{fb_name}.{req_name}` has {} parameter(s), but `{iface_name}.{req_name}` requires {}",
+                            impl_def.params.len(),
+                            req_sig.params.len()
+                        ),
+                    );
+                } else {
+                    for (actual_p, expected_p) in impl_def.params.iter().zip(req_sig.params.iter())
+                    {
+                        if actual_p.direction != expected_p.direction
+                            || actual_p.ty != expected_p.ty
+                        {
+                            env.push_diag(
+                                bag,
+                                ErrorCode::ErrTypeMismatch,
+                                impl_def.span,
+                                format!(
+                                    "method `{fb_name}.{req_name}` parameter `{}` ({:?} {}) does not match `{iface_name}.{req_name}` ({:?} {})",
+                                    actual_p.name,
+                                    actual_p.direction,
+                                    actual_p.ty,
+                                    expected_p.direction,
+                                    expected_p.ty
+                                ),
+                            );
+                        }
+                    }
+                }
+                if impl_def.return_type != req_sig.return_type {
+                    env.push_diag(
+                        bag,
+                        ErrorCode::ErrReturnTypeMismatch,
+                        impl_def.span,
+                        format!(
+                            "method `{fb_name}.{req_name}` returns `{}`, but `{iface_name}.{req_name}` requires `{}`",
+                            impl_def.return_type, req_sig.return_type
+                        ),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn iface_has_cycle(
+    name: &str,
+    interfaces: &BTreeMap<String, InterfaceDef>,
+    visiting: &mut BTreeSet<String>,
+) -> bool {
+    if !visiting.insert(name.to_owned()) {
+        return true;
+    }
+    if let Some(def) = interfaces.get(name) {
+        for base in &def.extends {
+            if iface_has_cycle(base, interfaces, visiting) {
+                visiting.remove(name);
+                return true;
+            }
+        }
+    }
+    visiting.remove(name);
+    false
 }
 
 fn is_known_std_import(imp: &str, std_catalog: &StdCatalog) -> bool {
@@ -882,6 +1249,13 @@ fn dfs_cycle<'a>(
     false
 }
 
+fn pou_call_graph_key(pou: &Pou) -> String {
+    match &pou.kind {
+        PouKind::Method { owner_fb, .. } => format!("{owner_fb}::{}", pou.name),
+        PouKind::Ob { .. } | PouKind::Fc { .. } | PouKind::Fb => pou.name.clone(),
+    }
+}
+
 fn check_call_graph_recursion(
     pous: &[&Pou],
     max_depth: usize,
@@ -889,35 +1263,33 @@ fn check_call_graph_recursion(
     file_id: Option<FileId>,
     bag: &mut DiagnosticBag,
 ) {
-    let mut call_edges: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
-    let mut pou_spans: BTreeMap<&str, Span> = BTreeMap::new();
-    let pou_names: BTreeSet<&str> = pous.iter().map(|p| p.name.as_str()).collect();
+    let mut call_edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut pou_spans: BTreeMap<String, Span> = BTreeMap::new();
+    let pou_keys: Vec<String> = pous.iter().map(|p| pou_call_graph_key(p)).collect();
+    let pou_key_set: BTreeSet<&str> = pou_keys.iter().map(String::as_str).collect();
 
-    for pou in pous {
-        pou_spans.insert(pou.name.as_str(), pou.span);
+    for (pou, key) in pous.iter().zip(pou_keys.iter()) {
+        pou_spans.insert(key.clone(), pou.span);
         let mut callees = BTreeSet::new();
         collect_pou_callees(pou, &mut callees);
         let local_callees: BTreeSet<String> = callees
             .into_iter()
-            .filter(|c| pou_names.contains(c.as_str()))
+            .filter(|c| pou_key_set.contains(c.as_str()))
             .collect();
-        call_edges.insert(pou.name.as_str(), local_callees);
+        call_edges.insert(key.clone(), local_callees);
     }
 
     let mut reported = BTreeSet::new();
-    for pou in pous {
+    for (pou, key) in pous.iter().zip(pou_keys.iter()) {
         let mut stack = Vec::new();
-        if exceeds_call_depth(pou.name.as_str(), &call_edges, max_depth, &mut stack)
-            && reported.insert(pou.name.as_str())
+        if exceeds_call_depth(key.as_str(), &call_edges, max_depth, &mut stack)
+            && reported.insert(key.clone())
         {
             push_proj_diag(
                 bag,
                 file_id,
                 Some(board_id),
-                pou_spans
-                    .get(pou.name.as_str())
-                    .copied()
-                    .unwrap_or(pou.span),
+                pou_spans.get(key.as_str()).copied().unwrap_or(pou.span),
                 ErrorCode::ErrRecursionDepth,
                 format!(
                     "POU `{}` has unbounded recursion or exceeds max_call_depth ({max_depth})",
@@ -930,7 +1302,7 @@ fn check_call_graph_recursion(
 
 fn exceeds_call_depth<'a>(
     node: &'a str,
-    edges: &'a BTreeMap<&'a str, BTreeSet<String>>,
+    edges: &'a BTreeMap<String, BTreeSet<String>>,
     max_depth: usize,
     stack: &mut Vec<&'a str>,
 ) -> bool {
@@ -979,6 +1351,11 @@ fn collect_stmts_callees(stmts: &[Stmt], out: &mut BTreeSet<String>) {
             StmtKind::Assign { value, .. } => collect_expr_callees(value, out),
             StmtKind::Call { callee, args } => {
                 out.insert(callee.clone());
+                for a in args {
+                    collect_expr_callees(&a.value, out);
+                }
+            }
+            StmtKind::MethodCall { args, .. } => {
                 for a in args {
                     collect_expr_callees(&a.value, out);
                 }
@@ -1082,6 +1459,12 @@ fn collect_expr_callees(expr: &Expr, out: &mut BTreeSet<String>) {
                 collect_expr_callees(&a.value, out);
             }
         }
+        ExprKind::MethodCall { receiver, args, .. } => {
+            collect_expr_callees(receiver, out);
+            for a in args {
+                collect_expr_callees(&a.value, out);
+            }
+        }
         ExprKind::Index { base, index } => {
             collect_expr_callees(base, out);
             collect_expr_callees(index, out);
@@ -1162,7 +1545,7 @@ fn check_stmts_foreign(stmts: &[Stmt], cb: &mut impl FnMut(&str, &str, Span)) {
         match &s.kind {
             StmtKind::Foreign { language, text, .. } => cb(language, text, s.span),
             StmtKind::Assign { value, .. } => check_expr_foreign(value, cb),
-            StmtKind::Call { args, .. } => {
+            StmtKind::Call { args, .. } | StmtKind::MethodCall { args, .. } => {
                 for a in args {
                     check_expr_foreign(&a.value, cb);
                 }
@@ -1263,6 +1646,12 @@ fn check_expr_foreign(expr: &Expr, cb: &mut impl FnMut(&str, &str, Span)) {
                 check_expr_foreign(&a.value, cb);
             }
         }
+        ExprKind::MethodCall { receiver, args, .. } => {
+            check_expr_foreign(receiver, cb);
+            for a in args {
+                check_expr_foreign(&a.value, cb);
+            }
+        }
         ExprKind::Binary { left, right, .. } => {
             check_expr_foreign(left, cb);
             check_expr_foreign(right, cb);
@@ -1297,6 +1686,8 @@ fn collect_board_node_ids(
         match td {
             TypeDecl::Struct { id, span, .. }
             | TypeDecl::Enum { id, span, .. }
+            | TypeDecl::Interface { id, span, .. }
+            | TypeDecl::Implements { id, span, .. }
             | TypeDecl::Foreign { id, span, .. } => record(id, *span),
         }
     }
@@ -1309,6 +1700,8 @@ fn collect_board_node_ids(
             match td {
                 TypeDecl::Struct { id, span, .. }
                 | TypeDecl::Enum { id, span, .. }
+                | TypeDecl::Interface { id, span, .. }
+                | TypeDecl::Implements { id, span, .. }
                 | TypeDecl::Foreign { id, span, .. } => record(id, *span),
             }
         }
@@ -1383,6 +1776,7 @@ fn collect_stmts_node_ids(stmts: &[Stmt], record: &mut impl FnMut(&NodeId, Span)
             }
             StmtKind::Assign { .. }
             | StmtKind::Call { .. }
+            | StmtKind::MethodCall { .. }
             | StmtKind::FbInvoke { .. }
             | StmtKind::Break
             | StmtKind::Continue

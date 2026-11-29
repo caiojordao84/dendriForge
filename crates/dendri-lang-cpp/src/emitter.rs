@@ -8,7 +8,9 @@
 //!   comment relocation, and original EOL restoration (`LF` / `CRLF`).
 //! - Cross-language `Foreign` export guard (`ERR_FOREIGN_EXPORT_BLOCKED` unless `allow_foreign_export`).
 
-use crate::board_pins::{hardware_label_to_cpp_arg, is_implicit_pin_label, port_to_cpp_pin_expr};
+use crate::board_pins::{
+    default_pwm_codec_id, hardware_label_to_cpp_arg, is_implicit_pin_label, port_to_cpp_pin_expr,
+};
 use crate::types::{
     cast_target_type_from_callee, format_cpp_param, format_cpp_var_declarator, scalar_to_cpp_type,
     type_ref_to_cpp_type_name,
@@ -581,6 +583,60 @@ impl<'a> Emitter<'a> {
                 self.emit_trailing_comments(id, 0);
                 Ok(())
             }
+            TypeDecl::Interface {
+                id,
+                name,
+                extends,
+                methods,
+                ..
+            } => {
+                self.emit_leading_comments(id, 0);
+                self.out.push_str(&format!("struct {name}"));
+                if !extends.is_empty() {
+                    self.out.push_str(" : ");
+                    for (idx, base) in extends.iter().enumerate() {
+                        if idx > 0 {
+                            self.out.push_str(", ");
+                        }
+                        self.out.push_str(&format!("public {base}"));
+                    }
+                }
+                self.out.push_str(" {\n");
+                self.push_indent(1);
+                self.out
+                    .push_str(&format!("virtual ~{name}() = default;\n"));
+                for sig in methods {
+                    self.push_indent(1);
+                    let ret = type_ref_to_cpp_type_name(&sig.return_type, self.ctx);
+                    let params: Vec<String> = sig
+                        .params
+                        .iter()
+                        .map(|p| format_cpp_param(p, self.ctx))
+                        .collect();
+                    self.out.push_str(&format!(
+                        "virtual {ret} {}({}) = 0;\n",
+                        sig.name,
+                        params.join(", ")
+                    ));
+                }
+                self.out.push_str("};");
+                self.emit_trailing_comments(id, 0);
+                Ok(())
+            }
+            TypeDecl::Implements {
+                id,
+                fb_name,
+                interfaces,
+                ..
+            } => {
+                self.emit_leading_comments(id, 0);
+                self.out.push_str(&format!(
+                    "// {fb_name} implements {}",
+                    interfaces.join(", ")
+                ));
+                self.emit_trailing_comments(id, 0);
+                Ok(())
+            }
             TypeDecl::Foreign {
                 id,
                 language,
@@ -652,6 +708,14 @@ impl<'a> Emitter<'a> {
                 pou.name.clone(),
             ),
             PouKind::Fb => ("void".to_owned(), pou.name.clone()),
+            PouKind::Method {
+                owner_fb,
+                return_type,
+                ..
+            } => (
+                type_ref_to_cpp_type_name(return_type, self.ctx),
+                format!("{owner_fb}::{}", pou.name),
+            ),
         };
 
         let params_str: Vec<String> = pou
@@ -718,6 +782,23 @@ impl<'a> Emitter<'a> {
                 self.push_indent(indent);
                 let call_str = self.format_stmt_call(callee, args)?;
                 self.out.push_str(&call_str);
+                self.emit_inner_comments_inline(&stmt.id);
+                self.out.push(';');
+                self.emit_trailing_comments(&stmt.id, indent);
+            }
+            StmtKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } => {
+                self.push_indent(indent);
+                let recv = self.format_lvalue(receiver)?;
+                let mut arg_strs = Vec::with_capacity(args.len());
+                for a in args {
+                    arg_strs.push(self.format_expr(&a.value)?);
+                }
+                self.out
+                    .push_str(&format!("{recv}.{method}({})", arg_strs.join(", ")));
                 self.emit_inner_comments_inline(&stmt.id);
                 self.out.push(';');
                 self.emit_trailing_comments(&stmt.id, indent);
@@ -894,6 +975,7 @@ impl<'a> Emitter<'a> {
                     | ExprKind::Index { .. }
                     | ExprKind::Field { .. }
                     | ExprKind::Call { .. }
+                    | ExprKind::MethodCall { .. }
                     | ExprKind::Unary {
                         op: UnaryOp::Pos | UnaryOp::Not | UnaryOp::BitNot,
                         ..
@@ -1054,12 +1136,14 @@ impl<'a> Emitter<'a> {
                     // Canonical chain: `PWM_WRITE(pin, ANALOG_TO_DUTY(CODE_TO_ANALOG(val, codec_id)))`
                     if let Some((val_expr, src_codec_id)) = unwrap_pwm_code_chain(&duty_arg.value) {
                         let val_s = self.format_expr(val_expr)?;
-                        if src_codec_id == "pwm_8bit" {
+                        let target_pwm =
+                            default_pwm_codec_id(self.ctx).unwrap_or_else(|| "pwm_8bit".to_owned());
+                        if src_codec_id == target_pwm {
                             return Ok(format!("analogWrite({pin_s}, {val_s})"));
                         }
                         if let (Some(src), Some(dst)) = (
                             self.resolve_codec_for_emit(src_codec_id),
-                            self.resolve_codec_for_emit("pwm_8bit"),
+                            self.resolve_codec_for_emit(&target_pwm),
                         ) && let Ok(plan) = ReducedRationalPlan::compute(&src, &dst)
                         {
                             return Ok(format!("analogWrite({pin_s}, {})", plan.emit_cpp(&val_s)));
@@ -1252,6 +1336,18 @@ impl<'a> Emitter<'a> {
                 Ok(format!("{b}.{field}"))
             }
             ExprKind::Call { callee, args } => self.format_expr_call(callee, args),
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } => {
+                let recv = self.format_expr(receiver)?;
+                let mut arg_strs = Vec::with_capacity(args.len());
+                for a in args {
+                    arg_strs.push(self.format_expr(&a.value)?);
+                }
+                Ok(format!("{recv}.{method}({})", arg_strs.join(", ")))
+            }
             ExprKind::Unary { op, operand } => {
                 let inner = self.format_expr(operand)?;
                 let sym = match op {
@@ -1910,6 +2006,11 @@ fn collect_used_hw_calls(stmts: &[Stmt], out: &mut BTreeSet<String>) {
                     collect_used_hw_in_expr(&a.value, out);
                 }
             }
+            StmtKind::MethodCall { args, .. } => {
+                for a in args {
+                    collect_used_hw_in_expr(&a.value, out);
+                }
+            }
             StmtKind::Assign { value, .. } | StmtKind::Wait { duration: value } => {
                 collect_used_hw_in_expr(value, out);
             }
@@ -1980,6 +2081,12 @@ fn collect_used_hw_in_expr(expr: &Expr, out: &mut BTreeSet<String>) {
             {
                 out.insert(lbl.clone());
             }
+            for a in args {
+                collect_used_hw_in_expr(&a.value, out);
+            }
+        }
+        ExprKind::MethodCall { receiver, args, .. } => {
+            collect_used_hw_in_expr(receiver, out);
             for a in args {
                 collect_used_hw_in_expr(&a.value, out);
             }

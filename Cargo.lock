@@ -1147,6 +1147,7 @@ dependencies = [
  "dendri-span",
  "dendri-stdlib",
  "dendri-validate",
+ "dendri-vm",
  "proptest",
 ]
 

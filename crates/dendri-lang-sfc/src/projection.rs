@@ -649,6 +649,22 @@ impl<'a> ProjectionBuilder<'a> {
                     })
                     .collect(),
             },
+            StmtKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } => StmtKind::MethodCall {
+                receiver: self.rewrite_lvalue(receiver),
+                method: method.clone(),
+                args: args
+                    .iter()
+                    .map(|a| CallArg {
+                        name: a.name.clone(),
+                        value: self.rewrite_expr(&a.value, false),
+                        span: Span::default(),
+                    })
+                    .collect(),
+            },
             StmtKind::FbInvoke { instance, inputs } => StmtKind::FbInvoke {
                 instance: self.rewrite_lvalue(instance),
                 inputs: inputs
@@ -797,6 +813,22 @@ impl<'a> ProjectionBuilder<'a> {
             }
             ExprKind::Call { callee, args } => ExprKind::Call {
                 callee: callee.clone(),
+                args: args
+                    .iter()
+                    .map(|a| CallArg {
+                        name: a.name.clone(),
+                        value: self.rewrite_expr(&a.value, use_frozen),
+                        span: Span::default(),
+                    })
+                    .collect(),
+            },
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } => ExprKind::MethodCall {
+                receiver: Box::new(self.rewrite_expr(receiver, use_frozen)),
+                method: method.clone(),
                 args: args
                     .iter()
                     .map(|a| CallArg {

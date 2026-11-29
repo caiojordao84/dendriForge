@@ -500,10 +500,10 @@ impl<'a> Lowerer<'a> {
         // Check name collisions between hardware labels and types/POUs
         for td in &types {
             let td_name = match td {
-                TypeDecl::Struct { name, span, .. } | TypeDecl::Enum { name, span, .. } => {
-                    Some((name.as_str(), *span))
-                }
-                TypeDecl::Foreign { .. } => None,
+                TypeDecl::Struct { name, span, .. }
+                | TypeDecl::Enum { name, span, .. }
+                | TypeDecl::Interface { name, span, .. } => Some((name.as_str(), *span)),
+                TypeDecl::Implements { .. } | TypeDecl::Foreign { .. } => None,
             };
             if let Some((n, sp)) = td_name
                 && self.hardware_by_label.contains_key(n)
@@ -2233,6 +2233,7 @@ impl<'a> Lowerer<'a> {
                 | StmtKind::While { .. }
                 | StmtKind::Assign { .. }
                 | StmtKind::Call { .. }
+                | StmtKind::MethodCall { .. }
                 | StmtKind::FbInvoke { .. }
                 | StmtKind::Break
                 | StmtKind::Return { .. }
@@ -2635,8 +2636,14 @@ impl<'a> Lowerer<'a> {
                     return Vec::new();
                 };
                 let pin_label = self.resolve_existing_pin_label(pin_arg);
+                let pwm_codec_id =
+                    default_pwm_codec_id(self.ctx).unwrap_or_else(|| "pwm_8bit".to_owned());
+                let pwm_max = self
+                    .ctx
+                    .codec(&pwm_codec_id)
+                    .map_or(255_i128, |c| i128::from(c.n_max));
                 let expected_code = TypeRef::scalar(ScalarType::Code {
-                    codec_id: "pwm_8bit".to_owned(),
+                    codec_id: pwm_codec_id.clone(),
                 });
                 let (val_asl, val_ty) = self.lower_expr(val_arg, Some(&expected_code), scopes);
                 if let Some(vt) = val_ty
@@ -2649,13 +2656,13 @@ impl<'a> Lowerer<'a> {
                     );
                 }
                 if let Some(cval) = eval_const_cpp_int(val_arg, &self.enum_variants)
-                    && !(0..=255).contains(&cval)
+                    && !(0..=pwm_max).contains(&cval)
                 {
                     self.push_warn(
                         ErrorCode::WarnDutyClamped,
                         val_arg.span,
                         format!(
-                            "`analogWrite` value {cval} exceeds 8-bit PWM range [0, 255] and will clamp"
+                            "`analogWrite` value {cval} exceeds PWM range [0, {pwm_max}] for codec `{pwm_codec_id}` and will clamp"
                         ),
                     );
                 }
@@ -2671,7 +2678,7 @@ impl<'a> Lowerer<'a> {
                             CallArg {
                                 name: None,
                                 value: Expr::new(
-                                    ExprKind::Literal(Literal::String("pwm_8bit".to_owned())),
+                                    ExprKind::Literal(Literal::String(pwm_codec_id)),
                                     val_arg.span,
                                 ),
                                 span: val_arg.span,
@@ -4817,6 +4824,7 @@ fn eval_const_asl_int(expr: &Expr) -> Option<i128> {
         | ExprKind::Index { .. }
         | ExprKind::Field { .. }
         | ExprKind::Call { .. }
+        | ExprKind::MethodCall { .. }
         | ExprKind::Unary {
             op: UnaryOp::Not | UnaryOp::BitNot,
             ..
