@@ -158,6 +158,18 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         conformity_claimed: bool,
     },
+    /// Import a modular multi-file script folder (`.py`, `.ino`/`.cpp`/`.h`, or `.rs`) into a v2 `.toml` project.
+    #[command(name = "import-dir")]
+    ImportDir {
+        /// Path to the source folder containing modular scripts (e.g. `main.py` + subpackages).
+        dir: PathBuf,
+        /// Output `.toml` project file path.
+        #[arg(long)]
+        out: PathBuf,
+        /// Target board profile (auto-detected when omitted).
+        #[arg(long)]
+        board: Option<CliBoardProfile>,
+    },
     /// Parse and statically validate a v2 single-file `.toml` project (`dendri-project` + `dendri-validate`).
     Validate {
         /// Path to the `.toml` project file.
@@ -485,6 +497,9 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Commands::ImportDir { dir, out, board } => {
+            run_import_dir(&dir, &out, board, &root, &assets_dir)
+        }
         Commands::Validate {
             file,
             report,
@@ -634,4 +649,260 @@ fn load_live_or_reference_catalog(root: &Path, assets_dir: &Path) -> Box<dyn Pro
         return Box::new(live);
     }
     Box::new(MemoryProfileCatalog::builtin_reference())
+}
+
+fn run_import_dir(
+    dir: &Path,
+    out: &Path,
+    board_override: Option<CliBoardProfile>,
+    root: &Path,
+    assets_dir: &Path,
+) -> ExitCode {
+    if !dir.is_dir() {
+        eprintln!("import-dir ERROR: `{}` is not a directory", dir.display());
+        return ExitCode::FAILURE;
+    }
+
+    let mut py_files = Vec::new();
+    let mut cpp_files = Vec::new();
+    let mut rs_files = Vec::new();
+    if let Err(err) = collect_dir_sources(dir, dir, 0, &mut py_files, &mut cpp_files, &mut rs_files)
+    {
+        eprintln!("import-dir ERROR: {err}");
+        return ExitCode::FAILURE;
+    }
+
+    let proj_name = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("modular")
+        .to_owned();
+
+    let (profile_id, lang, bundle) = if !py_files.is_empty() {
+        let refs: Vec<(&str, &str)> = py_files
+            .iter()
+            .map(|(p, c)| (p.as_str(), c.as_str()))
+            .collect();
+        let chosen = board_override.unwrap_or_else(|| {
+            let prefers_pico = py_files.iter().any(|(p, c)| {
+                let pl = p.to_ascii_lowercase();
+                pl.contains("pico") || pl.contains("rp2") || c.contains("pico_i2c_lcd")
+            });
+            if prefers_pico {
+                CliBoardProfile::RaspberryPiPico
+            } else {
+                CliBoardProfile::Esp32DevkitcV4
+            }
+        });
+        let ctx = build_board_context(chosen, CliStDialect::IecEd3, false, Some(assets_dir));
+        let parsed = match dendri_lang_micropython::parse_multi_file_project(&refs, &ctx) {
+            Ok(p) => p,
+            Err(diags) => {
+                for d in &diags {
+                    eprintln!("{}", d.render(None));
+                }
+                return ExitCode::FAILURE;
+            }
+        };
+        (
+            ctx.profile_id,
+            dendri_ast::AuthoringLanguage::Micropython,
+            parsed.value,
+        )
+    } else if !cpp_files.is_empty() {
+        let refs: Vec<(&str, &str)> = cpp_files
+            .iter()
+            .map(|(p, c)| (p.as_str(), c.as_str()))
+            .collect();
+        let chosen = board_override.unwrap_or(CliBoardProfile::ArduinoUnoR3);
+        let ctx = build_board_context(chosen, CliStDialect::IecEd3, false, Some(assets_dir));
+        let parsed = match dendri_lang_cpp::parse_multi_file_sketch(&refs, &ctx) {
+            Ok(p) => p,
+            Err(diags) => {
+                for d in &diags {
+                    eprintln!("{}", d.render(None));
+                }
+                return ExitCode::FAILURE;
+            }
+        };
+        (
+            ctx.profile_id,
+            dendri_ast::AuthoringLanguage::Cpp,
+            parsed.value,
+        )
+    } else if !rs_files.is_empty() {
+        let refs: Vec<(&str, &str)> = rs_files
+            .iter()
+            .map(|(p, c)| (p.as_str(), c.as_str()))
+            .collect();
+        let chosen = board_override.unwrap_or(CliBoardProfile::RaspberryPiPico);
+        let ctx = build_board_context(chosen, CliStDialect::IecEd3, false, Some(assets_dir));
+        let parsed = match dendri_lang_rust::parse_multi_file_project(&refs, &ctx) {
+            Ok(p) => p,
+            Err(diags) => {
+                for d in &diags {
+                    eprintln!("{}", d.render(None));
+                }
+                return ExitCode::FAILURE;
+            }
+        };
+        (
+            ctx.profile_id,
+            dendri_ast::AuthoringLanguage::Rust,
+            parsed.value,
+        )
+    } else {
+        eprintln!(
+            "import-dir ERROR: `{}` contains no `.py`, `.ino`/`.cpp`/`.h`, or `.rs` files",
+            dir.display()
+        );
+        return ExitCode::FAILURE;
+    };
+
+    let uses_oop = bundle
+        .program
+        .types
+        .iter()
+        .chain(bundle.program.modules.iter().flat_map(|m| m.types.iter()))
+        .any(|td| {
+            matches!(
+                td,
+                dendri_ast::TypeDecl::Interface { .. } | dendri_ast::TypeDecl::Implements { .. }
+            )
+        })
+        || bundle
+            .program
+            .pous
+            .iter()
+            .chain(bundle.program.modules.iter().flat_map(|m| m.pous.iter()))
+            .any(|p| matches!(p.kind, dendri_ast::PouKind::Method { .. }));
+    let mut requires = vec!["asl-core@1".to_owned()];
+    if uses_oop {
+        requires.push("asl-oop@1".to_owned());
+    }
+
+    let mod_count = bundle.program.modules.len();
+    let project = dendri_ast::Project {
+        meta: dendri_ast::ProjectMeta {
+            schema_version: "2.0".to_owned(),
+            asl_version: "0.1.0".to_owned(),
+            requires,
+            name: proj_name,
+            author: String::new(),
+            description: String::new(),
+        },
+        libraries: Vec::new(),
+        packs: Vec::new(),
+        comments: Vec::new(),
+        boards: vec![dendri_ast::Board {
+            id: "board".to_owned(),
+            profile: profile_id.clone(),
+            authoring_language: lang,
+            execution: dendri_ast::ExecutionKind::Cooperative,
+            scan_period_us: None,
+            layout: dendri_ast::BoardLayout::default(),
+            program: bundle.program,
+            comments: bundle.comments,
+            assumptions: bundle.assumptions,
+            presentation: bundle.presentation,
+            span: dendri_span::Span::default(),
+        }],
+        components: Vec::new(),
+        wires: Vec::new(),
+    };
+
+    let catalog = load_live_or_reference_catalog(root, assets_dir);
+    let bag = validate_project(&project, catalog.as_ref(), &ValidateOptions::default());
+    for diag in bag.all() {
+        eprintln!("{}", diag.render(None));
+    }
+    if bag.has_errors() {
+        eprintln!(
+            "import-dir FAILED validation with {} error(s).",
+            bag.count_by_severity(Severity::Error)
+        );
+        return ExitCode::FAILURE;
+    }
+
+    if let Err(err) = dendri_project::save_project_atomic(out, &project) {
+        eprintln!("import-dir ERROR writing `{}`: {err}", out.display());
+        return ExitCode::FAILURE;
+    }
+    println!(
+        "import-dir OK | dir={} | out={} | profile={} | modules={} | comments={}",
+        dir.display(),
+        out.display(),
+        profile_id,
+        mod_count,
+        project.boards.first().map_or(0, |b| b.comments.len()),
+    );
+    ExitCode::SUCCESS
+}
+
+fn collect_dir_sources(
+    base: &Path,
+    current: &Path,
+    depth: usize,
+    py_files: &mut Vec<(String, String)>,
+    cpp_files: &mut Vec<(String, String)>,
+    rs_files: &mut Vec<(String, String)>,
+) -> Result<(), String> {
+    if depth > 16 {
+        return Ok(());
+    }
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(current)
+        .map_err(|err| err.to_string())?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name.starts_with('.')
+            || matches!(
+                name,
+                "__pycache__" | "target" | "node_modules" | "build" | "dist"
+            )
+        {
+            continue;
+        }
+        if path.is_dir() {
+            collect_dir_sources(
+                base,
+                &path,
+                depth.saturating_add(1),
+                py_files,
+                cpp_files,
+                rs_files,
+            )?;
+        } else if path.is_file() {
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            let Ok(rel_path) = path.strip_prefix(base) else {
+                continue;
+            };
+            let rel = rel_path.to_string_lossy().replace('\\', "/");
+            if ext.eq_ignore_ascii_case("py") {
+                py_files.push((
+                    rel,
+                    std::fs::read_to_string(&path).map_err(|err| err.to_string())?,
+                ));
+            } else if ext.eq_ignore_ascii_case("ino")
+                || ext.eq_ignore_ascii_case("cpp")
+                || ext.eq_ignore_ascii_case("h")
+                || ext.eq_ignore_ascii_case("hpp")
+            {
+                cpp_files.push((
+                    rel,
+                    std::fs::read_to_string(&path).map_err(|err| err.to_string())?,
+                ));
+            } else if ext.eq_ignore_ascii_case("rs") {
+                rs_files.push((
+                    rel,
+                    std::fs::read_to_string(&path).map_err(|err| err.to_string())?,
+                ));
+            }
+        }
+    }
+    Ok(())
 }

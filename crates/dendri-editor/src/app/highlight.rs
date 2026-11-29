@@ -4,6 +4,9 @@
 use crate::theme;
 use dendri_theme::ThemePalette;
 
+/// Monospace font size shared by the CodeStudio buffer and its line-number gutter.
+pub(super) const EDITOR_FONT_SIZE: f32 = 14.0;
+
 #[derive(Clone, Copy)]
 enum Ink {
     Text,
@@ -26,7 +29,11 @@ pub(super) fn highlight_with_palette(
 ) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = wrap_width;
-    let font = egui::FontId::monospace(14.0);
+    let font = egui::FontId::monospace(EDITOR_FONT_SIZE);
+    if text.is_empty() {
+        job.append("", 0.0, format_for(Ink::Text, palette, font));
+        return job;
+    }
     let mut rest = text;
     while !rest.is_empty() {
         let (token, ink, next) = next_token(rest);

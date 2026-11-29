@@ -141,6 +141,12 @@ pub enum SyncCommand {
     ReplacePresentation(PresentationStore),
     /// Updates the board's canvas placement/layout (`[boards.layout]`).
     UpdateBoardLayout(BoardLayout),
+    /// Adds a new embedded module (`[[boards.program.modules]]`).
+    AddModule {
+        id: NodeId,
+        name: String,
+        origin_file: Option<String>,
+    },
     /// Applies multiple commands atomically inside one validated transaction and one undo step.
     Batch {
         label: String,
@@ -158,9 +164,10 @@ impl SyncCommand {
             | Self::UpdateHardwareTag(_)
             | Self::RemoveHardwareTag { .. } => EditDomain::IoTagTable,
             Self::UpsertDataDecl(_) | Self::RemoveDataDecl { .. } => EditDomain::DataTable,
-            Self::UpsertPou(_) | Self::RemovePou { .. } | Self::SetPouPreferredView { .. } => {
-                EditDomain::Structure
-            }
+            Self::UpsertPou(_)
+            | Self::RemovePou { .. }
+            | Self::SetPouPreferredView { .. }
+            | Self::AddModule { .. } => EditDomain::Structure,
             Self::RecordAssumption(_) | Self::RemoveAssumption { .. } => EditDomain::Assumptions,
             Self::AddComment(_)
             | Self::UpdateCommentText { .. }
@@ -232,6 +239,7 @@ impl SyncCommand {
             },
             Self::ReplacePresentation(_) => "Update board presentation hints".to_owned(),
             Self::UpdateBoardLayout(_) => "Update board canvas layout".to_owned(),
+            Self::AddModule { name, .. } => format!("Add module `{name}`"),
             Self::Batch { label, .. } => label.clone(),
         }
     }

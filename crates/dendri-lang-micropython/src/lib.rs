@@ -19,8 +19,13 @@ mod emitter;
 mod lexer;
 mod matrix;
 mod parser;
+mod project;
 
 pub use matrix::feature_matrix_entries;
+pub use project::{
+    emit_multi_file_project, module_name_from_rel_path, parse_multi_file_project,
+    rel_path_for_module,
+};
 
 use dendri_ast::{CommentEncoding, CommentStyle};
 use dendri_frontend_core::{

@@ -206,10 +206,29 @@ impl<'a> MpyEmitter<'a> {
             ));
         }
 
-        let needs_time = program_uses_any_callee(
-            prog,
-            &["WAIT_TIME", "WAIT_TIME_US", "MILLIS", "MICROS", "TIME_DIFF"],
-        );
+        let foreign_texts: Vec<&str> = prog
+            .types
+            .iter()
+            .filter_map(|t| match t {
+                TypeDecl::Foreign { text, .. } => Some(text.as_str()),
+                TypeDecl::Struct { .. }
+                | TypeDecl::Enum { .. }
+                | TypeDecl::Interface { .. }
+                | TypeDecl::Implements { .. } => None,
+            })
+            .collect();
+        let has_foreign_time_import = foreign_texts.iter().any(|t| {
+            let trimmed = t.trim();
+            trimmed == "import time"
+                || trimmed == "import utime"
+                || trimmed.starts_with("from time import ")
+                || trimmed.starts_with("from utime import ")
+        });
+        let needs_time = !has_foreign_time_import
+            && program_uses_any_callee(
+                prog,
+                &["WAIT_TIME", "WAIT_TIME_US", "MILLIS", "MICROS", "TIME_DIFF"],
+            );
         if needs_time {
             out.push_str("import time\n");
         }
@@ -251,6 +270,34 @@ impl<'a> MpyEmitter<'a> {
             out.push_str("from enum import IntEnum\n");
         }
 
+        // Emit local project module imports (`project.<mod>`) when not already preserved verbatim
+        // inside a `TypeDecl::Foreign` import declaration.
+        for imp in &prog.imports {
+            let Some(local_mod) = imp.strip_prefix("project.") else {
+                continue;
+            };
+            let already_verbatim = foreign_texts.iter().any(|t| {
+                let trimmed = t.trim();
+                let mod_leaf = local_mod.rsplit('.').next().unwrap_or(local_mod);
+                trimmed.starts_with(&format!("import {local_mod}"))
+                    || trimmed.starts_with(&format!("from {local_mod} import "))
+                    || trimmed.starts_with(&format!("from {mod_leaf} import "))
+            });
+            if already_verbatim {
+                continue;
+            }
+            if let Some(mdecl) = prog.modules.iter().find(|m| m.name == local_mod)
+                && !mdecl.exports.is_empty()
+            {
+                out.push_str(&format!(
+                    "from {local_mod} import {}\n",
+                    mdecl.exports.join(", ")
+                ));
+            } else {
+                out.push_str(&format!("from {local_mod} import *\n"));
+            }
+        }
+
         if !out.is_empty() && !out.ends_with("\n\n") {
             out.push('\n');
         }
@@ -278,8 +325,11 @@ impl<'a> MpyEmitter<'a> {
                     .extend(interfaces.iter().cloned());
             }
         }
-        for td in &prog.types {
-            self.emit_type_decl(td, &mut out)?;
+        for (idx, td) in prog.types.iter().enumerate() {
+            let next_is_single_line_foreign = prog.types.get(idx.saturating_add(1)).is_some_and(
+                |next| matches!(next, TypeDecl::Foreign { text, .. } if !text.contains('\n')),
+            );
+            self.emit_type_decl(td, next_is_single_line_foreign, &mut out)?;
         }
 
         // 5. Function Blocks (`class Motor(IMotor):`) with nested methods (`asl-oop@1`)
@@ -392,7 +442,12 @@ impl<'a> MpyEmitter<'a> {
         out.push('\n');
     }
 
-    fn emit_type_decl(&mut self, td: &TypeDecl, out: &mut String) -> Result<(), Vec<Diagnostic>> {
+    fn emit_type_decl(
+        &mut self,
+        td: &TypeDecl,
+        next_is_single_line_foreign: bool,
+        out: &mut String,
+    ) -> Result<(), Vec<Diagnostic>> {
         match td {
             TypeDecl::Implements { .. } => Ok(()),
             TypeDecl::Interface {
@@ -477,16 +532,19 @@ impl<'a> MpyEmitter<'a> {
                     .map_err(|d| vec![d])?
                 {
                     ForeignExportDecision::VerbatimSameLanguage(raw) => {
+                        let is_single_line = !raw.contains('\n');
                         out.push_str(&raw);
                         out.push('\n');
+                        if !(is_single_line && next_is_single_line_foreign) {
+                            out.push('\n');
+                        }
                     }
                     ForeignExportDecision::DemarcatedNotTranslated(rendered) => {
                         self.diagnostics.extend(rendered.diagnostics);
                         out.push_str(&rendered.rendered);
-                        out.push('\n');
+                        out.push_str("\n\n");
                     }
                 }
-                out.push('\n');
                 Ok(())
             }
         }

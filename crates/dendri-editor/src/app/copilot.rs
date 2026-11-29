@@ -961,7 +961,7 @@ fn synthesize_local_proposal(board: &Board, language: ProposalLanguage, prompt: 
         }
         ProposalLanguage::Micropython => {
             let (in_pin, out_pin) = if is_pico {
-                (14, 25)
+                (15, 25)
             } else if is_esp32 {
                 (4, 2)
             } else {
@@ -973,14 +973,14 @@ fn synthesize_local_proposal(board: &Board, language: ProposalLanguage, prompt: 
         }
         ProposalLanguage::Rust => {
             let (in_pin, out_pin) = if is_pico {
-                (14, 25)
+                ("PinId::Gp15", "PinId::Gp25")
             } else if is_esp32 {
-                (4, 2)
+                ("PinId::Gpio4", "PinId::Gpio2")
             } else {
-                (2, 13)
+                ("PinId::D2", "PinId::D13")
             };
             format!(
-                "// Copilot proposal: {note}\nuse dendri_hal::prelude::*;\n\npub struct Program {{\n    pub cmd_in: PinIn,\n    pub status_out: PinOut,\n}}\n\nimpl Program {{\n    pub fn new() -> Self {{\n        Self {{\n            cmd_in: PinIn::new_pull_up({in_pin}),\n            status_out: PinOut::new({out_pin}),\n        }}\n    }}\n\n    pub fn loop_tick(&mut self) {{\n        self.status_out.write(!self.cmd_in.read());\n    }}\n}}\n"
+                "// Copilot proposal: {note}\nuse dendri_hal::prelude::*;\n\npub struct Program {{\n    pub cmd_in: PinIn,\n    pub status_out: PinOut,\n}}\n\nimpl Program {{\n    pub fn new() -> Self {{\n        Self {{\n            cmd_in: PinIn::new({in_pin}, Pull::Up),\n            status_out: PinOut::new({out_pin}),\n        }}\n    }}\n\n    pub fn loop_tick(&mut self) {{\n        self.status_out.write(!self.cmd_in.read());\n    }}\n}}\n"
             )
         }
         ProposalLanguage::Asl => format!(

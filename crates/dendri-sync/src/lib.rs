@@ -28,5 +28,5 @@ mod merge;
 pub use command::{BoardTransaction, EditDomain, SyncCommand, UndoRedoOutcome, UndoStack};
 pub use doc::{BoardDoc, DirtyViewBuffer, HardwareDecl, PresentationStore};
 pub use engine::{
-    ExportScope, SyncApplyReport, SyncConfig, SyncEditError, SyncEngine, ViewProjection,
+    ExportScope, ModuleEdit, SyncApplyReport, SyncConfig, SyncEditError, SyncEngine, ViewProjection,
 };

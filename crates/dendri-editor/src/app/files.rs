@@ -7,10 +7,14 @@
 
 use super::DendriEditorApp;
 use crate::theme::{self, RADIUS_SM};
-use dendri_ast::{AuthoringLanguage, Board, BoardLayout, ExecutionKind, Project, ProjectMeta};
+use dendri_ast::{
+    AuthoringLanguage, Board, BoardLayout, ExecutionKind, PouKind, Project, ProjectMeta, TypeDecl,
+};
 use dendri_files::{Badge, FilesState, Fingerprint, ProjectFile, Trashed};
 use dendri_frontend_core::{BoardContext, BoardProgramBundle, LanguageFrontend};
 use dendri_lang_cpp::CppFrontend;
+use dendri_lang_micropython::MicropythonFrontend;
+use dendri_lang_rust::RustFrontend;
 use dendri_lang_st::StFrontend;
 use dendri_span::Span;
 use dendri_theme::{Color, ThemePalette};
@@ -22,6 +26,8 @@ use std::thread::JoinHandle;
 enum ExportLang {
     Cpp,
     St,
+    Micropython,
+    Rust,
 }
 
 enum DiskWatch {
@@ -34,6 +40,7 @@ pub(super) struct Files {
     root: Option<PathBuf>,
     template: Option<PathBuf>,
     import_path: Option<PathBuf>,
+    import_folder_path: Option<PathBuf>,
     projects: Vec<ProjectFile>,
     trashed: Vec<Trashed>,
     selected: Option<String>,
@@ -60,6 +67,7 @@ impl Files {
             root: None,
             template: None,
             import_path: None,
+            import_folder_path: None,
             projects: Vec::new(),
             trashed: Vec::new(),
             selected: None,
@@ -114,6 +122,10 @@ impl Files {
 
     pub(super) fn import_path(&self) -> Option<PathBuf> {
         self.import_path.clone()
+    }
+
+    pub(super) fn import_folder_path(&self) -> Option<PathBuf> {
+        self.import_folder_path.clone()
     }
 
     pub(super) fn showing_conflict(&self) -> bool {
@@ -603,11 +615,24 @@ impl DendriEditorApp {
                         self.pending = Some(super::FileRequest::Import);
                     }
                 }
+                if theme::toolbar_button(ui, "Import folder", false, &colors).clicked() {
+                    if let Some(dir) = self.files.import_folder_path() {
+                        let _ = self.import_folder(&dir);
+                    } else {
+                        self.pending = Some(super::FileRequest::ImportFolder);
+                    }
+                }
                 if theme::toolbar_button(ui, "Export C++", false, &colors).clicked() {
                     let _ = self.export_language(ExportLang::Cpp);
                 }
                 if theme::toolbar_button(ui, "Export ST", false, &colors).clicked() {
                     let _ = self.export_language(ExportLang::St);
+                }
+                if theme::toolbar_button(ui, "Export MicroPython", false, &colors).clicked() {
+                    let _ = self.export_language(ExportLang::Micropython);
+                }
+                if theme::toolbar_button(ui, "Export Rust", false, &colors).clicked() {
+                    let _ = self.export_language(ExportLang::Rust);
                 }
                 let mut name = std::mem::take(&mut self.files.name);
                 let name_label = ui.add(
@@ -1200,9 +1225,74 @@ impl DendriEditorApp {
             .ok_or_else(|| "the project has no board".to_owned())?;
         let bundle = BoardProgramBundle::from_board(board);
         let ctx = context_for(board);
+        let root = self
+            .files
+            .root
+            .clone()
+            .ok_or_else(|| "no project root is set".to_owned())?;
+
+        // Modular multi-file export when the board contains embedded `[[boards.program.modules]]`.
+        if !board.program.modules.is_empty() {
+            let emitted_files = match language {
+                ExportLang::Micropython => Some(dendri_lang_micropython::emit_multi_file_project(
+                    &bundle, &ctx,
+                )),
+                ExportLang::Rust => Some(dendri_lang_rust::emit_multi_file_project(&bundle, &ctx)),
+                ExportLang::Cpp | ExportLang::St => None,
+            };
+            if let Some(emitted_files) = emitted_files {
+                let files = match emitted_files {
+                    Ok(output) => output.value,
+                    Err(diagnostics) => {
+                        let message = render_diagnostics(&diagnostics);
+                        self.files.set_notice(&message);
+                        self.push_toast("Build failed");
+                        return Err(message);
+                    }
+                };
+                let folder_stem = export_folder_name(&self.files.name, &board.id, &language);
+                let out_dir = dendri_files::confine(&root, Path::new(&folder_stem))
+                    .map_err(|err| err.to_string())?;
+                std::fs::create_dir_all(&out_dir).map_err(|err| err.to_string())?;
+                for (rel_path, content) in &files {
+                    let rel = Path::new(rel_path);
+                    if rel.is_absolute()
+                        || rel
+                            .components()
+                            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+                    {
+                        return Err(format!("unsafe export path `{rel_path}`"));
+                    }
+                    if let Some(parent) = rel.parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        std::fs::create_dir_all(out_dir.join(parent))
+                            .map_err(|err| err.to_string())?;
+                    }
+                    let target =
+                        dendri_files::confine(&out_dir, rel).map_err(|err| err.to_string())?;
+                    dendri_files::write_atomic(&target, content.as_bytes())
+                        .map_err(|err| err.to_string())?;
+                }
+                self.files.set_notice(&format!(
+                    "exported {} ({} files)",
+                    out_dir.display(),
+                    files.len()
+                ));
+                self.push_toast(&format!(
+                    "Build wrote {} ({} files)",
+                    out_dir.display(),
+                    files.len()
+                ));
+                return Ok(());
+            }
+        }
+
         let emitted = match language {
             ExportLang::Cpp => CppFrontend::new().emit(&bundle, &ctx),
             ExportLang::St => StFrontend::new().emit(&bundle, &ctx),
+            ExportLang::Micropython => MicropythonFrontend::new().emit(&bundle, &ctx),
+            ExportLang::Rust => RustFrontend::new().emit(&bundle, &ctx),
         };
         let text = match emitted {
             Ok(output) => output.value,
@@ -1213,11 +1303,6 @@ impl DendriEditorApp {
                 return Err(message);
             }
         };
-        let root = self
-            .files
-            .root
-            .clone()
-            .ok_or_else(|| "no project root is set".to_owned())?;
         let name = export_name(&self.files.name, &language);
         let dest = dendri_files::confine(&root, Path::new(&name)).map_err(|err| err.to_string())?;
         dendri_files::write_atomic(&dest, text.as_bytes()).map_err(|err| err.to_string())?;
@@ -1299,14 +1384,233 @@ impl DendriEditorApp {
             if let Err(err) = dendri_project::save_project_atomic(&dest, &project) {
                 return Err(self.note_err(err));
             }
+        } else if extension.eq_ignore_ascii_case("py") {
+            let text = match std::fs::read_to_string(source) {
+                Ok(text) => text,
+                Err(err) => return Err(self.note_err(err)),
+            };
+            let fe = MicropythonFrontend::new();
+            let esp_ctx = BoardContext::esp32_devkitc_v4("board");
+            let (profile, bundle) = match fe.parse(&text, &esp_ctx) {
+                Ok(parsed) => ("esp32-devkitc-v4", parsed.value),
+                Err(esp_diags) => {
+                    let pico_ctx = BoardContext::raspberry_pi_pico("board");
+                    match fe.parse(&text, &pico_ctx) {
+                        Ok(parsed) => ("raspberry-pi-pico", parsed.value),
+                        Err(_) => return Err(self.note_err(render_diagnostics(&esp_diags))),
+                    }
+                }
+            };
+            let project = project_from_bundle(
+                "Imported",
+                profile,
+                AuthoringLanguage::Micropython,
+                ExecutionKind::Cooperative,
+                None,
+                bundle,
+            );
+            if let Err(err) = dendri_project::save_project_atomic(&dest, &project) {
+                return Err(self.note_err(err));
+            }
+        } else if extension.eq_ignore_ascii_case("rs") {
+            let text = match std::fs::read_to_string(source) {
+                Ok(text) => text,
+                Err(err) => return Err(self.note_err(err)),
+            };
+            let fe = RustFrontend::new();
+            let pico_ctx = BoardContext::raspberry_pi_pico("board");
+            let (profile, bundle) = match fe.parse(&text, &pico_ctx) {
+                Ok(parsed) => ("raspberry-pi-pico", parsed.value),
+                Err(pico_diags) => {
+                    let esp_ctx = BoardContext::esp32_devkitc_v4("board");
+                    match fe.parse(&text, &esp_ctx) {
+                        Ok(parsed) => ("esp32-devkitc-v4", parsed.value),
+                        Err(_) => return Err(self.note_err(render_diagnostics(&pico_diags))),
+                    }
+                }
+            };
+            let project = project_from_bundle(
+                "Imported",
+                profile,
+                AuthoringLanguage::Rust,
+                ExecutionKind::Cooperative,
+                None,
+                bundle,
+            );
+            if let Err(err) = dendri_project::save_project_atomic(&dest, &project) {
+                return Err(self.note_err(err));
+            }
         } else {
-            let message = format!("{} is not a project, C++, or ST file", source.display());
+            let message = format!(
+                "{} is not a project, C++, ST, MicroPython, or Rust file",
+                source.display()
+            );
             self.files.set_notice(&message);
             return Err(message);
         }
         self.files.refresh();
         self.files
             .set_notice(&format!("imported {}", dest.display()));
+        Ok(())
+    }
+
+    /// Recursively imports a modular script folder (MicroPython package tree, multi-file C++
+    /// `.ino`/`.h`/`.cpp` sketch, or multi-file Rust HAL directory) into a single `.toml`
+    /// project with `[[boards.program.modules]]` and opens it in the active session.
+    pub(super) fn import_folder(&mut self, dir: &Path) -> Result<(), String> {
+        if !dir.is_dir() {
+            return Err(self.note_err(format!("{} is not a directory", dir.display())));
+        }
+        let root = self
+            .files
+            .root
+            .clone()
+            .ok_or_else(|| "no project root is set".to_owned())?;
+
+        let folder_label = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("modular")
+            .to_owned();
+        let file_name = if self.files.name.trim().is_empty() {
+            format!("{folder_label}.toml")
+        } else {
+            let trimmed = self.files.name.trim();
+            if trimmed.ends_with(".toml") {
+                trimmed.to_owned()
+            } else {
+                format!("{trimmed}.toml")
+            }
+        };
+        let dest = dendri_files::confine(&root, Path::new(&file_name))
+            .map_err(|err| self.note_err(err))?;
+        if dest.exists() {
+            let message = format!("{} already exists", dest.display());
+            self.files.set_notice(&message);
+            return Err(message);
+        }
+
+        let mut py_files: Vec<(String, String)> = Vec::new();
+        let mut cpp_files: Vec<(String, String)> = Vec::new();
+        let mut rs_files: Vec<(String, String)> = Vec::new();
+        collect_folder_sources(dir, dir, 0, &mut py_files, &mut cpp_files, &mut rs_files)
+            .map_err(|err| self.note_err(err))?;
+
+        let (profile, language, execution, bundle) = if !py_files.is_empty() {
+            let refs: Vec<(&str, &str)> = py_files
+                .iter()
+                .map(|(p, c)| (p.as_str(), c.as_str()))
+                .collect();
+            let prefers_pico = py_files.iter().any(|(p, c)| {
+                let pl = p.to_ascii_lowercase();
+                pl.contains("pico")
+                    || pl.contains("rp2")
+                    || c.contains("pico_i2c_lcd")
+                    || c.contains("POT_PIN = 26")
+                    || c.contains("GP25")
+            });
+            let (first_profile, first_ctx, second_profile, second_ctx) = if prefers_pico {
+                (
+                    "raspberry-pi-pico",
+                    BoardContext::raspberry_pi_pico("board"),
+                    "esp32-devkitc-v4",
+                    BoardContext::esp32_devkitc_v4("board"),
+                )
+            } else {
+                (
+                    "esp32-devkitc-v4",
+                    BoardContext::esp32_devkitc_v4("board"),
+                    "raspberry-pi-pico",
+                    BoardContext::raspberry_pi_pico("board"),
+                )
+            };
+            let (profile, out) =
+                match dendri_lang_micropython::parse_multi_file_project(&refs, &first_ctx) {
+                    Ok(parsed) => (first_profile, parsed),
+                    Err(first_diags) => {
+                        match dendri_lang_micropython::parse_multi_file_project(&refs, &second_ctx)
+                        {
+                            Ok(parsed) => (second_profile, parsed),
+                            Err(_) => return Err(self.note_err(render_diagnostics(&first_diags))),
+                        }
+                    }
+                };
+            (
+                profile,
+                AuthoringLanguage::Micropython,
+                ExecutionKind::Cooperative,
+                out.value,
+            )
+        } else if !cpp_files.is_empty() {
+            let refs: Vec<(&str, &str)> = cpp_files
+                .iter()
+                .map(|(p, c)| (p.as_str(), c.as_str()))
+                .collect();
+            let ctx = BoardContext::arduino_uno_r3("board");
+            let parsed = match dendri_lang_cpp::parse_multi_file_sketch(&refs, &ctx) {
+                Ok(parsed) => parsed,
+                Err(diagnostics) => return Err(self.note_err(render_diagnostics(&diagnostics))),
+            };
+            (
+                "arduino-uno-r3",
+                AuthoringLanguage::Cpp,
+                ExecutionKind::Cooperative,
+                parsed.value,
+            )
+        } else if !rs_files.is_empty() {
+            let refs: Vec<(&str, &str)> = rs_files
+                .iter()
+                .map(|(p, c)| (p.as_str(), c.as_str()))
+                .collect();
+            let pico_ctx = BoardContext::raspberry_pi_pico("board");
+            let (profile, parsed) =
+                match dendri_lang_rust::parse_multi_file_project(&refs, &pico_ctx) {
+                    Ok(parsed) => ("raspberry-pi-pico", parsed),
+                    Err(pico_diags) => {
+                        let esp_ctx = BoardContext::esp32_devkitc_v4("board");
+                        match dendri_lang_rust::parse_multi_file_project(&refs, &esp_ctx) {
+                            Ok(parsed) => ("esp32-devkitc-v4", parsed),
+                            Err(_) => return Err(self.note_err(render_diagnostics(&pico_diags))),
+                        }
+                    }
+                };
+            (
+                profile,
+                AuthoringLanguage::Rust,
+                ExecutionKind::Cooperative,
+                parsed.value,
+            )
+        } else {
+            return Err(self.note_err(format!(
+                "{} contains no supported MicroPython (.py), C++ (.ino/.cpp/.h), or Rust (.rs) files",
+                dir.display()
+            )));
+        };
+
+        let mod_count = bundle.program.modules.len();
+        let project =
+            project_from_bundle(&folder_label, profile, language, execution, None, bundle);
+        if let Err(err) = dendri_project::save_project_atomic(&dest, &project) {
+            return Err(self.note_err(err));
+        }
+
+        self.files.refresh();
+        if let Ok(rel) = dest.strip_prefix(&root) {
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            self.files.select(&rel_str);
+            self.files.note_opened(&rel_str);
+        }
+        if let Err(err) = self.session.open_path(&dest) {
+            return Err(self.note_err(err));
+        }
+        self.files.acknowledge(Some(&dest));
+        let notice = format!(
+            "imported {} ({mod_count} modules · {profile})",
+            dest.display()
+        );
+        self.files.set_notice(&notice);
+        self.push_toast(&format!("Imported {folder_label} ({mod_count} modules)"));
         Ok(())
     }
 }
@@ -1359,7 +1663,93 @@ fn export_name(name: &str, language: &ExportLang) -> String {
         ExportLang::Cpp => "export.cpp".to_owned(),
         ExportLang::St if trimmed.ends_with(".st") => trimmed.to_owned(),
         ExportLang::St => "export.st".to_owned(),
+        ExportLang::Micropython if trimmed.ends_with(".py") => trimmed.to_owned(),
+        ExportLang::Micropython => "export.py".to_owned(),
+        ExportLang::Rust if trimmed.ends_with(".rs") => trimmed.to_owned(),
+        ExportLang::Rust => "export.rs".to_owned(),
     }
+}
+
+fn export_folder_name(name: &str, board_id: &str, language: &ExportLang) -> String {
+    let trimmed = name.trim();
+    if !trimmed.is_empty() {
+        let stem = trimmed
+            .strip_suffix(".toml")
+            .or_else(|| trimmed.strip_suffix(".py"))
+            .or_else(|| trimmed.strip_suffix(".rs"))
+            .unwrap_or(trimmed);
+        if !stem.is_empty() {
+            return format!("{stem}_export");
+        }
+    }
+    let suffix = match language {
+        ExportLang::Micropython => "mpy",
+        ExportLang::Rust => "rust",
+        ExportLang::Cpp => "cpp",
+        ExportLang::St => "st",
+    };
+    format!("export_{board_id}_{suffix}")
+}
+
+fn collect_folder_sources(
+    base: &Path,
+    current: &Path,
+    depth: usize,
+    py_files: &mut Vec<(String, String)>,
+    cpp_files: &mut Vec<(String, String)>,
+    rs_files: &mut Vec<(String, String)>,
+) -> Result<(), String> {
+    if depth > 16 {
+        return Ok(());
+    }
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(current)
+        .map_err(|err| err.to_string())?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name.starts_with('.')
+            || matches!(
+                name,
+                "__pycache__" | "target" | "node_modules" | "build" | "dist"
+            )
+        {
+            continue;
+        }
+        if path.is_dir() {
+            collect_folder_sources(
+                base,
+                &path,
+                depth.saturating_add(1),
+                py_files,
+                cpp_files,
+                rs_files,
+            )?;
+        } else if path.is_file() {
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            let Ok(rel_path) = path.strip_prefix(base) else {
+                continue;
+            };
+            let rel = rel_path.to_string_lossy().replace('\\', "/");
+            if ext.eq_ignore_ascii_case("py") {
+                let content = std::fs::read_to_string(&path).map_err(|err| err.to_string())?;
+                py_files.push((rel, content));
+            } else if ext.eq_ignore_ascii_case("ino")
+                || ext.eq_ignore_ascii_case("cpp")
+                || ext.eq_ignore_ascii_case("h")
+                || ext.eq_ignore_ascii_case("hpp")
+            {
+                let content = std::fs::read_to_string(&path).map_err(|err| err.to_string())?;
+                cpp_files.push((rel, content));
+            } else if ext.eq_ignore_ascii_case("rs") {
+                let content = std::fs::read_to_string(&path).map_err(|err| err.to_string())?;
+                rs_files.push((rel, content));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn context_for(board: &Board) -> BoardContext {
@@ -1385,11 +1775,27 @@ fn project_from_bundle(
     scan_period_us: Option<u64>,
     bundle: BoardProgramBundle,
 ) -> Project {
+    let uses_oop = bundle
+        .program
+        .types
+        .iter()
+        .chain(bundle.program.modules.iter().flat_map(|m| m.types.iter()))
+        .any(|td| matches!(td, TypeDecl::Interface { .. } | TypeDecl::Implements { .. }))
+        || bundle
+            .program
+            .pous
+            .iter()
+            .chain(bundle.program.modules.iter().flat_map(|m| m.pous.iter()))
+            .any(|pou| matches!(pou.kind, PouKind::Method { .. }));
+    let mut requires = vec!["asl-core@1".to_owned()];
+    if uses_oop {
+        requires.push("asl-oop@1".to_owned());
+    }
     Project {
         meta: ProjectMeta {
             schema_version: "2.0".to_owned(),
             asl_version: "0.1.0".to_owned(),
-            requires: vec!["asl-core@1".to_owned()],
+            requires,
             name: name.to_owned(),
             author: String::new(),
             description: String::new(),
@@ -1630,6 +2036,51 @@ void loop() {
     }
 
     #[test]
+    fn import_and_export_micropython_and_rust_sources() {
+        let root = tempfile::tempdir().expect("root");
+        let py_src = root.path().join("esp_blink.py");
+        std::fs::write(
+            &py_src,
+            "from machine import Pin\nbtn = Pin(4, Pin.IN, Pin.PULL_UP)\nled = Pin(2, Pin.OUT)\ndef loop():\n    led.value(not btn.value())\n",
+        )
+        .expect("write py");
+        let mut app = DendriEditorApp::with_preferences(Preferences::default(), None, false);
+        app.files.set_root(root.path().to_path_buf());
+        app.files.name = "esp_blink.toml".to_owned();
+        app.import_source(&py_src, false).expect("import py");
+        let py_proj = root.path().join("esp_blink.toml");
+        assert!(py_proj.is_file());
+        app.session.open_path(&py_proj).expect("open py proj");
+        app.files.name = "out.py".to_owned();
+        app.export_language(ExportLang::Micropython)
+            .expect("export py");
+        let exported_py = std::fs::read_to_string(root.path().join("out.py")).expect("read py");
+        assert!(exported_py.contains("from machine import"));
+
+        let rs_src = root.path().join("pico_led.rs");
+        std::fs::write(
+            &rs_src,
+            "use dendri_hal::prelude::*;\npub struct Program {\n    pub btn: PinIn,\n    pub led: PinOut,\n}\nimpl Program {\n    pub fn new() -> Self {\n        Self { btn: PinIn::new(PinId::Gp15, Pull::Up), led: PinOut::new(PinId::Gp25) }\n    }\n    pub fn loop_tick(&mut self) {\n        self.led.write(!self.btn.read());\n    }\n}\n",
+        )
+        .expect("write rs");
+        app.files.name = "pico_led.toml".to_owned();
+        app.import_source(&rs_src, false).expect("import rs");
+        let rs_proj = root.path().join("pico_led.toml");
+        assert!(rs_proj.is_file());
+        app.session.open_path(&rs_proj).expect("open rs proj");
+        app.files.name = "out.rs".to_owned();
+        app.export_language(ExportLang::Rust).expect("export rs");
+        let exported_rs = std::fs::read_to_string(root.path().join("out.rs")).expect("read rs");
+        assert!(exported_rs.contains("use dendri_hal::prelude::*;"));
+
+        let bad_rs = root.path().join("bad.rs");
+        std::fs::write(&bad_rs, "pub struct Program { SYNTAX_ERROR").expect("write bad rs");
+        app.files.name = "bad_rs.toml".to_owned();
+        assert!(app.import_source(&bad_rs, false).is_err());
+        assert!(!root.path().join("bad_rs.toml").exists());
+    }
+
+    #[test]
     fn files_window_lists_the_project_and_not_the_oscilloscope() {
         use egui_kittest::kittest::Queryable;
         let root = tempfile::tempdir().expect("root");
@@ -1661,6 +2112,7 @@ void loop() {
             "Export C++",
             "Export ST",
             "Import source",
+            "Import folder",
             "Project cell.toml",
         ] {
             assert!(harness.query_by_label(label).is_some(), "{label}");
@@ -1683,5 +2135,58 @@ void loop() {
         for label in ["Oscilloscope", "IEC ST", "Files", "Reload disk"] {
             assert!(harness.query_by_label(label).is_none(), "{label}");
         }
+    }
+
+    #[test]
+    fn import_and_export_modular_folder_creates_modules_and_roundtrips_directory() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let src_parent = tempfile::tempdir().expect("src_parent");
+        let pkg_dir = src_parent.path().join("tank_demo");
+        std::fs::create_dir_all(pkg_dir.join("control")).expect("mkdir control");
+        std::fs::write(pkg_dir.join("control/__init__.py"), "").expect("write init");
+        std::fs::write(
+            pkg_dir.join("config.py"),
+            "# Thresholds\nMIN_LEVEL = 20\nLOOP_MS = 500\n",
+        )
+        .expect("write config");
+        std::fs::write(
+            pkg_dir.join("control/level_ctrl.py"),
+            "class LevelCtrl:\n    def __init__(self, lo):\n        self.lo = lo\n    def open_valve(self, lvl):\n        return lvl <= self.lo\n",
+        )
+        .expect("write level_ctrl");
+        std::fs::write(
+            pkg_dir.join("main.py"),
+            "import utime\nimport config as c\nfrom control.level_ctrl import LevelCtrl\nctrl = LevelCtrl(c.MIN_LEVEL)\nwhile True:\n    utime.sleep_ms(c.LOOP_MS)\n",
+        )
+        .expect("write main");
+
+        let mut app = DendriEditorApp::with_preferences(Preferences::default(), None, false);
+        app.files.set_root(workspace.path().to_path_buf());
+        app.import_folder(&pkg_dir).expect("import_folder");
+
+        let imported_toml = workspace.path().join("tank_demo.toml");
+        assert!(imported_toml.is_file(), "expected tank_demo.toml");
+        let project = app.session.project().expect("opened imported project");
+        let board = project.boards.first().expect("board");
+        assert_eq!(board.authoring_language, AuthoringLanguage::Micropython);
+        assert_eq!(board.program.modules.len(), 2);
+        assert!(board.program.modules.iter().any(|m| m.name == "config"));
+        assert!(
+            board
+                .program
+                .modules
+                .iter()
+                .any(|m| m.name == "control.level_ctrl")
+        );
+
+        // Export back into a multi-file directory under workspace root
+        app.files.name = "tank_out".to_owned();
+        app.export_language(ExportLang::Micropython)
+            .expect("export modular mpy");
+        let export_dir = workspace.path().join("tank_out_export");
+        assert!(export_dir.join("main.py").is_file());
+        assert!(export_dir.join("config.py").is_file());
+        assert!(export_dir.join("control/level_ctrl.py").is_file());
+        assert!(export_dir.join("control/__init__.py").is_file());
     }
 }

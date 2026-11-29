@@ -1,0 +1,120 @@
+[project]
+schema_version = "2.0"
+asl_version = "0.1.0"
+requires = ["asl-core@1"]
+name = "Pico Rust ADC PWM Dimmer"
+author = "DendriForge"
+description = "Wave 3 Rust HAL starter on Raspberry Pi Pico (3.3 V potentiometer -> 12-bit ADC -> PWM LED dimmer + threshold indicator)"
+
+[[boards]]
+id = "pico"
+profile = "raspberry-pi-pico"
+authoring_language = "rust"
+execution = "cooperative"
+
+[boards.program]
+imports = ["std.iec.*", "std.rust.hal", "std.rust.time"]
+
+[[boards.program.hardware]]
+id = "rs_hw_pot"
+label = "pot"
+pin = "GP26"
+kind = "analog_in"
+codec = "rp2040_adc_12bit"
+[boards.program.hardware.range]
+signal = "voltage"
+low = 0.0
+high = 3.3
+
+[[boards.program.hardware]]
+id = "rs_hw_pwm"
+label = "pwm_led"
+pin = "GP15"
+kind = "pwm_out"
+codec = "mpy_pwm_u16"
+
+[[boards.program.hardware]]
+id = "rs_hw_status"
+label = "status_led"
+pin = "GP25"
+kind = "digital_out"
+
+[[boards.program.data]]
+id = "rs_d_raw"
+name = "raw_adc"
+scope = "var"
+ty = { kind = "scalar", ty = { name = "code", codec_id = "rp2040_adc_12bit" } }
+initial = "0"
+
+[[boards.program.pous]]
+id = "rs_ob_main"
+name = "OB_MAIN"
+kind = { pou_kind = "ob", ob = { type = "main" } }
+body_kind = "statements"
+
+[[boards.program.pous.body]]
+kind = "assign"
+id = "rs_s1"
+target = "raw_adc"
+value = "ANALOG_TO_CODE(pot, \"rp2040_adc_12bit\")"
+
+[[boards.program.pous.body]]
+kind = "call"
+id = "rs_s2"
+callee = "PWM_WRITE"
+args = [{ value = "pwm_led" }, { value = "ANALOG_TO_DUTY(CODE_TO_ANALOG(raw_adc, \"rp2040_adc_12bit\"))" }]
+
+[[boards.program.pous.body]]
+kind = "call"
+id = "rs_s3"
+callee = "DIGITAL_WRITE"
+args = [{ value = "status_led" }, { value = "raw_adc >= 2048" }]
+
+[[components]]
+id = "pot_in"
+profile = "potentiometer"
+
+[[components]]
+id = "r_pwm"
+profile = "resistor"
+params = { r_ohm = "220" }
+
+[[components]]
+id = "led_pwm"
+profile = "led"
+
+[[wires]]
+id = "w_r1"
+from = "pico.3V3"
+to = "pot_in.A"
+signal = "power"
+
+[[wires]]
+id = "w_r2"
+from = "pot_in.W"
+to = "pico.GP26"
+signal = "analog"
+
+[[wires]]
+id = "w_r3"
+from = "pot_in.B"
+to = "pico.GND"
+signal = "ground"
+
+[[wires]]
+id = "w_r4"
+from = "pico.GP15"
+to = "r_pwm.1"
+signal = "digital"
+
+[[wires]]
+id = "w_r5"
+from = "r_pwm.2"
+to = "led_pwm.A"
+signal = "digital"
+
+[[wires]]
+id = "w_r6"
+from = "led_pwm.K"
+to = "pico.GND"
+signal = "ground"

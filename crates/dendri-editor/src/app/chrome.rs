@@ -32,6 +32,7 @@ const HELP: &str = "Help";
 const OPEN: &str = "Open…";
 const NEW_FROM_TEMPLATE: &str = "New from Template…";
 const IMPORT_SOURCE: &str = "Import Source…";
+const IMPORT_FOLDER: &str = "Import Folder…";
 const SAVE: &str = "Save";
 const SAVE_AS: &str = "Save As…";
 const PLAY: &str = "Play";
@@ -630,6 +631,9 @@ impl DendriEditorApp {
         }
         if menu_item(ui, IMPORT_SOURCE, None).clicked() {
             self.pending = Some(FileRequest::Import);
+        }
+        if menu_item(ui, IMPORT_FOLDER, None).clicked() {
+            self.pending = Some(FileRequest::ImportFolder);
         }
         ui.separator();
         if menu_item(ui, SAVE, Some("Ctrl+S")).clicked() {

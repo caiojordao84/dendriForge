@@ -7,3 +7,11 @@ sha256 = "094cc2ffce4cfa1fb91fda84b21ee59b85507ca8a376e75384c1b48ea11e2aae"
 [[templates]]
 file = "uno-plc-cell.toml"
 sha256 = "f6478b096d4cc4467525ae0064314ed88fbcbef74962ab64db71e1282baa31f9"
+
+[[templates]]
+file = "esp32-micropython-blink.toml"
+sha256 = "71564d46f908d5cf210a1b36b52eefb85baabef71129f8dace060b0262159ed3"
+
+[[templates]]
+file = "pico-rust-adc-pwm.toml"
+sha256 = "f31e51e4a404881e7b9f0ef41483646386cd852e1677d0cbc7d0ad814026be0e"

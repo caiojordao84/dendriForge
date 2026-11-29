@@ -8,11 +8,16 @@
 //! when `DENDRI_DIFF_ALL=1` is set).
 
 use dendri_assets::AssetCatalog;
-use dendri_ast::{Project, ProjectMeta};
+use dendri_ast::{
+    AuthoringLanguage, Board, BoardLayout, ExecutionKind, PouKind, Project, ProjectMeta, TypeDecl,
+};
+use dendri_diff::mpy_host::build_mpy_scenarios;
+use dendri_diff::rust_host::build_rust_scenarios;
 use dendri_diff::scenarios::{
     build_cpp_scenarios, build_st_rusty_scenarios, make_plc_board, make_uno_board,
 };
 use dendri_diff::{DiffError, DiffSuite, Toolchains, run_differential_suite};
+use dendri_span::Span;
 use dendri_validate::{ValidateOptions, validate_project};
 use std::path::PathBuf;
 
@@ -78,6 +83,116 @@ fn all_wave1_differential_scenarios_validate_against_live_asset_catalog() {
         assert!(
             !bag.has_errors(),
             "ST/Ladder/SFC scenario `{}` failed dendri-validate: {:#?}",
+            sc.name,
+            bag.all()
+        );
+    }
+
+    for sc in build_mpy_scenarios().expect("build MicroPython scenarios") {
+        let uses_oop = sc
+            .bundle
+            .program
+            .types
+            .iter()
+            .any(|td| matches!(td, TypeDecl::Interface { .. } | TypeDecl::Implements { .. }))
+            || sc
+                .bundle
+                .program
+                .pous
+                .iter()
+                .any(|p| matches!(p.kind, PouKind::Method { .. }));
+        let mut requires = vec!["asl-core@1".to_owned()];
+        if uses_oop {
+            requires.push("asl-oop@1".to_owned());
+        }
+        let board = Board {
+            id: sc.ctx.board_id.clone(),
+            profile: sc.ctx.profile_id.clone(),
+            authoring_language: AuthoringLanguage::Micropython,
+            execution: ExecutionKind::Cooperative,
+            scan_period_us: None,
+            layout: BoardLayout::default(),
+            program: sc.bundle.program.clone(),
+            comments: sc.bundle.comments.clone(),
+            assumptions: sc.bundle.assumptions.clone(),
+            presentation: sc.bundle.presentation.clone(),
+            span: Span::default(),
+        };
+        let project = Project {
+            meta: ProjectMeta {
+                schema_version: "2.0".to_owned(),
+                asl_version: "0.1.0".to_owned(),
+                requires,
+                name: sc.name.to_owned(),
+                author: "DendriForge".to_owned(),
+                description: "Wave 2 MicroPython Differential Scenario".to_owned(),
+            },
+            libraries: Vec::new(),
+            packs: Vec::new(),
+            comments: Vec::new(),
+            boards: vec![board],
+            components: Vec::new(),
+            wires: Vec::new(),
+        };
+        let bag = validate_project(&project, &catalog, &ValidateOptions::default());
+        assert!(
+            !bag.has_errors(),
+            "MicroPython scenario `{}` failed dendri-validate: {:#?}",
+            sc.name,
+            bag.all()
+        );
+    }
+
+    for sc in build_rust_scenarios().expect("build Rust HAL scenarios") {
+        let uses_oop = sc
+            .bundle
+            .program
+            .types
+            .iter()
+            .any(|td| matches!(td, TypeDecl::Interface { .. } | TypeDecl::Implements { .. }))
+            || sc
+                .bundle
+                .program
+                .pous
+                .iter()
+                .any(|p| matches!(p.kind, PouKind::Method { .. }));
+        let mut requires = vec!["asl-core@1".to_owned()];
+        if uses_oop {
+            requires.push("asl-oop@1".to_owned());
+        }
+        let board = Board {
+            id: sc.ctx.board_id.clone(),
+            profile: sc.ctx.profile_id.clone(),
+            authoring_language: AuthoringLanguage::Rust,
+            execution: ExecutionKind::Cooperative,
+            scan_period_us: None,
+            layout: BoardLayout::default(),
+            program: sc.bundle.program.clone(),
+            comments: sc.bundle.comments.clone(),
+            assumptions: sc.bundle.assumptions.clone(),
+            presentation: sc.bundle.presentation.clone(),
+            span: Span::default(),
+        };
+        let project = Project {
+            meta: ProjectMeta {
+                schema_version: "2.0".to_owned(),
+                asl_version: "0.1.0".to_owned(),
+                requires,
+                name: sc.name.to_owned(),
+                author: "DendriForge".to_owned(),
+                description: "Wave 3 Rust HAL Differential Scenario".to_owned(),
+            },
+            libraries: Vec::new(),
+            packs: Vec::new(),
+            comments: Vec::new(),
+            boards: vec![board],
+            components: Vec::new(),
+            wires: Vec::new(),
+        };
+        let bag = validate_project(&project, &catalog, &ValidateOptions::default());
+        assert!(
+            !bag.has_errors(),
+            "Rust HAL scenario `{}` failed dendri-validate: {:#?}",
             sc.name,
             bag.all()
         );

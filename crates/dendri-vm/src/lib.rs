@@ -100,9 +100,48 @@ impl Default for VmConfig {
             max_call_depth: 64,
             max_trace_events: 100_000,
             max_sfc_stability_steps: 64,
-            codecs: BTreeMap::new(),
+            codecs: default_certified_codecs(),
         }
     }
+}
+
+/// Built-in certified channel codecs matching the 4 certified board profiles
+/// (`arduino-uno-r3`, `plc-1200-open-1214`, `esp32-devkitc-v4`, `raspberry-pi-pico`).
+#[must_use]
+pub fn default_certified_codecs() -> BTreeMap<String, Codec> {
+    use dendri_ast::CodecKind;
+    let specs = [
+        ("uno_10bit", CodecKind::Binned, 1024, 1023),
+        ("pwm_8bit", CodecKind::Binned, 256, 255),
+        ("plc_ai_16bit", CodecKind::Span, 27_648, 27_648),
+        (
+            "plc_ai_bipolar_16bit",
+            CodecKind::SpanBipolar,
+            27_648,
+            27_648,
+        ),
+        ("plc_ao_16bit", CodecKind::Span, 27_648, 27_648),
+        ("esp32_adc1_12bit", CodecKind::Span, 4095, 4095),
+        ("esp32_dac_8bit", CodecKind::Span, 255, 255),
+        ("esp32_ledc_10bit", CodecKind::Span, 1023, 1023),
+        ("rp2040_adc_12bit", CodecKind::Span, 4095, 4095),
+        ("mpy_adc_u16", CodecKind::Span, 65_535, 65_535),
+        ("mpy_pwm_u16", CodecKind::Span, 65_535, 65_535),
+    ];
+    let mut map = BTreeMap::new();
+    for (id, kind, d, n_max) in specs {
+        map.insert(
+            id.to_owned(),
+            Codec {
+                id: id.to_owned(),
+                kind,
+                d,
+                n_max,
+                source_ref: None,
+            },
+        );
+    }
+    map
 }
 
 /// Structured runtime failure returned by [`BoardVm`] (NEVER a Rust panic!).

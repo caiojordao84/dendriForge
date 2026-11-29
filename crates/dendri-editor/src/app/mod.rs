@@ -43,6 +43,7 @@ enum FileRequest {
     Save,
     SaveAs,
     Import,
+    ImportFolder,
     PickTemplate,
 }
 
@@ -1051,6 +1052,11 @@ impl DendriEditorApp {
                     let _ = self.import_source(&path, true);
                 }
             }
+            FileRequest::ImportFolder => {
+                if let Some(dir) = pick_folder() {
+                    let _ = self.import_folder(&dir);
+                }
+            }
             FileRequest::PickTemplate => {
                 if let Some(path) = pick_open() {
                     self.files.set_template(path);
@@ -1180,9 +1186,15 @@ fn pick_source() -> Option<PathBuf> {
         .set_title("Import source")
         .add_filter(
             "project or source",
-            &["toml", "cpp", "h", "hpp", "ino", "st"],
+            &["toml", "cpp", "h", "hpp", "ino", "st", "py", "rs"],
         )
         .pick_file()
+}
+
+fn pick_folder() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Import modular project folder")
+        .pick_folder()
 }
 
 fn pick_save(suggested: &str) -> Option<PathBuf> {

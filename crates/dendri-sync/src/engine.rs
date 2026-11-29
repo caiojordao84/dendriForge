@@ -11,7 +11,8 @@ use crate::merge::{
 };
 use dendri_ast::{
     Assumption, AuthoringLanguage, Board, BoardLayout, BoardProgram, Comment, CommentAnchor,
-    CommentPlacement as AstCommentPlacement, DataDecl, EolStyle, NodeId, Pou, TypeDecl, TypeRef,
+    CommentPlacement as AstCommentPlacement, DataDecl, EolStyle, ModuleDecl, NodeId, Pou, PouBody,
+    Stmt, StmtKind, TypeDecl, TypeRef,
 };
 use dendri_frontend_core::{
     BoardContext, BoardProgramBundle, FrontendOutput, FrontendResult, LanguageFrontend, Paradigm,
@@ -40,13 +41,29 @@ impl Default for SyncConfig {
     }
 }
 
+/// Target specification for [`SyncEngine::apply_module_edit`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModuleEdit<'a> {
+    /// Logical editor view key used for dirty-buffer tracking (e.g. `"micropython::config"`).
+    pub view_key: &'a str,
+    /// Embedded module `name` or `NodeId` string inside `[[boards.program.modules]]`.
+    pub module_name: &'a str,
+    /// Edited source text for that single module file.
+    pub source: &'a str,
+}
+
 /// Target scope for [`SyncEngine::export_view`] and [`SyncEngine::project_view_or_dirty`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportScope<'a> {
     /// Export the entire board program (all POUs, modules, hardware, types, data, comments).
     Board,
+    /// Export only the root entry file of a board, excluding comments/assumptions anchored
+    /// inside embedded `[[boards.program.modules]]`.
+    Root,
     /// Export a single POU matched by exact POU `name` or `NodeId` string.
     Pou(&'a str),
+    /// Export a single embedded module matched by exact module `name` or `NodeId` string.
+    Module(&'a str),
 }
 
 /// Result returned when opening/switching to a view tab without clobbering uncommitted edits.
@@ -252,6 +269,251 @@ impl SyncEngine {
             diagnostics: all_diags,
             updated_pous,
         })
+    }
+
+    /// Parses `edit.source` as the contents of a single embedded module (`edit.module_name`),
+    /// reconciles only that module inside `doc.board.program.modules`, runs full board validation,
+    /// and commits an undoable transaction (or retains a dirty buffer on parse/validation failure).
+    pub fn apply_module_edit(
+        &self,
+        doc: &mut BoardDoc,
+        edit: ModuleEdit<'_>,
+        frontend: &dyn LanguageFrontend,
+        ctx: &BoardContext,
+        catalog: &dyn ProfileCatalog,
+    ) -> Result<SyncApplyReport, SyncEditError> {
+        let view_key = edit.view_key.to_owned();
+        let module_name = edit.module_name;
+        let src = edit.source;
+        let Some(mod_idx) = doc
+            .board
+            .program
+            .modules
+            .iter()
+            .position(|m| m.name == module_name || m.id.as_str() == module_name)
+        else {
+            return Err(SyncEditError::NotFound {
+                entity: "module".to_owned(),
+                id: module_name.to_owned(),
+            });
+        };
+
+        // 1. Parse edited module source via the target frontend.
+        let parsed = match frontend.parse(src, ctx) {
+            Ok(out) => out,
+            Err(diags) => {
+                doc.record_dirty_buffer(
+                    view_key.clone(),
+                    frontend.id(),
+                    src.to_owned(),
+                    diags.clone(),
+                );
+                return Err(SyncEditError::ParseFailed {
+                    view_key,
+                    diagnostics: diags,
+                });
+            }
+        };
+
+        let mut candidate = doc.board.clone();
+        let existing_mod = match candidate.program.modules.get(mod_idx).cloned() {
+            Some(m) => m,
+            None => {
+                return Err(SyncEditError::NotFound {
+                    entity: "module".to_owned(),
+                    id: module_name.to_owned(),
+                });
+            }
+        };
+
+        // Collect all old NodeIds belonging to this module so we cleanly replace its comments/origin_files.
+        let mut old_mod_nodes = BTreeSet::new();
+        collect_module_node_ids(&existing_mod, &mut old_mod_nodes);
+        let origin_file = candidate
+            .presentation
+            .origin_files
+            .get(&existing_mod.id)
+            .cloned();
+
+        // Prefix freshly parsed IDs deterministically so they never collide with root or sibling modules.
+        let mut incoming = parsed.value;
+        let mod_prefix = format!("m{}_", mod_idx.saturating_add(1));
+        prefix_module_bundle_ids(&mut incoming, &mod_prefix);
+
+        // Resolve any local module imports written verbatim against sibling board modules.
+        let sibling_names: BTreeSet<String> = candidate
+            .program
+            .modules
+            .iter()
+            .filter(|m| m.name != existing_mod.name)
+            .map(|m| m.name.clone())
+            .collect();
+        let mut resolved_imports: BTreeSet<String> = std::mem::take(&mut incoming.program.imports)
+            .into_iter()
+            .collect();
+        for td in &incoming.program.types {
+            if let TypeDecl::Foreign { text, .. } = td
+                && let Some(target) = extract_local_import_target(text, &sibling_names)
+            {
+                resolved_imports.insert(format!("project.{target}"));
+            }
+        }
+        resolved_imports.remove(&format!("project.{}", existing_mod.name));
+
+        // Re-anchor module-level `Board` comments onto `existing_mod.id` so they stay scoped to this module.
+        for c in &mut incoming.comments {
+            if matches!(c.anchor, CommentAnchor::Board { .. }) {
+                c.anchor = CommentAnchor::Node {
+                    id: existing_mod.id.clone(),
+                };
+            }
+        }
+
+        let exports = collect_module_exports(&incoming.program);
+        let updated_pous: Vec<String> = incoming
+            .program
+            .pous
+            .iter()
+            .map(|p| p.name.clone())
+            .collect();
+
+        // Update origin_files for new module nodes.
+        candidate
+            .presentation
+            .origin_files
+            .retain(|id, _| !old_mod_nodes.contains(id) || *id == existing_mod.id);
+        if let Some(ref rel) = origin_file {
+            candidate
+                .presentation
+                .origin_files
+                .insert(existing_mod.id.clone(), rel.clone());
+            for td in &incoming.program.types {
+                candidate
+                    .presentation
+                    .origin_files
+                    .insert(type_decl_id(td).clone(), rel.clone());
+            }
+            for d in &incoming.program.data {
+                candidate
+                    .presentation
+                    .origin_files
+                    .insert(d.id.clone(), rel.clone());
+            }
+            for p in &incoming.program.pous {
+                candidate
+                    .presentation
+                    .origin_files
+                    .insert(p.id.clone(), rel.clone());
+            }
+        }
+
+        // Replace comments and assumptions belonging to the old module with the updated module's set.
+        candidate.comments.retain(|c| match &c.anchor {
+            CommentAnchor::Node { id } => !old_mod_nodes.contains(id),
+            CommentAnchor::Project
+            | CommentAnchor::Board { .. }
+            | CommentAnchor::Component { .. }
+            | CommentAnchor::Wire { .. } => true,
+        });
+        candidate.comments.extend(incoming.comments);
+        candidate
+            .assumptions
+            .retain(|a| !old_mod_nodes.contains(&a.node));
+        candidate.assumptions.extend(incoming.assumptions);
+
+        if let Some(slot) = candidate.program.modules.get_mut(mod_idx) {
+            slot.imports = resolved_imports.into_iter().collect();
+            slot.exports = exports;
+            slot.types = incoming.program.types;
+            slot.data = incoming.program.data;
+            slot.pous = incoming.program.pous;
+        }
+
+        // Full board static validation (catches duplicate decls, cycles, invalid references).
+        let val_opts = self.validate_options(ctx);
+        let val_project = build_validation_project(&candidate, &doc.libraries, &doc.packs);
+        let val_bag = validate_project(&val_project, catalog, &val_opts);
+        let all_diags = combine_diagnostics(
+            parsed.diagnostics,
+            Vec::new(),
+            val_bag.all(),
+            &BTreeSet::new(),
+        );
+        if val_bag.has_errors() {
+            doc.record_dirty_buffer(
+                view_key.clone(),
+                frontend.id(),
+                src.to_owned(),
+                all_diags.clone(),
+            );
+            return Err(SyncEditError::ValidationFailed {
+                view_key: Some(view_key),
+                diagnostics: all_diags,
+            });
+        }
+
+        let before_board = doc.board.clone();
+        let before_revision = doc.revision;
+        doc.board = candidate;
+        doc.revision = doc.revision.saturating_add(1);
+        doc.clear_dirty_buffer(&view_key);
+
+        let command = SyncCommand::ViewEdit {
+            view_key,
+            language: frontend.id(),
+            paradigm: frontend.paradigm(),
+            updated_pous: updated_pous.clone(),
+        };
+        let domain = command.domain();
+        let label = format!("Edit module `{}` ({})", existing_mod.name, frontend.id());
+        let tx_id = doc.undo_stack.allocate_id();
+        doc.undo_stack.push(BoardTransaction {
+            id: tx_id,
+            label,
+            domain,
+            command,
+            before_revision,
+            after_revision: doc.revision,
+            before_board,
+            after_board: doc.board.clone(),
+            diagnostics: all_diags.clone(),
+        });
+
+        Ok(SyncApplyReport {
+            revision: doc.revision,
+            transaction_id: tx_id,
+            domain,
+            diagnostics: all_diags,
+            updated_pous,
+        })
+    }
+
+    /// Adds a new empty embedded module (`[[boards.program.modules]]`) inside an undoable transaction.
+    pub fn add_module(
+        &self,
+        doc: &mut BoardDoc,
+        name: impl Into<String>,
+        origin_file: Option<String>,
+        ctx: &BoardContext,
+        catalog: &dyn ProfileCatalog,
+    ) -> Result<SyncApplyReport, SyncEditError> {
+        let name = name.into();
+        let mut next_num = doc.board.program.modules.len().saturating_add(1);
+        let mut mod_id = NodeId::new(format!("n_mod_{next_num:04}"));
+        while doc.board.program.modules.iter().any(|m| m.id == mod_id) {
+            next_num = next_num.saturating_add(1);
+            mod_id = NodeId::new(format!("n_mod_{next_num:04}"));
+        }
+        self.apply_command(
+            doc,
+            SyncCommand::AddModule {
+                id: mod_id,
+                name,
+                origin_file,
+            },
+            ctx,
+            catalog,
+        )
     }
 
     /// Applies any structured [`SyncCommand`] (I/O Tag Table, Data Table, POUs, Comments,
@@ -1036,6 +1298,28 @@ fn apply_command_to_candidate(
         SyncCommand::UpdateBoardLayout(layout) => {
             candidate.layout = layout.clone();
         }
+        SyncCommand::AddModule {
+            id,
+            name,
+            origin_file,
+        } => {
+            if let Some(path) = origin_file {
+                candidate
+                    .presentation
+                    .origin_files
+                    .insert(id.clone(), path.clone());
+            }
+            candidate.program.modules.push(ModuleDecl {
+                id: id.clone(),
+                name: name.clone(),
+                imports: vec!["std.iec.*".to_owned()],
+                exports: Vec::new(),
+                types: Vec::new(),
+                data: Vec::new(),
+                pous: Vec::new(),
+                span: dendri_span::Span::default(),
+            });
+        }
         SyncCommand::Batch { label: _, commands } => {
             for sub in commands {
                 apply_command_to_candidate(candidate, sub, pre_diags, orphaned_ids, updated_pous)?;
@@ -1081,6 +1365,97 @@ fn build_export_bundle(
 ) -> Result<BoardProgramBundle, Vec<Diagnostic>> {
     match scope {
         ExportScope::Board => Ok(BoardProgramBundle::from_board(board)),
+        ExportScope::Root => {
+            let mut module_nodes = BTreeSet::new();
+            for m in &board.program.modules {
+                collect_module_node_ids(m, &mut module_nodes);
+            }
+            let root_comments: Vec<Comment> = board
+                .comments
+                .iter()
+                .filter(|c| match &c.anchor {
+                    CommentAnchor::Node { id } => !module_nodes.contains(id),
+                    CommentAnchor::Project
+                    | CommentAnchor::Board { .. }
+                    | CommentAnchor::Component { .. }
+                    | CommentAnchor::Wire { .. } => true,
+                })
+                .cloned()
+                .collect();
+            let root_assumptions: Vec<Assumption> = board
+                .assumptions
+                .iter()
+                .filter(|a| !module_nodes.contains(&a.node))
+                .cloned()
+                .collect();
+            Ok(BoardProgramBundle {
+                program: board.program.clone(),
+                comments: root_comments,
+                assumptions: root_assumptions,
+                presentation: board.presentation.clone(),
+            })
+        }
+        ExportScope::Module(target) => {
+            let Some(module) = board
+                .program
+                .modules
+                .iter()
+                .find(|m| m.name == target || m.id.as_str() == target)
+            else {
+                return Err(vec![
+                    Diagnostic::new(
+                        ErrorCode::ErrUndeclaredSymbol,
+                        format!("module `{target}` not found on board `{}`", board.id),
+                    )
+                    .with_board_id(&board.id),
+                ]);
+            };
+
+            let mut mod_nodes = BTreeSet::new();
+            collect_module_node_ids(module, &mut mod_nodes);
+
+            let scoped_comments: Vec<Comment> = board
+                .comments
+                .iter()
+                .filter(|c| match &c.anchor {
+                    CommentAnchor::Node { id } => mod_nodes.contains(id),
+                    CommentAnchor::Project
+                    | CommentAnchor::Board { .. }
+                    | CommentAnchor::Component { .. }
+                    | CommentAnchor::Wire { .. } => false,
+                })
+                .cloned()
+                .map(|mut c| {
+                    if matches!(&c.anchor, CommentAnchor::Node { id } if *id == module.id) {
+                        c.anchor = CommentAnchor::Board {
+                            id: board.id.clone(),
+                        };
+                    }
+                    c
+                })
+                .collect();
+
+            let scoped_assumptions: Vec<Assumption> = board
+                .assumptions
+                .iter()
+                .filter(|a| mod_nodes.contains(&a.node))
+                .cloned()
+                .collect();
+
+            Ok(BoardProgramBundle {
+                program: BoardProgram {
+                    imports: module.imports.clone(),
+                    hardware: Vec::new(),
+                    types: module.types.clone(),
+                    data: module.data.clone(),
+                    modules: Vec::new(),
+                    pous: module.pous.clone(),
+                },
+                comments: scoped_comments,
+                assumptions: scoped_assumptions,
+                presentation: board.presentation.clone(),
+            })
+        }
         ExportScope::Pou(target) => {
             let found_pou = board
                 .program
@@ -1183,5 +1558,162 @@ fn collect_type_ref_names(ty: &TypeRef, out: &mut BTreeSet<String>) {
             out.insert(name.clone());
         }
         TypeRef::Array { elem, len: _ } => collect_type_ref_names(elem, out),
+    }
+}
+
+fn type_decl_id(td: &TypeDecl) -> &NodeId {
+    match td {
+        TypeDecl::Struct { id, .. }
+        | TypeDecl::Enum { id, .. }
+        | TypeDecl::Interface { id, .. }
+        | TypeDecl::Implements { id, .. }
+        | TypeDecl::Foreign { id, .. } => id,
+    }
+}
+
+fn collect_module_node_ids(m: &ModuleDecl, out: &mut BTreeSet<NodeId>) {
+    out.insert(m.id.clone());
+    for td in &m.types {
+        out.insert(type_decl_id(td).clone());
+    }
+    for d in &m.data {
+        out.insert(d.id.clone());
+    }
+    for p in &m.pous {
+        let mut topo = NodeTopology::default();
+        collect_pou_topology(p, None, &mut topo);
+        out.extend(topo.all_nodes);
+    }
+}
+
+fn prefix_id(id: &mut NodeId, prefix: &str) {
+    *id = NodeId::new(format!("{prefix}{}", id.as_str()));
+}
+
+fn prefix_stmts(stmts: &mut [Stmt], prefix: &str) {
+    for stmt in stmts {
+        prefix_id(&mut stmt.id, prefix);
+        match &mut stmt.kind {
+            StmtKind::If {
+                then_body,
+                elif_arms,
+                else_body,
+                ..
+            } => {
+                prefix_stmts(then_body, prefix);
+                for arm in elif_arms {
+                    prefix_stmts(&mut arm.body, prefix);
+                }
+                prefix_stmts(else_body, prefix);
+            }
+            StmtKind::Switch { cases, default, .. } => {
+                for c in cases {
+                    prefix_stmts(&mut c.body, prefix);
+                }
+                if let Some(d) = default {
+                    prefix_stmts(d, prefix);
+                }
+            }
+            StmtKind::For { body, .. } | StmtKind::While { body, .. } => {
+                prefix_stmts(body, prefix);
+            }
+            StmtKind::Assign { .. }
+            | StmtKind::Call { .. }
+            | StmtKind::MethodCall { .. }
+            | StmtKind::FbInvoke { .. }
+            | StmtKind::Break
+            | StmtKind::Continue
+            | StmtKind::Return { .. }
+            | StmtKind::Wait { .. }
+            | StmtKind::Foreign { .. } => {}
+        }
+    }
+}
+
+fn prefix_module_bundle_ids(bundle: &mut BoardProgramBundle, prefix: &str) {
+    for td in &mut bundle.program.types {
+        match td {
+            TypeDecl::Struct { id, .. }
+            | TypeDecl::Enum { id, .. }
+            | TypeDecl::Interface { id, .. }
+            | TypeDecl::Implements { id, .. }
+            | TypeDecl::Foreign { id, .. } => prefix_id(id, prefix),
+        }
+    }
+    for d in &mut bundle.program.data {
+        prefix_id(&mut d.id, prefix);
+    }
+    for p in &mut bundle.program.pous {
+        prefix_id(&mut p.id, prefix);
+        for l in &mut p.locals {
+            prefix_id(&mut l.id, prefix);
+        }
+        if let PouBody::Statements(stmts) = &mut p.body {
+            prefix_stmts(stmts, prefix);
+        }
+    }
+    for c in &mut bundle.comments {
+        c.id = format!("{prefix}{}", c.id);
+        if let CommentAnchor::Node { id } = &mut c.anchor {
+            prefix_id(id, prefix);
+        }
+    }
+    for a in &mut bundle.assumptions {
+        prefix_id(&mut a.node, prefix);
+    }
+}
+
+fn collect_module_exports(prog: &BoardProgram) -> Vec<String> {
+    let mut exports = Vec::new();
+    let mut push_unique = |name: &str| {
+        if !name.is_empty()
+            && !name.starts_with('_')
+            && !name.starts_with("import_")
+            && !name.starts_with("mpy_")
+            && !exports.iter().any(|e: &String| e == name)
+        {
+            exports.push(name.to_owned());
+        }
+    };
+    for td in &prog.types {
+        match td {
+            TypeDecl::Struct { name, .. }
+            | TypeDecl::Enum { name, .. }
+            | TypeDecl::Interface { name, .. } => push_unique(name),
+            TypeDecl::Foreign { name: Some(n), .. } => push_unique(n),
+            TypeDecl::Implements { .. } | TypeDecl::Foreign { name: None, .. } => {}
+        }
+    }
+    for d in &prog.data {
+        push_unique(&d.name);
+    }
+    for p in &prog.pous {
+        if !matches!(p.kind, dendri_ast::PouKind::Method { .. }) {
+            push_unique(&p.name);
+        }
+    }
+    exports
+}
+
+fn extract_local_import_target(raw: &str, siblings: &BTreeSet<String>) -> Option<String> {
+    let trimmed = raw.trim();
+    let candidate = if let Some(rest) = trimmed.strip_prefix("from ") {
+        rest.split_whitespace().next()?
+    } else {
+        let rest = trimmed.strip_prefix("import ")?;
+        rest.split_whitespace().next()?.trim_end_matches(',')
+    };
+    let clean = candidate.trim_start_matches('.');
+    if siblings.contains(clean) {
+        return Some(clean.to_owned());
+    }
+    let mut matches = siblings
+        .iter()
+        .filter(|s| s.rsplit('.').next() == Some(clean));
+    let first = matches.next()?;
+    if matches.next().is_none() {
+        Some(first.clone())
+    } else {
+        None
     }
 }

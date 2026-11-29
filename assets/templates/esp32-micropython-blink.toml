@@ -1,0 +1,115 @@
+[project]
+schema_version = "2.0"
+asl_version = "0.1.0"
+requires = ["asl-core@1"]
+name = "ESP32 MicroPython Button LED"
+author = "DendriForge"
+description = "Wave 2 MicroPython starter on ESP32 DevKitC v4 (3.3 V pull-up button + resistor-protected status LED)"
+
+[[boards]]
+id = "esp32"
+profile = "esp32-devkitc-v4"
+authoring_language = "micropython"
+execution = "cooperative"
+
+[boards.program]
+imports = ["std.iec.*", "std.mpy.machine", "std.mpy.time"]
+
+[[boards.program.hardware]]
+id = "mpy_hw_btn"
+label = "btn"
+pin = "GPIO4"
+kind = "digital_in"
+pull = "pull_up"
+
+[[boards.program.hardware]]
+id = "mpy_hw_led"
+label = "led"
+pin = "GPIO2"
+kind = "digital_out"
+
+[[boards.program.data]]
+id = "mpy_d_presses"
+name = "press_count"
+scope = "var"
+ty = { kind = "scalar", ty = { name = "dint" } }
+initial = "0"
+
+[[boards.program.pous]]
+id = "mpy_ob_start"
+name = "OB_STARTUP"
+kind = { pou_kind = "ob", ob = { type = "startup" } }
+body_kind = "statements"
+
+[[boards.program.pous.body]]
+kind = "call"
+id = "mpy_s0"
+callee = "DIGITAL_WRITE"
+args = [{ value = "led" }, { value = "false" }]
+
+[[boards.program.pous]]
+id = "mpy_ob_main"
+name = "OB_MAIN"
+kind = { pou_kind = "ob", ob = { type = "main" } }
+body_kind = "statements"
+
+[[boards.program.pous.body]]
+kind = "call"
+id = "mpy_s1"
+callee = "DIGITAL_WRITE"
+args = [{ value = "led" }, { value = "NOT DIGITAL_READ(btn)" }]
+
+[[boards.program.pous]]
+id = "mpy_ob_irq"
+name = "on_btn"
+kind = { pou_kind = "ob", ob = { type = "hw_int", pin_label = "btn", edge = "falling", priority = 1 } }
+body_kind = "statements"
+
+[[boards.program.pous.body]]
+kind = "assign"
+id = "mpy_i1"
+target = "press_count"
+value = "press_count + 1"
+
+[[components]]
+id = "pb_btn"
+profile = "maker-tactile-4pin"
+
+[[components]]
+id = "r_led"
+profile = "resistor"
+params = { r_ohm = "220" }
+
+[[components]]
+id = "led_status"
+profile = "led"
+
+[[wires]]
+id = "w_e1"
+from = "esp32.GPIO4"
+to = "pb_btn.1"
+signal = "digital"
+
+[[wires]]
+id = "w_e2"
+from = "pb_btn.2"
+to = "esp32.GND"
+signal = "ground"
+
+[[wires]]
+id = "w_e3"
+from = "esp32.GPIO2"
+to = "r_led.1"
+signal = "digital"
+
+[[wires]]
+id = "w_e4"
+from = "r_led.2"
+to = "led_status.A"
+signal = "digital"
+
+[[wires]]
+id = "w_e5"
+from = "led_status.K"
+to = "esp32.GND"
+signal = "ground"

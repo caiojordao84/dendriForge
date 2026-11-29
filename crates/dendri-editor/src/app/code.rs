@@ -5,8 +5,9 @@ use super::DendriEditorApp;
 use super::highlight;
 use crate::theme;
 use dendri_ast::{
-    AssumptionPolicy, BinaryOp, Board, CasePattern, Expr, ExprKind, ForeignFidelity, HardwareKind,
-    LValue, Literal, Pou, PouBody, Stmt, StmtKind, TypeDecl, UnaryOp,
+    AssumptionPolicy, AuthoringLanguage, BinaryOp, Board, CasePattern, Expr, ExprKind,
+    ForeignFidelity, HardwareKind, LValue, Literal, Pou, PouBody, Stmt, StmtKind, TypeDecl,
+    UnaryOp,
 };
 use dendri_frontend_core::{BoardContext, LanguageId};
 use dendri_lang_cpp::CppFrontend;
@@ -17,7 +18,7 @@ use dendri_lang_sfc::project_chart_to_statements;
 use dendri_lang_st::StFrontend;
 use dendri_project::{load_project_str, to_toml_string};
 use dendri_span::{Diagnostic, ErrorCode};
-use dendri_sync::{BoardDoc, DirtyViewBuffer, ExportScope, SyncEngine, ViewProjection};
+use dendri_sync::{BoardDoc, DirtyViewBuffer, ExportScope, ModuleEdit, SyncEngine, ViewProjection};
 use dendri_theme::{Color, ThemePalette};
 use dendri_validate::MemoryProfileCatalog;
 use egui::{Rect, Sense, Stroke, Vec2};
@@ -28,7 +29,7 @@ const MPY_VIEW: &str = "micropython";
 const RUST_VIEW: &str = "rust";
 const ASL_VIEW: &str = "asl";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Cpp,
     St,
@@ -132,6 +133,10 @@ pub(super) struct CodeStudio {
     bound_board_gen: u64,
     tab: Tab,
     panel: Inspector,
+    /// `None` edits the root entry file (`main.py` / `sketch.ino` / `main.rs`);
+    /// `Some(name)` edits a specific embedded `[[boards.program.modules]]` entry.
+    selected_module: Option<String>,
+    new_module_name: String,
     cpp_text: String,
     st_text: String,
     mpy_text: String,
@@ -159,6 +164,8 @@ impl CodeStudio {
             bound_board_gen: u64::MAX,
             tab: Tab::Cpp,
             panel: Inspector::Diagnostics,
+            selected_module: None,
+            new_module_name: String::new(),
             cpp_text: String::new(),
             st_text: String::new(),
             mpy_text: String::new(),
@@ -189,6 +196,7 @@ impl CodeStudio {
         {
             return;
         }
+        let switched_target = self.bound_epoch != epoch || self.bound_board_gen != board_gen;
         self.bound_epoch = epoch;
         self.bound_board_gen = board_gen;
         self.bound_generation = generation;
@@ -207,14 +215,29 @@ impl CodeStudio {
         let Some(project) = project else {
             self.project = None;
             self.doc = None;
+            self.selected_module = None;
             return;
         };
         let Some(board_id) = board_id else {
             self.project = Some(project);
             self.doc = None;
+            self.selected_module = None;
             return;
         };
         self.doc = BoardDoc::from_project(&project, board_id);
+        if switched_target {
+            self.selected_module = None;
+            if let Some(board) = self.doc.as_ref().map(|d| &d.board) {
+                self.tab = default_tab_for_board(board);
+            }
+        } else if let Some(ref sel) = self.selected_module
+            && self
+                .doc
+                .as_ref()
+                .is_none_or(|d| d.board.program.modules.iter().all(|m| &m.name != sel))
+        {
+            self.selected_module = None;
+        }
         self.project = Some(project);
     }
 
@@ -263,7 +286,11 @@ impl CodeStudio {
 
     fn select_tab(&mut self, tab: Tab) {
         self.tab = tab;
-        match tab {
+        self.reload_active_tab();
+    }
+
+    fn reload_active_tab(&mut self) {
+        match self.tab {
             Tab::Cpp => {
                 self.cpp_loaded = false;
                 self.load_cpp();
@@ -288,6 +315,89 @@ impl CodeStudio {
         }
     }
 
+    pub(super) fn select_module(&mut self, module: Option<String>) {
+        if self.selected_module == module {
+            return;
+        }
+        self.selected_module = module;
+        self.cursor = 0;
+        self.cpp_loaded = false;
+        self.st_loaded = false;
+        self.mpy_loaded = false;
+        self.rust_loaded = false;
+        self.reload_active_tab();
+    }
+
+    pub(super) fn add_module(&mut self, raw_name: &str) -> Result<(), String> {
+        let trimmed = raw_name.trim().replace('\\', "/");
+        if trimmed.is_empty() {
+            return Err("Enter a module name (e.g. control.pid)".to_owned());
+        }
+        let ext = match self.tab {
+            Tab::Micropython => "py",
+            Tab::Rust => "rs",
+            Tab::St | Tab::Ladder | Tab::Grafcet => "st",
+            Tab::Cpp | Tab::Asl => "cpp",
+        };
+        let stripped = trimmed
+            .strip_suffix(".py")
+            .or_else(|| trimmed.strip_suffix(".cpp"))
+            .or_else(|| trimmed.strip_suffix(".rs"))
+            .or_else(|| trimmed.strip_suffix(".st"))
+            .unwrap_or(&trimmed);
+        let mod_name = stripped
+            .trim_matches('/')
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(".");
+        if mod_name.is_empty() {
+            return Err("Invalid module name".to_owned());
+        }
+        let origin_file = format!("{}.{ext}", mod_name.replace('.', "/"));
+        let catalog = self.catalog.clone();
+        let outcome = if let Some(doc) = self.doc.as_mut() {
+            let ctx = context_for(&doc.board);
+            match SyncEngine::new().add_module(
+                doc,
+                mod_name.clone(),
+                Some(origin_file),
+                &ctx,
+                &catalog,
+            ) {
+                Ok(report) => Apply::Ok(messages(&report.diagnostics)),
+                Err(err) => Apply::Err(messages(err.diagnostics()), err.to_string()),
+            }
+        } else {
+            Apply::NoBoard
+        };
+        let res = self.finish_cpp(outcome);
+        if res.is_ok() {
+            self.new_module_name.clear();
+            self.select_module(Some(mod_name));
+        }
+        res
+    }
+
+    fn view_key_for(&self, base: &str) -> String {
+        match &self.selected_module {
+            Some(mod_name) => format!("{base}::{mod_name}"),
+            None => base.to_owned(),
+        }
+    }
+
+    fn scope_for(&self, tab: Tab) -> ExportScope<'_> {
+        if let Some(mod_name) = self.selected_module.as_deref() {
+            return ExportScope::Module(mod_name);
+        }
+        let has_modules = self.board().is_some_and(|b| !b.program.modules.is_empty());
+        if has_modules && matches!(tab, Tab::Cpp | Tab::Micropython | Tab::Rust) {
+            ExportScope::Root
+        } else {
+            ExportScope::Board
+        }
+    }
+
     pub(super) fn apply_editor(&mut self, src: &str) -> Result<(), String> {
         match self.tab {
             Tab::Cpp => self.apply_cpp(src),
@@ -304,10 +414,27 @@ impl CodeStudio {
         self.cpp_text = src.to_owned();
         self.cpp_loaded = true;
         let catalog = self.catalog.clone();
+        let view_key = self.view_key_for(CPP_VIEW);
+        let target_mod = self.selected_module.clone();
         let outcome = if let Some(doc) = self.doc.as_mut() {
             let ctx = context_for(&doc.board);
             let frontend = CppFrontend::new();
-            match SyncEngine::new().apply_view_edit(doc, CPP_VIEW, src, &frontend, &ctx, &catalog) {
+            let result = if let Some(mod_name) = target_mod.as_deref() {
+                SyncEngine::new().apply_module_edit(
+                    doc,
+                    ModuleEdit {
+                        view_key: &view_key,
+                        module_name: mod_name,
+                        source: src,
+                    },
+                    &frontend,
+                    &ctx,
+                    &catalog,
+                )
+            } else {
+                SyncEngine::new().apply_view_edit(doc, view_key, src, &frontend, &ctx, &catalog)
+            };
+            match result {
                 Ok(report) => Apply::Ok(messages(&report.diagnostics)),
                 Err(err) => Apply::Err(messages(err.diagnostics()), err.to_string()),
             }
@@ -322,10 +449,27 @@ impl CodeStudio {
         self.st_text = src.to_owned();
         self.st_loaded = true;
         let catalog = self.catalog.clone();
+        let view_key = self.view_key_for(ST_VIEW);
+        let target_mod = self.selected_module.clone();
         let outcome = if let Some(doc) = self.doc.as_mut() {
             let ctx = context_for(&doc.board);
             let frontend = StFrontend::new();
-            match SyncEngine::new().apply_view_edit(doc, ST_VIEW, src, &frontend, &ctx, &catalog) {
+            let result = if let Some(mod_name) = target_mod.as_deref() {
+                SyncEngine::new().apply_module_edit(
+                    doc,
+                    ModuleEdit {
+                        view_key: &view_key,
+                        module_name: mod_name,
+                        source: src,
+                    },
+                    &frontend,
+                    &ctx,
+                    &catalog,
+                )
+            } else {
+                SyncEngine::new().apply_view_edit(doc, view_key, src, &frontend, &ctx, &catalog)
+            };
+            match result {
                 Ok(report) => Apply::Ok(messages(&report.diagnostics)),
                 Err(err) => Apply::Err(messages(err.diagnostics()), err.to_string()),
             }
@@ -340,10 +484,27 @@ impl CodeStudio {
         self.mpy_text = src.to_owned();
         self.mpy_loaded = true;
         let catalog = self.catalog.clone();
+        let view_key = self.view_key_for(MPY_VIEW);
+        let target_mod = self.selected_module.clone();
         let outcome = if let Some(doc) = self.doc.as_mut() {
             let ctx = context_for(&doc.board);
             let frontend = MicropythonFrontend::new();
-            match SyncEngine::new().apply_view_edit(doc, MPY_VIEW, src, &frontend, &ctx, &catalog) {
+            let result = if let Some(mod_name) = target_mod.as_deref() {
+                SyncEngine::new().apply_module_edit(
+                    doc,
+                    ModuleEdit {
+                        view_key: &view_key,
+                        module_name: mod_name,
+                        source: src,
+                    },
+                    &frontend,
+                    &ctx,
+                    &catalog,
+                )
+            } else {
+                SyncEngine::new().apply_view_edit(doc, view_key, src, &frontend, &ctx, &catalog)
+            };
+            match result {
                 Ok(report) => Apply::Ok(messages(&report.diagnostics)),
                 Err(err) => Apply::Err(messages(err.diagnostics()), err.to_string()),
             }
@@ -358,11 +519,27 @@ impl CodeStudio {
         self.rust_text = src.to_owned();
         self.rust_loaded = true;
         let catalog = self.catalog.clone();
+        let view_key = self.view_key_for(RUST_VIEW);
+        let target_mod = self.selected_module.clone();
         let outcome = if let Some(doc) = self.doc.as_mut() {
             let ctx = context_for(&doc.board);
             let frontend = RustFrontend::new();
-            match SyncEngine::new().apply_view_edit(doc, RUST_VIEW, src, &frontend, &ctx, &catalog)
-            {
+            let result = if let Some(mod_name) = target_mod.as_deref() {
+                SyncEngine::new().apply_module_edit(
+                    doc,
+                    ModuleEdit {
+                        view_key: &view_key,
+                        module_name: mod_name,
+                        source: src,
+                    },
+                    &frontend,
+                    &ctx,
+                    &catalog,
+                )
+            } else {
+                SyncEngine::new().apply_view_edit(doc, view_key, src, &frontend, &ctx, &catalog)
+            };
+            match result {
                 Ok(report) => Apply::Ok(messages(&report.diagnostics)),
                 Err(err) => Apply::Err(messages(err.diagnostics()), err.to_string()),
             }
@@ -441,8 +618,46 @@ impl CodeStudio {
     }
 
     #[must_use]
-    pub(super) fn source_label(&self) -> &'static str {
-        self.tab.source_label()
+    pub(super) fn source_label(&self) -> String {
+        if let Some(mod_name) = self.selected_module.as_deref() {
+            let path = self
+                .board()
+                .and_then(|board| {
+                    board
+                        .program
+                        .modules
+                        .iter()
+                        .find(|m| m.name == mod_name)
+                        .map(|m| module_display_path(m, &board.presentation.origin_files, self.tab))
+                })
+                .unwrap_or_else(|| mod_name.to_owned());
+            return format!("{} · {path}", self.tab.label());
+        }
+        self.tab.source_label().to_owned()
+    }
+
+    #[must_use]
+    pub(super) fn module_files(&self) -> Vec<(Option<String>, String)> {
+        let Some(board) = self.board() else {
+            return Vec::new();
+        };
+        let root_label = root_display_path(board, self.tab);
+        let mut files = Vec::with_capacity(board.program.modules.len().saturating_add(1));
+        files.push((None, root_label));
+        let mut mod_entries: Vec<(String, String)> = board
+            .program
+            .modules
+            .iter()
+            .map(|m| {
+                let path = module_display_path(m, &board.presentation.origin_files, self.tab);
+                (m.name.clone(), path)
+            })
+            .collect();
+        mod_entries.sort_by(|a, b| a.1.cmp(&b.1));
+        for (name, path) in mod_entries {
+            files.push((Some(name), path));
+        }
+        files
     }
 
     pub(super) fn set_cursor(&mut self, index: usize) {
@@ -612,14 +827,10 @@ impl CodeStudio {
         };
         let ctx = context_for(&doc.board);
         let frontend = CppFrontend::new();
-        match SyncEngine::new().project_view_or_dirty(
-            doc,
-            CPP_VIEW,
-            ExportScope::Board,
-            &frontend,
-            &ctx,
-            false,
-        ) {
+        let view_key = self.view_key_for(CPP_VIEW);
+        let scope = self.scope_for(Tab::Cpp);
+        match SyncEngine::new().project_view_or_dirty(doc, &view_key, scope, &frontend, &ctx, false)
+        {
             Ok(ViewProjection::Dirty(buf)) => CppLoad::Ready {
                 text: buf.source,
                 diagnostics: messages(&buf.diagnostics),
@@ -641,14 +852,10 @@ impl CodeStudio {
         };
         let ctx = context_for(&doc.board);
         let frontend = StFrontend::new();
-        match SyncEngine::new().project_view_or_dirty(
-            doc,
-            ST_VIEW,
-            ExportScope::Board,
-            &frontend,
-            &ctx,
-            false,
-        ) {
+        let view_key = self.view_key_for(ST_VIEW);
+        let scope = self.scope_for(Tab::St);
+        match SyncEngine::new().project_view_or_dirty(doc, &view_key, scope, &frontend, &ctx, false)
+        {
             Ok(ViewProjection::Dirty(buf)) => CppLoad::Ready {
                 text: buf.source,
                 diagnostics: messages(&buf.diagnostics),
@@ -670,14 +877,10 @@ impl CodeStudio {
         };
         let ctx = context_for(&doc.board);
         let frontend = MicropythonFrontend::new();
-        match SyncEngine::new().project_view_or_dirty(
-            doc,
-            MPY_VIEW,
-            ExportScope::Board,
-            &frontend,
-            &ctx,
-            false,
-        ) {
+        let view_key = self.view_key_for(MPY_VIEW);
+        let scope = self.scope_for(Tab::Micropython);
+        match SyncEngine::new().project_view_or_dirty(doc, &view_key, scope, &frontend, &ctx, false)
+        {
             Ok(ViewProjection::Dirty(buf)) => CppLoad::Ready {
                 text: buf.source,
                 diagnostics: messages(&buf.diagnostics),
@@ -699,14 +902,10 @@ impl CodeStudio {
         };
         let ctx = context_for(&doc.board);
         let frontend = RustFrontend::new();
-        match SyncEngine::new().project_view_or_dirty(
-            doc,
-            RUST_VIEW,
-            ExportScope::Board,
-            &frontend,
-            &ctx,
-            false,
-        ) {
+        let view_key = self.view_key_for(RUST_VIEW);
+        let scope = self.scope_for(Tab::Rust);
+        match SyncEngine::new().project_view_or_dirty(doc, &view_key, scope, &frontend, &ctx, false)
+        {
             Ok(ViewProjection::Dirty(buf)) => CppLoad::Ready {
                 text: buf.source,
                 diagnostics: messages(&buf.diagnostics),
@@ -820,9 +1019,19 @@ impl DendriEditorApp {
         let tab_h = 29.0;
         let inspector_h = (full.height() * 0.28).clamp(96.0, 148.0);
         let middle_h = (full.height() - tab_h - inspector_h).max(100.0);
-        let sidebar_w = (full.width() * 0.24)
-            .clamp(132.0, 176.0)
-            .min(full.width() * 0.4);
+        let has_modules = self
+            .code
+            .board()
+            .is_some_and(|b| !b.program.modules.is_empty());
+        let sidebar_w = if has_modules {
+            (full.width() * 0.26)
+                .clamp(160.0, 224.0)
+                .min(full.width() * 0.4)
+        } else {
+            (full.width() * 0.24)
+                .clamp(132.0, 176.0)
+                .min(full.width() * 0.4)
+        };
 
         let tab_rect = Rect::from_min_size(full.min, Vec2::new(full.width(), tab_h));
         let outline_rect = Rect::from_min_size(
@@ -906,28 +1115,91 @@ impl DendriEditorApp {
         );
     }
 
-    fn code_outline(&self, ui: &mut egui::Ui, rect: Rect, colors: &ThemePalette, outline: Color) {
+    fn code_outline(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: Rect,
+        colors: &ThemePalette,
+        outline: Color,
+    ) {
+        let files = self.code.module_files();
+        let active_mod = self.code.selected_module.clone();
+        let symbols = self.code.symbol_rows();
+        let has_board = self.code.has_board();
+        let mut clicked_module: Option<Option<String>> = None;
+        let mut add_requested = false;
+
         theme::clipped_pane(ui, rect, colors.bg_main, egui::Margin::same(8), |ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
-            ui.label(
-                egui::RichText::new("Symbol outline")
-                    .size(11.0)
-                    .strong()
-                    .color(theme::to_color32(colors.text_muted)),
-            );
             egui::ScrollArea::vertical()
                 .id_salt("code_symbol_outline")
                 .max_height(ui.available_height().max(32.0))
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 3.0;
-                    for row in self.code.symbol_rows() {
-                        let color = symbol_color(&row, colors);
+                    if files.len() > 1 {
+                        ui.label(
+                            egui::RichText::new("Project files")
+                                .size(11.0)
+                                .strong()
+                                .color(theme::to_color32(colors.text_muted)),
+                        );
+                        for (mod_key, display_path) in &files {
+                            let is_selected = active_mod == *mod_key;
+                            if theme::selectable_row(
+                                ui,
+                                display_path,
+                                is_selected,
+                                true,
+                                colors.bg_main,
+                                colors,
+                            )
+                            .clicked()
+                            {
+                                clicked_module = Some(mod_key.clone());
+                            }
+                        }
+                        ui.add_space(6.0);
+                    }
+
+                    ui.label(
+                        egui::RichText::new("Symbol outline")
+                            .size(11.0)
+                            .strong()
+                            .color(theme::to_color32(colors.text_muted)),
+                    );
+                    for row in &symbols {
+                        let color = symbol_color(row, colors);
                         ui.label(
                             egui::RichText::new(row)
                                 .size(11.5)
                                 .family(egui::FontFamily::Monospace)
                                 .color(theme::to_color32(color)),
                         );
+                    }
+
+                    if has_board {
+                        ui.add_space(8.0);
+                        let mod_lbl = ui.label(
+                            egui::RichText::new("New module")
+                                .size(10.5)
+                                .strong()
+                                .color(theme::to_color32(colors.text_muted)),
+                        );
+                        let mut draft = std::mem::take(&mut self.code.new_module_name);
+                        let out = egui::TextEdit::singleline(&mut draft)
+                            .id(ui.make_persistent_id("code_new_module_name"))
+                            .font(egui::TextStyle::Monospace)
+                            .desired_width((rect.width() - 24.0).max(60.0))
+                            .hint_text("control.pid")
+                            .show(ui);
+                        let resp = egui::Response::clone(&out.response).labelled_by(mod_lbl.id);
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            add_requested = true;
+                        }
+                        self.code.new_module_name = draft;
+                        if theme::toolbar_button(ui, "Add module", false, colors).clicked() {
+                            add_requested = true;
+                        }
                     }
                 });
         });
@@ -936,6 +1208,14 @@ impl DendriEditorApp {
             rect.y_range(),
             Stroke::new(1.0, theme::to_color32(outline)),
         );
+
+        if let Some(target) = clicked_module {
+            self.code.select_module(target);
+        }
+        if add_requested {
+            let draft = self.code.new_module_name.clone();
+            let _ = self.code.add_module(&draft);
+        }
     }
 
     fn code_editor(&mut self, ui: &mut egui::Ui, rect: Rect, colors: &ThemePalette) {
@@ -992,42 +1272,26 @@ impl DendriEditorApp {
 
         theme::clipped_pane(ui, buf_rect, colors.bg_surface, egui::Margin::ZERO, |ui| {
             let mut buffer = self.code.editor_text();
-            let line_count = buffer.lines().count().max(1);
-            let gutter_text: String = (1..=line_count)
-                .map(|n| format!("{n:>3}"))
-                .collect::<Vec<_>>()
-                .join("\n");
+            let line_count = buffer.split('\n').count().max(1);
+            let digits = line_count.to_string().len().max(2);
+            let gutter_w = ((digits as f32) * 9.0 + 18.0).max(42.0);
             let palette = *colors;
-            let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap: f32| {
-                let job = highlight::highlight_with_palette(text.as_str(), wrap, &palette);
+            let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, _wrap: f32| {
+                // Disable soft-wrap inside `ScrollArea::both` so long lines scroll
+                // horizontally and every source line maps cleanly 1:1 with the gutter.
+                let job = highlight::highlight_with_palette(text.as_str(), f32::INFINITY, &palette);
                 ui.painter().layout_job(job)
             };
             let scroll_h = buf_rect.height().max(40.0);
-            let gutter_w = 38.0;
             let edit_w = (buf_rect.width() - gutter_w - 16.0).max(80.0);
-            egui::ScrollArea::both()
+            let active_line = usize::try_from(line).unwrap_or(1);
+            let scroll_out = egui::ScrollArea::both()
                 .id_salt("code_buffer_scroll")
                 .max_height(scroll_h)
                 .show(ui, |ui| {
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
-                        let gutter_res = egui::Frame::NONE
-                            .fill(theme::to_color32(colors.bg_main))
-                            .inner_margin(egui::Margin::symmetric(8, 6))
-                            .show(ui, |ui| {
-                                ui.set_min_width(gutter_w - 16.0);
-                                ui.label(
-                                    egui::RichText::new(gutter_text)
-                                        .size(12.0)
-                                        .family(egui::FontFamily::Monospace)
-                                        .color(theme::to_color32(colors.text_muted)),
-                                );
-                            });
-                        ui.painter().vline(
-                            gutter_res.response.rect.right() - 0.5,
-                            buf_rect.y_range(),
-                            Stroke::new(1.0, theme::to_color32(subtle)),
-                        );
+                        let _ = ui.allocate_exact_size(Vec2::new(gutter_w, 0.0), Sense::hover());
                         egui::Frame::NONE
                             .inner_margin(egui::Margin::symmetric(8, 6))
                             .show(ui, |ui| {
@@ -1047,9 +1311,47 @@ impl DendriEditorApp {
                                 if self.code.tab.editable() && response.changed() {
                                     let _ = self.code.apply_editor(&buffer);
                                 }
-                            });
-                    });
+                                (output.galley, output.galley_pos)
+                            })
+                            .inner
+                    })
+                    .inner
                 });
+
+            let (galley, galley_pos) = scroll_out.inner;
+            let viewport = scroll_out.inner_rect;
+            let gutter_rect = Rect::from_min_max(
+                viewport.min,
+                egui::pos2(
+                    (viewport.left() + gutter_w).min(viewport.right()),
+                    viewport.bottom(),
+                ),
+            );
+            let gutter_painter = ui.painter_at(gutter_rect);
+            gutter_painter.rect_filled(gutter_rect, 0.0, theme::to_color32(colors.bg_main));
+            gutter_painter.vline(
+                gutter_rect.right() - 0.5,
+                gutter_rect.y_range(),
+                Stroke::new(1.0, theme::to_color32(subtle)),
+            );
+            let gutter_font = egui::FontId::monospace(highlight::EDITOR_FONT_SIZE);
+            for (line_num, center_y) in gutter_line_anchors(&galley, galley_pos.y) {
+                if center_y < gutter_rect.top() - 32.0 || center_y > gutter_rect.bottom() + 32.0 {
+                    continue;
+                }
+                let color = if line_num == active_line {
+                    colors.text_heading
+                } else {
+                    colors.text_muted
+                };
+                gutter_painter.text(
+                    egui::pos2(gutter_rect.right() - 8.0, center_y),
+                    egui::Align2::RIGHT_CENTER,
+                    line_num.to_string(),
+                    gutter_font.clone(),
+                    theme::to_color32(color),
+                );
+            }
         });
     }
 
@@ -1117,6 +1419,85 @@ impl DendriEditorApp {
             },
         );
     }
+}
+
+/// Compute `(1-based logical line number, vertical center Y)` pairs directly from the
+/// laid-out `egui::Galley` rows of the code `TextEdit`.
+///
+/// Anchoring every gutter number to the exact visual row geometry guarantees zero
+/// vertical drift regardless of font size, zoom factor, blank lines, trailing newlines,
+/// or soft-wrapped continuation rows.
+fn gutter_line_anchors(galley: &egui::Galley, galley_pos_y: f32) -> Vec<(usize, f32)> {
+    let mut anchors = Vec::with_capacity(galley.rows.len());
+    let mut line_num: usize = 1;
+    let mut starts_logical_line = true;
+    for row in &galley.rows {
+        if starts_logical_line {
+            anchors.push((line_num, galley_pos_y + row.rect().center().y));
+            line_num = line_num.saturating_add(1);
+        }
+        starts_logical_line = row.ends_with_newline;
+    }
+    anchors
+}
+
+fn default_tab_for_board(board: &Board) -> Tab {
+    match board.authoring_language {
+        AuthoringLanguage::Asl => Tab::Asl,
+        AuthoringLanguage::Cpp => Tab::Cpp,
+        AuthoringLanguage::St | AuthoringLanguage::Ladder | AuthoringLanguage::Sfc => Tab::St,
+        AuthoringLanguage::Micropython => Tab::Micropython,
+        AuthoringLanguage::Rust => Tab::Rust,
+    }
+}
+
+fn root_display_path(board: &Board, tab: Tab) -> String {
+    for pou in &board.program.pous {
+        if let Some(p) = board.presentation.origin_files.get(&pou.id)
+            && !p.is_empty()
+        {
+            return p.clone();
+        }
+    }
+    for td in &board.program.types {
+        let id = match td {
+            TypeDecl::Struct { id, .. }
+            | TypeDecl::Enum { id, .. }
+            | TypeDecl::Interface { id, .. }
+            | TypeDecl::Implements { id, .. }
+            | TypeDecl::Foreign { id, .. } => id,
+        };
+        if let Some(p) = board.presentation.origin_files.get(id)
+            && !p.is_empty()
+        {
+            return p.clone();
+        }
+    }
+    match tab {
+        Tab::Micropython => "main.py".to_owned(),
+        Tab::Rust => "src/main.rs".to_owned(),
+        Tab::St | Tab::Ladder | Tab::Grafcet => "program.st".to_owned(),
+        Tab::Cpp | Tab::Asl => "sketch.ino".to_owned(),
+    }
+}
+
+fn module_display_path(
+    module: &dendri_ast::ModuleDecl,
+    origin_files: &std::collections::BTreeMap<dendri_ast::NodeId, String>,
+    tab: Tab,
+) -> String {
+    if let Some(path) = origin_files.get(&module.id)
+        && !path.is_empty()
+    {
+        return path.clone();
+    }
+    let ext = match tab {
+        Tab::Micropython => "py",
+        Tab::Rust => "rs",
+        Tab::St | Tab::Ladder | Tab::Grafcet => "st",
+        Tab::Cpp | Tab::Asl => "cpp",
+    };
+    format!("{}.{ext}", module.name.replace('.', "/"))
 }
 
 fn symbol_color(row: &str, colors: &ThemePalette) -> Color {
@@ -1986,5 +2367,153 @@ END_NETWORK
                 }),
             Some(2)
         );
+    }
+
+    #[test]
+    fn gutter_line_anchors_align_with_galley_rows_including_blank_and_wrapped_lines() {
+        let palette = ThemePalette::DARK;
+        let ctx = egui::Context::default();
+        let sample = "#include <Arduino.h>\n\n// Comment\nconst uint8_t pinoLED = 13;\n\nvoid setup() {\n  pinMode(pinoLED, OUTPUT);\n}\n\nvoid loop() {\n  digitalWrite(pinoLED, HIGH);\n  delay(1000);\n  digitalWrite(pinoLED, LOW);\n  delay(1000);\n}\n";
+
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            // Unwrapped layout: every newline-delimited logical line (including the
+            // trailing empty line after the final `\n`) maps 1:1 to a galley row.
+            let job = highlight::highlight_with_palette(sample, f32::INFINITY, &palette);
+            let galley = ui.painter().layout_job(job);
+            let expected_lines = sample.split('\n').count();
+            let origin_y = 42.5_f32;
+            let anchors = gutter_line_anchors(&galley, origin_y);
+            assert_eq!(anchors.len(), expected_lines);
+            assert_eq!(galley.rows.len(), expected_lines);
+            for ((idx, &(line_num, center_y)), row) in
+                anchors.iter().enumerate().zip(galley.rows.iter())
+            {
+                assert_eq!(line_num, idx + 1);
+                let expected_y = origin_y + row.rect().center().y;
+                assert!(
+                    (center_y - expected_y).abs() < 1e-4,
+                    "line {line_num} drifted: got {center_y}, expected {expected_y}"
+                );
+            }
+
+            // Soft-wrapped layout: continuation rows must NOT advance the line number.
+            let wrapped_sample = "short\na very long identifier_line_that_definitely_wraps_across_multiple_visual_rows_here\nlast";
+            let wrapped_job = highlight::highlight_with_palette(wrapped_sample, 120.0, &palette);
+            let wrapped_galley = ui.painter().layout_job(wrapped_job);
+            assert!(
+                wrapped_galley.rows.len() > 3,
+                "expected soft-wrapping to produce >3 visual rows, got {}",
+                wrapped_galley.rows.len()
+            );
+            let wrapped_anchors = gutter_line_anchors(&wrapped_galley, 0.0);
+            assert_eq!(wrapped_anchors.len(), 3);
+            assert_eq!(wrapped_anchors.first().map(|a| a.0), Some(1));
+            assert_eq!(wrapped_anchors.get(1).map(|a| a.0), Some(2));
+            assert_eq!(wrapped_anchors.get(2).map(|a| a.0), Some(3));
+            let last_row_y = wrapped_galley
+                .rows
+                .last()
+                .map(|r| r.rect().center().y)
+                .expect("last row");
+            let last_anchor_y = wrapped_anchors.last().map(|a| a.1).expect("last anchor");
+            assert!((last_anchor_y - last_row_y).abs() < 1e-4);
+
+            // Empty buffer still produces a single line-1 anchor.
+            let empty_job = highlight::highlight_with_palette("", f32::INFINITY, &palette);
+            let empty_galley = ui.painter().layout_job(empty_job);
+            let empty_anchors = gutter_line_anchors(&empty_galley, 10.0);
+            assert_eq!(empty_anchors.len(), 1);
+            assert_eq!(empty_anchors.first().map(|a| a.0), Some(1));
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn modular_project_files_switch_edit_and_add_module_in_codestudio() {
+        let ctx = BoardContext::raspberry_pi_pico("pico");
+        let files: Vec<(&str, &str)> = vec![
+            ("config.py", "# Tank config\nMIN_LEVEL = 20\n"),
+            ("control/__init__.py", ""),
+            (
+                "control/hyst.py",
+                "def should_open(lvl: int) -> bool:\n    return lvl <= MIN_LEVEL\n",
+            ),
+            (
+                "main.py",
+                "from machine import Pin\nfrom config import MIN_LEVEL\nfrom control.hyst import should_open\n\nvalve = Pin(15, Pin.OUT)\n\ndef loop() -> None:\n    valve.value(should_open(15))\n",
+            ),
+        ];
+        let parsed =
+            dendri_lang_micropython::parse_multi_file_project(&files, &ctx).expect("parse mod");
+        let project = dendri_ast::Project {
+            meta: dendri_ast::ProjectMeta {
+                schema_version: "2.0".to_owned(),
+                asl_version: "0.1.0".to_owned(),
+                requires: vec!["asl-core@1".to_owned()],
+                name: "ModularTank".to_owned(),
+                author: String::new(),
+                description: String::new(),
+            },
+            libraries: Vec::new(),
+            packs: Vec::new(),
+            comments: Vec::new(),
+            boards: vec![Board {
+                id: "pico".to_owned(),
+                profile: "raspberry-pi-pico".to_owned(),
+                authoring_language: AuthoringLanguage::Micropython,
+                execution: dendri_ast::ExecutionKind::Cooperative,
+                scan_period_us: None,
+                layout: dendri_ast::BoardLayout::default(),
+                program: parsed.value.program,
+                comments: parsed.value.comments,
+                assumptions: parsed.value.assumptions,
+                presentation: parsed.value.presentation,
+                span: dendri_span::Span::default(),
+            }],
+            components: Vec::new(),
+            wires: Vec::new(),
+        };
+
+        let mut app = DendriEditorApp::with_preferences(Preferences::default(), None, false);
+        app.session.install_project(project);
+        app.sync_code();
+
+        // Automatically switches to MicroPython tab for a MicroPython board!
+        assert_eq!(app.code.tab, Tab::Micropython);
+        let file_list = app.code.module_files();
+        assert_eq!(file_list.len(), 3);
+        assert_eq!(file_list.first().map(|(_, p)| p.as_str()), Some("main.py"));
+        assert!(file_list.iter().any(|(_, p)| p == "config.py"));
+        assert!(file_list.iter().any(|(_, p)| p == "control/hyst.py"));
+
+        // Switch to `config.py`, verify scoped source, and edit MIN_LEVEL from 20 -> 35!
+        app.code.select_module(Some("config".to_owned()));
+        assert_eq!(app.code.source_label(), "MicroPython · config.py");
+        assert!(app.code.editor_text().contains("MIN_LEVEL"));
+        app.code
+            .apply_editor("# Tank config\nMIN_LEVEL = 35\n")
+            .expect("edit config.py module");
+        app.publish_code();
+
+        // Confirm edit persisted into `config` module without touching `main.py` or `control.hyst`
+        let updated_board = app
+            .session
+            .project()
+            .and_then(|p| p.boards.first())
+            .expect("board");
+        assert_eq!(updated_board.program.modules.len(), 2);
+        app.code.select_module(None);
+        assert!(app.code.editor_text().contains("valve = Pin(15, Pin.OUT)"));
+
+        // Add a brand-new module directly from CodeStudio
+        app.code.add_module("sensors.temp").expect("add module");
+        app.publish_code();
+        let after_add = app
+            .session
+            .project()
+            .and_then(|p| p.boards.first())
+            .expect("board");
+        assert_eq!(after_add.program.modules.len(), 3);
+        assert_eq!(app.code.source_label(), "MicroPython · sensors/temp.py");
     }
 }

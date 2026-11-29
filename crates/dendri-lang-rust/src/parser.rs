@@ -146,7 +146,7 @@ impl<'a> RustParser<'a> {
     }
 
     fn fresh_id(&mut self) -> NodeId {
-        let id = NodeId::new(format!("n_{:04}", self.next_id));
+        let id = NodeId::new(format!("rs_{:04}", self.next_id));
         self.next_id = self.next_id.saturating_add(1);
         id
     }
@@ -1305,7 +1305,7 @@ impl<'a> RustParser<'a> {
                 .collect();
             for (counter, sp) in loop_counters {
                 if declared.insert(counter.clone()) {
-                    let id = NodeId::new(format!("n_{next_id:04}"));
+                    let id = NodeId::new(format!("rs_{next_id:04}"));
                     next_id = next_id.saturating_add(1);
                     pou.locals.push(DataDecl {
                         id,

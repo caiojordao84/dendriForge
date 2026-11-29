@@ -14,8 +14,10 @@ mod emitter;
 mod lexer;
 mod matrix;
 mod parser;
+mod project;
 
 pub use matrix::feature_matrix_entries;
+pub use project::{emit_multi_file_project, parse_multi_file_project};
 
 use dendri_frontend_core::{
     BoardContext, BoardProgramBundle, CommentPlacement, FrontendOutput, FrontendResult,

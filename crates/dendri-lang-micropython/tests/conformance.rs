@@ -921,3 +921,272 @@ fn mpy_negative_fixtures_cover_all_error_codes() {
     assert_eq!(entries.len(), 10);
     let _ = BTreeMap::<String, usize>::new();
 }
+
+#[test]
+fn mpy_modular_multi_file_asl_and_driver_projects() {
+    use dendri_lang_micropython::{emit_multi_file_project, parse_multi_file_project};
+
+    // 1. Pure-ASL modular MicroPython project: zero Foreign, strict validation, real dendri-vm execution!
+    let pico_ctx = BoardContext::raspberry_pi_pico("pico_mod");
+    let asl_files: Vec<(&str, &str)> = vec![
+        (
+            "config.py",
+            "# Central thresholds\nMIN_LEVEL = 20\nHYSTERESIS = 5\n",
+        ),
+        ("control/__init__.py", ""),
+        (
+            "control/hysteresis.py",
+            "\
+def should_open(is_open: bool, level: int, setpoint: int) -> bool:
+    if not is_open:
+        return level <= MIN_LEVEL
+    return level < setpoint - HYSTERESIS
+",
+        ),
+        (
+            "main.py",
+            "\
+from machine import Pin
+from config import MIN_LEVEL, HYSTERESIS
+from control.hysteresis import should_open
+
+valve_pin = Pin(15, Pin.OUT)
+valve_open: bool = False
+cur_level: int = 15
+target_level: int = 80
+
+def loop() -> None:
+    global valve_open
+    valve_open = should_open(valve_open, cur_level, target_level)
+    valve_pin.value(valve_open)
+",
+        ),
+    ];
+
+    let parsed_asl =
+        parse_multi_file_project(&asl_files, &pico_ctx).expect("parse pure-ASL modular project");
+    assert_eq!(parsed_asl.value.program.modules.len(), 2);
+    assert!(
+        parsed_asl
+            .value
+            .program
+            .modules
+            .iter()
+            .any(|m| m.name == "config")
+    );
+    assert!(
+        parsed_asl
+            .value
+            .program
+            .modules
+            .iter()
+            .any(|m| m.name == "control.hysteresis")
+    );
+    assert!(
+        parsed_asl
+            .value
+            .program
+            .types
+            .iter()
+            .all(|t| !matches!(t, dendri_ast::TypeDecl::Foreign { .. })),
+        "pure-ASL modular root should have zero Foreign decls"
+    );
+
+    let project = wrap_in_project(
+        "pico_mod",
+        "raspberry-pi-pico",
+        &parsed_asl.value,
+        vec!["asl-core@1".to_owned()],
+    );
+    let catalog = MemoryProfileCatalog::builtin_reference();
+    let vdiag = validate_project(&project, &catalog, &ValidateOptions::default());
+    assert!(
+        !vdiag.has_errors(),
+        "pure-ASL modular project must validate with 0 errors: {:?}",
+        vdiag
+    );
+
+    // Execute the modular project directly on `dendri-vm`!
+    let mut vm = BoardVm::new(&project.boards[0], VmConfig::default()).expect("compile VM");
+    let mut io = MemoryBoardIo::default();
+    vm.boot(&mut io).expect("boot modular VM");
+    let _ = vm
+        .step_cooperative(1_000, &mut io)
+        .expect("run modular scan");
+    assert_eq!(
+        io.digital_outputs.get("GP15"),
+        Some(&true),
+        "level=15 <= MIN_LEVEL=20 must open GP15 valve via imported module"
+    );
+
+    // Emit back into a multi-file directory layout (including package `__init__.py`)
+    let emitted =
+        emit_multi_file_project(&parsed_asl.value, &pico_ctx).expect("emit multi-file project");
+    assert!(emitted.value.contains_key("main.py"));
+    assert!(emitted.value.contains_key("config.py"));
+    assert!(emitted.value.contains_key("control/hysteresis.py"));
+    assert!(emitted.value.contains_key("control/__init__.py"));
+
+    // 2. Real-world dynamic modular MicroPython project (package tree with drivers, I2C,
+    //    concrete base classes, parameterized `__init__`, dict factory, and `while True:` loop).
+    let dynamic_files: Vec<(&str, &str)> = vec![
+        ("actuators/__init__.py", ""),
+        ("control/__init__.py", ""),
+        ("drivers/__init__.py", ""),
+        (
+            "config.py",
+            "\
+# Central config
+TANK_HEIGHT = 300
+MIN_LEVEL = 20
+I2C_ID, I2C_SDA, I2C_SCL, I2C_FREQ = 0, 0, 1, 400000
+SERVO_PIN = 15
+",
+        ),
+        (
+            "actuators/base.py",
+            "\
+class Valve:
+    \"\"\"Contract: set_open(bool), is_open.\"\"\"
+    is_open = False
+    def set_open(self, opened):
+        raise NotImplementedError
+    def toggle(self):
+        self.set_open(not self.is_open)
+",
+        ),
+        (
+            "actuators/servo_valve.py",
+            "\
+from machine import Pin, PWM
+from actuators.base import Valve
+
+class ServoValve(Valve):
+    def __init__(self, pin):
+        self._pwm = PWM(Pin(pin))
+        self.is_open = False
+
+    def set_open(self, opened):
+        self.is_open = bool(opened)
+        self._pwm.duty_u16(7864 if opened else 1966)
+",
+        ),
+        (
+            "control/level_controller.py",
+            "\
+class LevelController:
+    def __init__(self, min_level):
+        self.min_level = min_level
+
+    def valve_command(self, valve_open, level, setpoint):
+        if not valve_open:
+            return True if level <= self.min_level else False
+        return False if level >= setpoint else True
+",
+        ),
+        (
+            "drivers/lcd_api.py",
+            "\
+import time
+class LcdApi:
+    LCD_CLR = 0x01
+    def __init__(self, rows, cols):
+        self.rows = rows
+        self.cols = cols
+    def putstr(self, text):
+        for ch in text:
+            pass
+",
+        ),
+        (
+            "drivers/pico_i2c_lcd.py",
+            "\
+from lcd_api import LcdApi
+from machine import I2C
+from time import sleep_ms
+
+DEFAULT_I2C_ADDR = 0x27
+
+class I2cLcd(LcdApi):
+    def __init__(self, i2c, addr, rows, cols):
+        self.i2c = i2c
+        self.i2c.writeto(addr, bytearray([0]))
+        sleep_ms(20)
+        LcdApi.__init__(self, rows, cols)
+",
+        ),
+        (
+            "board.py",
+            "\
+import config as c
+from actuators.servo_valve import ServoValve
+
+def build():
+    return {
+        \"valve\": ServoValve(c.SERVO_PIN),
+    }
+",
+        ),
+        (
+            "main.py",
+            "\
+import utime
+import config as c
+import board
+from control.level_controller import LevelController
+
+hw = board.build()
+valve = hw[\"valve\"]
+ctrl = LevelController(c.MIN_LEVEL)
+valve.set_open(False)
+
+while True:
+    valve.set_open(ctrl.valve_command(valve.is_open, 15, 80))
+    utime.sleep_ms(500)
+",
+        ),
+    ];
+
+    let parsed_dyn =
+        parse_multi_file_project(&dynamic_files, &pico_ctx).expect("parse dynamic modular project");
+    assert_eq!(parsed_dyn.value.program.modules.len(), 7);
+    // Sibling import `from lcd_api import LcdApi` inside `drivers/pico_i2c_lcd.py`
+    // must resolve to `project.drivers.lcd_api`!
+    let pico_lcd = parsed_dyn
+        .value
+        .program
+        .modules
+        .iter()
+        .find(|m| m.name == "drivers.pico_i2c_lcd")
+        .expect("drivers.pico_i2c_lcd module");
+    assert!(
+        pico_lcd
+            .imports
+            .contains(&"project.drivers.lcd_api".to_owned()),
+        "expected sibling import resolution, got: {:?}",
+        pico_lcd.imports
+    );
+
+    let dyn_project = wrap_in_project(
+        "pico_mod",
+        "raspberry-pi-pico",
+        &parsed_dyn.value,
+        vec!["asl-core@1".to_owned()],
+    );
+    let dyn_vdiag = validate_project(&dyn_project, &catalog, &ValidateOptions::default());
+    assert!(
+        !dyn_vdiag.has_errors(),
+        "dynamic modular project must validate with 0 errors: {:?}",
+        dyn_vdiag
+    );
+
+    let emitted_dyn =
+        emit_multi_file_project(&parsed_dyn.value, &pico_ctx).expect("emit dynamic project");
+    assert!(emitted_dyn.value["main.py"].contains("while True:"));
+    assert!(emitted_dyn.value["main.py"].contains("import config as c"));
+    assert!(emitted_dyn.value["config.py"].contains("I2C_FREQ"));
+    assert!(emitted_dyn.value["drivers/pico_i2c_lcd.py"].contains("from lcd_api import LcdApi"));
+    assert!(emitted_dyn.value["drivers/pico_i2c_lcd.py"].contains("class I2cLcd(LcdApi):"));
+    assert!(emitted_dyn.value.contains_key("actuators/__init__.py"));
+    assert!(emitted_dyn.value.contains_key("drivers/__init__.py"));
+}
