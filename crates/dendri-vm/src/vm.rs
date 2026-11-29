@@ -329,6 +329,38 @@ impl BoardVm {
                     );
                 }
                 self.globals.insert(d.name.clone(), coerced);
+            } else if let TypeRef::Fb {
+                fb_kind: FbKind::User { fb_name },
+            } = &d.ty
+                && let Some(&fb_idx) = self.compiled.pou_by_name.get(fb_name)
+                && let Some(fb_pou) = self.compiled.pous.get(fb_idx).cloned()
+            {
+                // Evaluate default field initializers declared inside the user Function Block.
+                let mut evaluated_fields = BTreeMap::new();
+                for local in &fb_pou.locals {
+                    if let Some(init_expr) = &local.initial {
+                        let raw_val = self.eval_expr(init_expr, io, 0)?;
+                        let (coerced, duty_clamped) = raw_val.coerce_to_type(&local.ty)?;
+                        if duty_clamped {
+                            self.record_diag(
+                                ErrorCode::WarnDutyClamped,
+                                format!(
+                                    "DUTY initializer for `{}.{}` clamped to [0, M]",
+                                    d.name, local.name
+                                ),
+                            );
+                        }
+                        evaluated_fields.insert(local.name.clone(), coerced);
+                    }
+                }
+                if !evaluated_fields.is_empty()
+                    && let Some(Value::Fb(FbState::User { fields, .. })) =
+                        self.globals.get_mut(&d.name)
+                {
+                    for (fname, fval) in evaluated_fields {
+                        fields.insert(fname, fval);
+                    }
+                }
             }
         }
 

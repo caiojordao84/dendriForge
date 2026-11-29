@@ -17,6 +17,10 @@ pub enum StdDomain {
     Arduino,
     /// Industrial PLC platform extension library (`std.plc.*`).
     Plc,
+    /// MicroPython Wave 2 MCU platform library (`std.mpy.*`).
+    Micropython,
+    /// Rust Wave 3 Dendri HAL platform library (`std.rust.*`).
+    Rust,
 }
 
 impl StdDomain {
@@ -27,6 +31,8 @@ impl StdDomain {
             Self::Iec => "std.iec",
             Self::Arduino => "std.arduino",
             Self::Plc => "std.plc",
+            Self::Micropython => "std.mpy",
+            Self::Rust => "std.rust",
         }
     }
 }
@@ -492,6 +498,27 @@ static ARDUINO_GPIO_FNS: &[StdFnSig] = &[
         params: &[p("BITS", ParamDir::In, StdTypeRef::Usint)],
         return_type: StdTypeRef::Void,
     },
+    StdFnSig {
+        name: "ANALOG_TO_CODE",
+        params: &[
+            p("VAL", ParamDir::In, StdTypeRef::Analog),
+            p("CODEC", ParamDir::In, StdTypeRef::String),
+        ],
+        return_type: StdTypeRef::Code,
+    },
+    StdFnSig {
+        name: "CODE_TO_ANALOG",
+        params: &[
+            p("CODE", ParamDir::In, StdTypeRef::Code),
+            p("CODEC", ParamDir::In, StdTypeRef::String),
+        ],
+        return_type: StdTypeRef::Analog,
+    },
+    StdFnSig {
+        name: "ANALOG_TO_DUTY",
+        params: &[p("VAL", ParamDir::In, StdTypeRef::Analog)],
+        return_type: StdTypeRef::Duty,
+    },
 ];
 
 // --- std.arduino.time ---
@@ -649,6 +676,42 @@ static BUILTIN_MODULES: &[StdModule] = &[
         path: "std.plc.scale",
         domain: StdDomain::Plc,
         functions: PLC_SCALE_FNS,
+        function_blocks: &[],
+    },
+    StdModule {
+        path: "std.mpy.machine",
+        domain: StdDomain::Micropython,
+        functions: ARDUINO_GPIO_FNS,
+        function_blocks: &[],
+    },
+    StdModule {
+        path: "std.mpy.time",
+        domain: StdDomain::Micropython,
+        functions: ARDUINO_TIME_FNS,
+        function_blocks: &[],
+    },
+    StdModule {
+        path: "std.mpy.io",
+        domain: StdDomain::Micropython,
+        functions: ARDUINO_SERIAL_FNS,
+        function_blocks: &[],
+    },
+    StdModule {
+        path: "std.rust.hal",
+        domain: StdDomain::Rust,
+        functions: ARDUINO_GPIO_FNS,
+        function_blocks: &[],
+    },
+    StdModule {
+        path: "std.rust.time",
+        domain: StdDomain::Rust,
+        functions: ARDUINO_TIME_FNS,
+        function_blocks: &[],
+    },
+    StdModule {
+        path: "std.rust.io",
+        domain: StdDomain::Rust,
+        functions: ARDUINO_SERIAL_FNS,
         function_blocks: &[],
     },
 ];

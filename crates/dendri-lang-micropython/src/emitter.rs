@@ -1,0 +1,1611 @@
+//! Canonical lossless MicroPython Wave 2 emitter (`docs/lbc/micropython.md`).
+//!
+//! Guarantees:
+//! - Zero banned machine magic comments (`ADR-020`).
+//! - Never emits `ASL_ANALOG_FULL_SCALE` (`M = 10^9`); cross-board ADC/PWM conversions use
+//!   [`dendri_frontend_core::ReducedRationalPlan::emit_micropython`].
+//! - Preserves all `ADR-027` verbatim comments (`C1–C5`) and enforces cross-language `Foreign`
+//!   export gating (`ERR_FOREIGN_EXPORT_BLOCKED` / `--allow-foreign`).
+//! - Emits directly executable MicroPython / Python 3 code (automatic `global` declarations for
+//!   mutated module variables, clean `machine.Pin`/`ADC`/`PWM` bindings, and `asl-oop@1` classes).
+
+use crate::board_pins::{
+    default_mpy_adc_u16_codec_id, default_mpy_pwm_u16_codec_id, default_raw_adc_codec_id,
+    port_to_mpy_pin_arg, resolve_codec,
+};
+use dendri_ast::{
+    BinaryOp, CallArg, CasePattern, Comment, CommentAnchor,
+    CommentPlacement as AstCommentPlacement, DataDecl, Expr, ExprKind, FbKind, ForeignFidelity,
+    HardwareBinding, HardwareKind, InterruptEdge, LValue, Literal, NodeId, ObKind, ParamDecl, Pou,
+    PouBody, PouKind, PullMode, ScalarType, Stmt, StmtKind, StorageScope, TypeDecl, TypeRef,
+    UnaryOp,
+};
+use dendri_frontend_core::{
+    BoardContext, BoardProgramBundle, CommentPlacement, ForeignExportDecision, ForeignLevel,
+    ForeignSite, LanguageId, ReducedRationalPlan, check_foreign_export,
+    check_program_foreign_export, relocate_inner_comments, render_comment_for_language,
+    restore_eol,
+};
+use dendri_span::{Diagnostic, Span};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Emits canonical MicroPython source text + non-fatal diagnostics from a [`BoardProgramBundle`].
+pub(crate) fn emit_micropython(
+    bundle: &BoardProgramBundle,
+    ctx: &BoardContext,
+) -> Result<(String, Vec<Diagnostic>), Vec<Diagnostic>> {
+    check_program_foreign_export(&bundle.program, LanguageId::Micropython, ctx)?;
+
+    let (projected_comments, mut diags) = relocate_inner_comments(
+        &bundle.comments,
+        LanguageId::Micropython,
+        Some(&ctx.board_id),
+    );
+
+    let mut emitter = MpyEmitter::new(bundle, projected_comments, ctx);
+    let raw = emitter.emit_program()?;
+    diags.extend(emitter.diagnostics);
+
+    let final_code = restore_eol(&raw, bundle.presentation.eol_style);
+    Ok((final_code, diags))
+}
+
+struct MpyEmitter<'a> {
+    bundle: &'a BoardProgramBundle,
+    ctx: &'a BoardContext,
+    diagnostics: Vec<Diagnostic>,
+    leading_by_node: BTreeMap<NodeId, Vec<Comment>>,
+    trailing_by_node: BTreeMap<NodeId, Vec<Comment>>,
+    board_headers: Vec<Comment>,
+    board_footers: Vec<Comment>,
+    global_names: BTreeSet<String>,
+    hw_labels: BTreeSet<String>,
+    in_method_owner: Option<String>,
+}
+
+impl<'a> MpyEmitter<'a> {
+    fn new(bundle: &'a BoardProgramBundle, comments: Vec<Comment>, ctx: &'a BoardContext) -> Self {
+        let mut leading_by_node: BTreeMap<NodeId, Vec<Comment>> = BTreeMap::new();
+        let mut trailing_by_node: BTreeMap<NodeId, Vec<Comment>> = BTreeMap::new();
+        let mut board_headers = Vec::new();
+        let mut board_footers = Vec::new();
+
+        for c in comments {
+            match (&c.anchor, c.placement) {
+                (CommentAnchor::Node { id }, AstCommentPlacement::Trailing) => {
+                    trailing_by_node.entry(id.clone()).or_default().push(c);
+                }
+                (CommentAnchor::Node { id }, _) => {
+                    leading_by_node.entry(id.clone()).or_default().push(c);
+                }
+                (_, AstCommentPlacement::Header) => board_headers.push(c),
+                _ => board_footers.push(c),
+            }
+        }
+
+        let global_names: BTreeSet<String> = bundle
+            .program
+            .data
+            .iter()
+            .filter(|d| d.scope != StorageScope::Const)
+            .map(|d| d.name.clone())
+            .collect();
+        let hw_labels: BTreeSet<String> = bundle
+            .program
+            .hardware
+            .iter()
+            .map(|h| h.label.clone())
+            .collect();
+
+        Self {
+            bundle,
+            ctx,
+            diagnostics: Vec::new(),
+            leading_by_node,
+            trailing_by_node,
+            board_headers,
+            board_footers,
+            global_names,
+            hw_labels,
+            in_method_owner: None,
+        }
+    }
+
+    fn render_comment_lines(&mut self, c: &Comment, indent: &str, out: &mut String) {
+        let placement = CommentPlacement::from_comment(c).unwrap_or(CommentPlacement::Leading);
+        let rendered = render_comment_for_language(
+            LanguageId::Micropython,
+            &c.text,
+            c.origin.style,
+            placement,
+            self.ctx,
+        );
+        self.diagnostics.extend(rendered.diagnostics);
+        for line in rendered.rendered.split('\n') {
+            out.push_str(indent);
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+
+    fn emit_leading(&mut self, id: &NodeId, indent: &str, out: &mut String) {
+        if let Some(list) = self.leading_by_node.remove(id) {
+            for (idx, c) in list.iter().enumerate() {
+                if idx > 0 {
+                    // Prevent `merge_contiguous_leading_comments` from fusing distinct comments.
+                    out.push('\n');
+                }
+                self.render_comment_lines(c, indent, out);
+            }
+        }
+    }
+
+    fn format_trailing(&mut self, id: &NodeId) -> String {
+        let Some(list) = self.trailing_by_node.remove(id) else {
+            return String::new();
+        };
+        let mut out = String::new();
+        for c in list {
+            let rendered = render_comment_for_language(
+                LanguageId::Micropython,
+                &c.text,
+                c.origin.style,
+                CommentPlacement::Trailing,
+                self.ctx,
+            );
+            self.diagnostics.extend(rendered.diagnostics);
+            out.push_str("  ");
+            out.push_str(rendered.rendered.lines().next().unwrap_or(""));
+        }
+        out
+    }
+
+    fn emit_program(&mut self) -> Result<String, Vec<Diagnostic>> {
+        let prog = &self.bundle.program;
+        let mut out = String::new();
+
+        // 1. Header comments
+        let headers = std::mem::take(&mut self.board_headers);
+        for (idx, c) in headers.iter().enumerate() {
+            if idx > 0 {
+                out.push('\n');
+            }
+            self.render_comment_lines(c, "", &mut out);
+        }
+
+        // 2. Determine minimal idiomatic imports
+        let mut machine_syms: Vec<&'static str> = Vec::new();
+        let has_pin = prog.hardware.iter().any(|h| {
+            matches!(
+                h.kind,
+                HardwareKind::DigitalIn
+                    | HardwareKind::DigitalOut
+                    | HardwareKind::DigitalBidirectional
+                    | HardwareKind::AnalogIn
+                    | HardwareKind::PwmOut
+            )
+        });
+        let has_adc = prog
+            .hardware
+            .iter()
+            .any(|h| h.kind == HardwareKind::AnalogIn);
+        let has_pwm = prog.hardware.iter().any(|h| h.kind == HardwareKind::PwmOut);
+        if has_pin {
+            machine_syms.push("Pin");
+        }
+        if has_adc {
+            machine_syms.push("ADC");
+        }
+        if has_pwm {
+            machine_syms.push("PWM");
+        }
+        if !machine_syms.is_empty() {
+            out.push_str(&format!(
+                "from machine import {}\n",
+                machine_syms.join(", ")
+            ));
+        }
+
+        let needs_time = program_uses_any_callee(
+            prog,
+            &["WAIT_TIME", "WAIT_TIME_US", "MILLIS", "MICROS", "TIME_DIFF"],
+        );
+        if needs_time {
+            out.push_str("import time\n");
+        }
+
+        let needs_math = program_uses_any_callee(
+            prog,
+            &["SIN", "COS", "TAN", "SQRT", "EXP", "LN", "FLOOR", "CEIL"],
+        );
+        if needs_math {
+            out.push_str("import math\n");
+        }
+
+        let mut typing_syms = Vec::new();
+        if prog.data.iter().any(|d| d.scope == StorageScope::Const) {
+            typing_syms.push("Final");
+        }
+        if prog
+            .types
+            .iter()
+            .any(|t| matches!(t, TypeDecl::Interface { .. }))
+        {
+            typing_syms.push("Protocol");
+        }
+        if !typing_syms.is_empty() {
+            out.push_str(&format!("from typing import {}\n", typing_syms.join(", ")));
+        }
+        if prog
+            .types
+            .iter()
+            .any(|t| matches!(t, TypeDecl::Struct { .. }))
+        {
+            out.push_str("from dataclasses import dataclass\n");
+        }
+        if prog
+            .types
+            .iter()
+            .any(|t| matches!(t, TypeDecl::Enum { .. }))
+        {
+            out.push_str("from enum import IntEnum\n");
+        }
+
+        if !out.is_empty() && !out.ends_with("\n\n") {
+            out.push('\n');
+        }
+
+        // 3. Hardware bindings (Board I/O Tag Table -> machine.Pin / ADC / PWM)
+        for hw in &prog.hardware {
+            self.emit_hardware_binding(hw, &mut out);
+        }
+        if !prog.hardware.is_empty() {
+            out.push('\n');
+        }
+
+        // 4. Types (Interfaces, Structs, Enums, Foreign)
+        let mut implements_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for td in &prog.types {
+            if let TypeDecl::Implements {
+                fb_name,
+                interfaces,
+                ..
+            } = td
+            {
+                implements_map
+                    .entry(fb_name.clone())
+                    .or_default()
+                    .extend(interfaces.iter().cloned());
+            }
+        }
+        for td in &prog.types {
+            self.emit_type_decl(td, &mut out)?;
+        }
+
+        // 5. Function Blocks (`class Motor(IMotor):`) with nested methods (`asl-oop@1`)
+        let mut methods_by_fb: BTreeMap<String, Vec<&Pou>> = BTreeMap::new();
+        for pou in &prog.pous {
+            if let PouKind::Method { owner_fb, .. } = &pou.kind {
+                methods_by_fb.entry(owner_fb.clone()).or_default().push(pou);
+            }
+        }
+        for pou in &prog.pous {
+            if matches!(pou.kind, PouKind::Fb) {
+                let ifaces = implements_map.get(&pou.name).cloned().unwrap_or_default();
+                let methods = methods_by_fb.get(&pou.name).cloned().unwrap_or_default();
+                self.emit_fb_class(pou, &ifaces, &methods, &mut out)?;
+            }
+        }
+
+        // 6. Module globals & constants
+        for decl in &prog.data {
+            self.emit_data_decl(decl, "", &mut out)?;
+        }
+        if !prog.data.is_empty() {
+            out.push('\n');
+        }
+
+        // 7. Standalone functions & OBs (`setup`, `loop`, ISRs, FCs)
+        let mut irq_registrations: Vec<(String, InterruptEdge, String)> = Vec::new();
+        for pou in &prog.pous {
+            match &pou.kind {
+                PouKind::Fb | PouKind::Method { .. } => continue,
+                PouKind::Ob {
+                    ob:
+                        ObKind::HwInt {
+                            pin_label, edge, ..
+                        },
+                } => {
+                    let resolved_label = prog
+                        .hardware
+                        .iter()
+                        .find(|h| h.label == *pin_label || h.pin == *pin_label)
+                        .map_or_else(|| pin_label.clone(), |h| h.label.clone());
+                    irq_registrations.push((resolved_label, *edge, pou.name.clone()));
+                    self.emit_pou_function(pou, true, &mut out)?;
+                }
+                PouKind::Ob { .. } | PouKind::Fc { .. } => {
+                    self.emit_pou_function(pou, false, &mut out)?;
+                }
+            }
+        }
+
+        // 8. Emit `pin.irq(...)` bindings after handler definitions
+        for (pin_label, edge, handler) in irq_registrations {
+            let trig = match edge {
+                InterruptEdge::Rising => "Pin.IRQ_RISING",
+                InterruptEdge::Falling => "Pin.IRQ_FALLING",
+                InterruptEdge::Change => "Pin.IRQ_CHANGE",
+                InterruptEdge::Low | InterruptEdge::High => "Pin.IRQ_RISING",
+            };
+            out.push_str(&format!(
+                "{pin_label}.irq(trigger={trig}, handler={handler})\n"
+            ));
+        }
+
+        // 9. Any trailing/remaining comments
+        let footers = std::mem::take(&mut self.board_footers);
+        for c in footers {
+            self.render_comment_lines(&c, "", &mut out);
+        }
+        let leftover_leading: Vec<Vec<Comment>> = std::mem::take(&mut self.leading_by_node)
+            .into_values()
+            .collect();
+        for list in leftover_leading {
+            for c in list {
+                self.render_comment_lines(&c, "", &mut out);
+            }
+        }
+        let leftover_trailing: Vec<Vec<Comment>> = std::mem::take(&mut self.trailing_by_node)
+            .into_values()
+            .collect();
+        for list in leftover_trailing {
+            for c in list {
+                self.render_comment_lines(&c, "", &mut out);
+            }
+        }
+
+        Ok(out)
+    }
+
+    fn emit_hardware_binding(&mut self, hw: &HardwareBinding, out: &mut String) {
+        self.emit_leading(&hw.id, "", out);
+        let pin_arg = port_to_mpy_pin_arg(&hw.pin);
+        let decl = match hw.kind {
+            HardwareKind::DigitalOut => format!("{} = Pin({pin_arg}, Pin.OUT)", hw.label),
+            HardwareKind::DigitalIn | HardwareKind::DigitalBidirectional => match hw.pull {
+                PullMode::PullUp => format!("{} = Pin({pin_arg}, Pin.IN, Pin.PULL_UP)", hw.label),
+                PullMode::PullDown => {
+                    format!("{} = Pin({pin_arg}, Pin.IN, Pin.PULL_DOWN)", hw.label)
+                }
+                PullMode::None => format!("{} = Pin({pin_arg}, Pin.IN)", hw.label),
+            },
+            HardwareKind::AnalogIn => format!("{} = ADC(Pin({pin_arg}))", hw.label),
+            HardwareKind::PwmOut => format!("{} = PWM(Pin({pin_arg}), freq=1000)", hw.label),
+            HardwareKind::AnalogOut | HardwareKind::BusPin => {
+                format!("{} = Pin({pin_arg}, Pin.OUT)", hw.label)
+            }
+        };
+        let trail = self.format_trailing(&hw.id);
+        out.push_str(&decl);
+        out.push_str(&trail);
+        out.push('\n');
+    }
+
+    fn emit_type_decl(&mut self, td: &TypeDecl, out: &mut String) -> Result<(), Vec<Diagnostic>> {
+        match td {
+            TypeDecl::Implements { .. } => Ok(()),
+            TypeDecl::Interface {
+                id,
+                name,
+                extends,
+                methods,
+                ..
+            } => {
+                self.emit_leading(id, "", out);
+                let mut bases = extends.clone();
+                bases.push("Protocol".to_owned());
+                let trail = self.format_trailing(id);
+                out.push_str(&format!("class {name}({}):{trail}\n", bases.join(", ")));
+                if methods.is_empty() {
+                    out.push_str("    pass\n\n");
+                } else {
+                    for m in methods {
+                        let ps = format_param_list(&m.params, true);
+                        let ret = format_type_ref(&m.return_type);
+                        out.push_str(&format!("    def {}({ps}) -> {ret}: ...\n", m.name));
+                    }
+                    out.push('\n');
+                }
+                Ok(())
+            }
+            TypeDecl::Struct {
+                id, name, fields, ..
+            } => {
+                self.emit_leading(id, "", out);
+                out.push_str("@dataclass\n");
+                let trail = self.format_trailing(id);
+                out.push_str(&format!("class {name}:{trail}\n"));
+                if fields.is_empty() {
+                    out.push_str("    pass\n\n");
+                } else {
+                    for f in fields {
+                        let ty = format_type_ref(&f.ty);
+                        let dv = default_value_for_type(&f.ty);
+                        out.push_str(&format!("    {}: {ty} = {dv}\n", f.name));
+                    }
+                    out.push('\n');
+                }
+                Ok(())
+            }
+            TypeDecl::Enum {
+                id, name, variants, ..
+            } => {
+                self.emit_leading(id, "", out);
+                let trail = self.format_trailing(id);
+                out.push_str(&format!("class {name}(IntEnum):{trail}\n"));
+                if variants.is_empty() {
+                    out.push_str("    pass\n\n");
+                } else {
+                    for v in variants {
+                        out.push_str(&format!("    {} = {}\n", v.name, v.value));
+                    }
+                    out.push('\n');
+                }
+                Ok(())
+            }
+            TypeDecl::Foreign {
+                id,
+                language,
+                fidelity,
+                text,
+                pack_hint,
+                span,
+                ..
+            } => {
+                self.emit_leading(id, "", out);
+                let site = ForeignSite {
+                    level: ForeignLevel::Decl,
+                    node_id: Some(id),
+                    language: language.as_str(),
+                    fidelity: *fidelity,
+                    text: text.as_str(),
+                    pack_hint: pack_hint.as_deref(),
+                    span: *span,
+                };
+                match check_foreign_export(&site, LanguageId::Micropython, self.ctx)
+                    .map_err(|d| vec![d])?
+                {
+                    ForeignExportDecision::VerbatimSameLanguage(raw) => {
+                        out.push_str(&raw);
+                        out.push('\n');
+                    }
+                    ForeignExportDecision::DemarcatedNotTranslated(rendered) => {
+                        self.diagnostics.extend(rendered.diagnostics);
+                        out.push_str(&rendered.rendered);
+                        out.push('\n');
+                    }
+                }
+                out.push('\n');
+                Ok(())
+            }
+        }
+    }
+
+    fn emit_fb_class(
+        &mut self,
+        fb: &Pou,
+        interfaces: &[String],
+        methods: &[&Pou],
+        out: &mut String,
+    ) -> Result<(), Vec<Diagnostic>> {
+        self.emit_leading(&fb.id, "", out);
+        let trail = self.format_trailing(&fb.id);
+        if interfaces.is_empty() {
+            out.push_str(&format!("class {}:{trail}\n", fb.name));
+        } else {
+            out.push_str(&format!(
+                "class {}({}):{trail}\n",
+                fb.name,
+                interfaces.join(", ")
+            ));
+        }
+
+        let mut emitted_any = false;
+        if !fb.locals.is_empty() {
+            emitted_any = true;
+            out.push_str("    def __init__(self) -> None:\n");
+            for local in &fb.locals {
+                self.emit_leading(&local.id, "        ", out);
+                let ty = format_type_ref(&local.ty);
+                let init_s = if let Some(init) = &local.initial {
+                    self.format_expr(init)?
+                } else {
+                    default_value_for_type(&local.ty)
+                };
+                let ltrail = self.format_trailing(&local.id);
+                out.push_str(&format!(
+                    "        self.{}: {ty} = {init_s}{ltrail}\n",
+                    local.name
+                ));
+            }
+            out.push('\n');
+        }
+
+        let fb_stmts = self.extract_pou_stmts(fb);
+        if !fb_stmts.is_empty() || !fb.params.is_empty() {
+            emitted_any = true;
+            let ps = format_param_list(&fb.params, true);
+            out.push_str(&format!("    def __call__({ps}) -> None:\n"));
+            let prev = self.in_method_owner.replace(fb.name.clone());
+            self.emit_stmt_block(&fb_stmts, "        ", out)?;
+            self.in_method_owner = prev;
+            out.push('\n');
+        }
+
+        for m in methods {
+            emitted_any = true;
+            self.emit_leading(&m.id, "    ", out);
+            let ret = if let PouKind::Method { return_type, .. } = &m.kind {
+                format_type_ref(return_type)
+            } else {
+                "None".to_owned()
+            };
+            let ps = format_param_list(&m.params, true);
+            let mtrail = self.format_trailing(&m.id);
+            out.push_str(&format!("    def {}({ps}) -> {ret}:{mtrail}\n", m.name));
+            let prev = self.in_method_owner.replace(fb.name.clone());
+            let m_stmts = self.extract_pou_stmts(m);
+            let for_counters = collect_for_counter_names(&m_stmts);
+            let mut body_emitted = false;
+            for loc in &m.locals {
+                if loc.initial.is_none()
+                    && loc.scope == StorageScope::Var
+                    && for_counters.contains(&loc.name)
+                {
+                    continue;
+                }
+                self.emit_data_decl(loc, "        ", out)?;
+                body_emitted = true;
+            }
+            if !m_stmts.is_empty() {
+                self.emit_stmt_block(&m_stmts, "        ", out)?;
+                body_emitted = true;
+            }
+            if !body_emitted {
+                out.push_str("        pass\n");
+            }
+            self.in_method_owner = prev;
+            out.push('\n');
+        }
+
+        if !emitted_any {
+            out.push_str("    pass\n\n");
+        }
+        Ok(())
+    }
+
+    fn emit_data_decl(
+        &mut self,
+        decl: &DataDecl,
+        indent: &str,
+        out: &mut String,
+    ) -> Result<(), Vec<Diagnostic>> {
+        self.emit_leading(&decl.id, indent, out);
+        let ty = format_type_ref(&decl.ty);
+        let annotated = if decl.scope == StorageScope::Const {
+            format!("Final[{ty}]")
+        } else {
+            ty
+        };
+        let init_s = if let Some(init) = &decl.initial {
+            self.format_expr(init)?
+        } else {
+            default_value_for_type(&decl.ty)
+        };
+        let trail = self.format_trailing(&decl.id);
+        out.push_str(&format!(
+            "{indent}{}: {annotated} = {init_s}{trail}\n",
+            decl.name
+        ));
+        Ok(())
+    }
+
+    fn emit_pou_function(
+        &mut self,
+        pou: &Pou,
+        is_isr: bool,
+        out: &mut String,
+    ) -> Result<(), Vec<Diagnostic>> {
+        self.emit_leading(&pou.id, "", out);
+        let fn_name = match &pou.kind {
+            PouKind::Ob {
+                ob: ObKind::Startup,
+            } => "setup",
+            PouKind::Ob { ob: ObKind::Main } => "loop",
+            PouKind::Ob {
+                ob: ObKind::CyclicInt { .. } | ObKind::HwInt { .. } | ObKind::CommEvent { .. },
+            }
+            | PouKind::Fc { .. }
+            | PouKind::Fb
+            | PouKind::Method { .. } => pou.name.as_str(),
+        };
+        let ret = if let PouKind::Fc { return_type } = &pou.kind {
+            format_type_ref(return_type)
+        } else {
+            "None".to_owned()
+        };
+        let params_s = if is_isr && pou.params.is_empty() {
+            "_pin".to_owned()
+        } else {
+            format_param_list(&pou.params, false)
+        };
+        let trail = self.format_trailing(&pou.id);
+        out.push_str(&format!("def {fn_name}({params_s}) -> {ret}:{trail}\n"));
+
+        let stmts = self.extract_pou_stmts(pou);
+        let local_names: BTreeSet<String> = pou
+            .locals
+            .iter()
+            .map(|l| l.name.clone())
+            .chain(pou.params.iter().map(|p| p.name.clone()))
+            .collect();
+        let mut written_globals = BTreeSet::new();
+        collect_written_vars(&stmts, &mut written_globals);
+        let needed_globals: Vec<String> = written_globals
+            .into_iter()
+            .filter(|v| self.global_names.contains(v) && !local_names.contains(v))
+            .collect();
+        if !needed_globals.is_empty() {
+            out.push_str(&format!("    global {}\n", needed_globals.join(", ")));
+        }
+
+        let for_counters = collect_for_counter_names(&stmts);
+        let mut body_emitted = false;
+        for loc in &pou.locals {
+            if loc.initial.is_none()
+                && loc.scope == StorageScope::Var
+                && for_counters.contains(&loc.name)
+            {
+                continue;
+            }
+            self.emit_data_decl(loc, "    ", out)?;
+            body_emitted = true;
+        }
+        if !stmts.is_empty() {
+            self.emit_stmt_block(&stmts, "    ", out)?;
+            body_emitted = true;
+        }
+        if !body_emitted {
+            out.push_str("    pass\n");
+        }
+        out.push('\n');
+        Ok(())
+    }
+
+    fn extract_pou_stmts(&self, pou: &Pou) -> Vec<Stmt> {
+        match &pou.body {
+            PouBody::Statements(s) => s.clone(),
+            PouBody::Network(net) => dendri_lang_ladder::project_network_to_statements(net),
+            PouBody::Chart(chart) => dendri_lang_sfc::project_chart_to_statements(chart),
+        }
+    }
+
+    fn emit_stmt_block(
+        &mut self,
+        stmts: &[Stmt],
+        indent: &str,
+        out: &mut String,
+    ) -> Result<(), Vec<Diagnostic>> {
+        if stmts.is_empty() {
+            out.push_str(&format!("{indent}pass\n"));
+            return Ok(());
+        }
+        for st in stmts {
+            self.emit_stmt(st, indent, out)?;
+        }
+        Ok(())
+    }
+
+    fn emit_stmt(
+        &mut self,
+        st: &Stmt,
+        indent: &str,
+        out: &mut String,
+    ) -> Result<(), Vec<Diagnostic>> {
+        self.emit_leading(&st.id, indent, out);
+        match &st.kind {
+            StmtKind::Assign { target, value } => {
+                let lhs = self.format_lvalue(target)?;
+                let rhs = self.format_expr(value)?;
+                let trail = self.format_trailing(&st.id);
+                out.push_str(&format!("{indent}{lhs} = {rhs}{trail}\n"));
+            }
+            StmtKind::Call { callee, args } => {
+                let line = self.format_call_stmt(callee, args)?;
+                let trail = self.format_trailing(&st.id);
+                out.push_str(&format!("{indent}{line}{trail}\n"));
+            }
+            StmtKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } => {
+                let recv = self.format_lvalue(receiver)?;
+                let arg_s = self.format_call_args(args)?;
+                let trail = self.format_trailing(&st.id);
+                out.push_str(&format!("{indent}{recv}.{method}({arg_s}){trail}\n"));
+            }
+            StmtKind::FbInvoke { instance, inputs } => {
+                let inst = self.format_lvalue(instance)?;
+                let mut pairs = Vec::new();
+                for (k, v) in inputs {
+                    pairs.push(format!("{k}={}", self.format_expr(v)?));
+                }
+                let trail = self.format_trailing(&st.id);
+                out.push_str(&format!("{indent}{inst}({}){trail}\n", pairs.join(", ")));
+            }
+            StmtKind::If {
+                condition,
+                then_body,
+                elif_arms,
+                else_body,
+            } => {
+                let cond = self.format_expr(condition)?;
+                let trail = self.format_trailing(&st.id);
+                out.push_str(&format!("{indent}if {cond}:{trail}\n"));
+                let child = format!("{indent}    ");
+                self.emit_stmt_block(then_body, &child, out)?;
+                for arm in elif_arms {
+                    let c = self.format_expr(&arm.condition)?;
+                    out.push_str(&format!("{indent}elif {c}:\n"));
+                    self.emit_stmt_block(&arm.body, &child, out)?;
+                }
+                if !else_body.is_empty() {
+                    out.push_str(&format!("{indent}else:\n"));
+                    self.emit_stmt_block(else_body, &child, out)?;
+                }
+            }
+            StmtKind::While { condition, body } => {
+                let cond = self.format_expr(condition)?;
+                let trail = self.format_trailing(&st.id);
+                out.push_str(&format!("{indent}while {cond}:{trail}\n"));
+                let child = format!("{indent}    ");
+                self.emit_stmt_block(body, &child, out)?;
+            }
+            StmtKind::For {
+                counter,
+                from,
+                to,
+                inclusive,
+                step,
+                body,
+            } => {
+                let s = self.format_expr(from)?;
+                let e = self.format_expr(to)?;
+                let stop_s = if *inclusive { format!("({e} + 1)") } else { e };
+                let is_step_one = matches!(step.kind, ExprKind::Literal(Literal::Int(1)));
+                let range_s = if is_step_one {
+                    format!("range({s}, {stop_s})")
+                } else {
+                    format!("range({s}, {stop_s}, {})", self.format_expr(step)?)
+                };
+                let trail = self.format_trailing(&st.id);
+                out.push_str(&format!("{indent}for {counter} in {range_s}:{trail}\n"));
+                let child = format!("{indent}    ");
+                self.emit_stmt_block(body, &child, out)?;
+            }
+            StmtKind::Switch {
+                scrutinee,
+                cases,
+                default,
+            } => {
+                let scrut = self.format_expr(scrutinee)?;
+                let child = format!("{indent}    ");
+                for (idx, case) in cases.iter().enumerate() {
+                    let mut conds = Vec::new();
+                    for pat in &case.patterns {
+                        match pat {
+                            CasePattern::Value(v) => {
+                                conds.push(format!("({scrut} == {})", self.format_expr(v)?));
+                            }
+                            CasePattern::Range { start, end } => {
+                                conds.push(format!(
+                                    "(({scrut} >= {}) and ({scrut} <= {}))",
+                                    self.format_expr(start)?,
+                                    self.format_expr(end)?
+                                ));
+                            }
+                        }
+                    }
+                    let kw = if idx == 0 { "if" } else { "elif" };
+                    out.push_str(&format!("{indent}{kw} {}:\n", conds.join(" or ")));
+                    self.emit_stmt_block(&case.body, &child, out)?;
+                }
+                if let Some(def_body) = default {
+                    out.push_str(&format!("{indent}else:\n"));
+                    self.emit_stmt_block(def_body, &child, out)?;
+                }
+            }
+            StmtKind::Break => {
+                let trail = self.format_trailing(&st.id);
+                out.push_str(&format!("{indent}break{trail}\n"));
+            }
+            StmtKind::Continue => {
+                let trail = self.format_trailing(&st.id);
+                out.push_str(&format!("{indent}continue{trail}\n"));
+            }
+            StmtKind::Return { value } => {
+                let trail = self.format_trailing(&st.id);
+                if let Some(v) = value {
+                    let vs = self.format_expr(v)?;
+                    out.push_str(&format!("{indent}return {vs}{trail}\n"));
+                } else {
+                    out.push_str(&format!("{indent}return{trail}\n"));
+                }
+            }
+            StmtKind::Wait { duration } => {
+                let trail = self.format_trailing(&st.id);
+                if let ExprKind::Literal(Literal::TimeUs(us)) = duration.kind {
+                    if us >= 0 && us % 1_000 == 0 {
+                        out.push_str(&format!("{indent}time.sleep_ms({}){trail}\n", us / 1_000));
+                    } else {
+                        out.push_str(&format!("{indent}time.sleep_us({us}){trail}\n"));
+                    }
+                } else {
+                    let ds = self.format_expr(duration)?;
+                    out.push_str(&format!("{indent}time.sleep_us({ds}){trail}\n"));
+                }
+            }
+            StmtKind::Foreign {
+                language,
+                fidelity,
+                text,
+                pack_hint,
+            } => {
+                let site = ForeignSite {
+                    level: ForeignLevel::Stmt,
+                    node_id: Some(&st.id),
+                    language: language.as_str(),
+                    fidelity: *fidelity,
+                    text: text.as_str(),
+                    pack_hint: pack_hint.as_deref(),
+                    span: st.span,
+                };
+                match check_foreign_export(&site, LanguageId::Micropython, self.ctx)
+                    .map_err(|d| vec![d])?
+                {
+                    ForeignExportDecision::VerbatimSameLanguage(raw) => {
+                        for line in raw.lines() {
+                            out.push_str(&format!("{indent}{line}\n"));
+                        }
+                    }
+                    ForeignExportDecision::DemarcatedNotTranslated(rendered) => {
+                        self.diagnostics.extend(rendered.diagnostics);
+                        for line in rendered.rendered.lines() {
+                            out.push_str(&format!("{indent}{line}\n"));
+                        }
+                        out.push_str(&format!("{indent}pass\n"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn format_call_stmt(
+        &mut self,
+        callee: &str,
+        args: &[CallArg],
+    ) -> Result<String, Vec<Diagnostic>> {
+        match callee {
+            "DIGITAL_WRITE" if args.len() == 2 => {
+                let pin = self.format_expr(
+                    &args
+                        .first()
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                let val_expr = &args
+                    .get(1)
+                    .map(|a| a.value.clone())
+                    .unwrap_or_else(dummy_expr);
+                let val = self.format_expr(val_expr)?;
+                Ok(format!("{pin}.value({val})"))
+            }
+            "PWM_WRITE" if args.len() == 2 => {
+                let pin = self.format_expr(
+                    &args
+                        .first()
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                let duty_expr = &args
+                    .get(1)
+                    .map(|a| a.value.clone())
+                    .unwrap_or_else(dummy_expr);
+                let target_pwm = default_mpy_pwm_u16_codec_id(self.ctx);
+                if let Some((val_expr, src_codec_id)) = unwrap_pwm_code_chain(duty_expr) {
+                    let val_s = self.format_expr(val_expr)?;
+                    if src_codec_id == target_pwm {
+                        return Ok(format!("{pin}.duty_u16({val_s})"));
+                    }
+                    if let (Some(src), Some(dst)) = (
+                        resolve_codec(self.ctx, src_codec_id),
+                        resolve_codec(self.ctx, &target_pwm),
+                    ) && let Ok(plan) = ReducedRationalPlan::compute(&src, &dst)
+                    {
+                        return Ok(format!("{pin}.duty_u16({})", plan.emit_micropython(&val_s)));
+                    }
+                    return Ok(format!("{pin}.duty_u16({val_s})"));
+                }
+                let ds = self.format_expr(duty_expr)?;
+                Ok(format!("{pin}.duty_u16({ds})"))
+            }
+            "WAIT_TIME" if args.len() == 1 => {
+                let v = self.format_expr(
+                    &args
+                        .first()
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                Ok(format!("time.sleep_ms({v})"))
+            }
+            "WAIT_TIME_US" if args.len() == 1 => {
+                let v = self.format_expr(
+                    &args
+                        .first()
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                Ok(format!("time.sleep_us({v})"))
+            }
+            "Serial.println" | "Serial.print" | "SERIAL_PRINTLN" | "SERIAL_PRINT" => {
+                let arg_s = self.format_call_args(args)?;
+                Ok(format!("print({arg_s})"))
+            }
+            _ => {
+                let arg_s = self.format_call_args(args)?;
+                Ok(format!("{callee}({arg_s})"))
+            }
+        }
+    }
+
+    fn format_lvalue(&mut self, lv: &LValue) -> Result<String, Vec<Diagnostic>> {
+        match lv {
+            LValue::Var { name, .. } => {
+                if name == "THIS" && self.in_method_owner.is_some() {
+                    Ok("self".to_owned())
+                } else {
+                    Ok(name.clone())
+                }
+            }
+            LValue::Field { base, field, .. } => {
+                Ok(format!("{}.{field}", self.format_lvalue(base)?))
+            }
+            LValue::Index { base, index, .. } => Ok(format!(
+                "{}[{}]",
+                self.format_lvalue(base)?,
+                self.format_expr(index)?
+            )),
+        }
+    }
+
+    fn format_call_args(&mut self, args: &[CallArg]) -> Result<String, Vec<Diagnostic>> {
+        let mut parts = Vec::with_capacity(args.len());
+        for a in args {
+            let v = self.format_expr(&a.value)?;
+            if let Some(n) = &a.name {
+                parts.push(format!("{n}={v}"));
+            } else {
+                parts.push(v);
+            }
+        }
+        Ok(parts.join(", "))
+    }
+
+    fn format_expr(&mut self, expr: &Expr) -> Result<String, Vec<Diagnostic>> {
+        match &expr.kind {
+            ExprKind::Literal(lit) => Ok(format_literal(lit)),
+            ExprKind::Ident(name) => {
+                if name == "THIS" && self.in_method_owner.is_some() {
+                    Ok("self".to_owned())
+                } else {
+                    Ok(name.clone())
+                }
+            }
+            ExprKind::Field { base, field } => Ok(format!("{}.{field}", self.format_expr(base)?)),
+            ExprKind::Index { base, index } => Ok(format!(
+                "{}[{}]",
+                self.format_expr(base)?,
+                self.format_expr(index)?
+            )),
+            ExprKind::Unary { op, operand } => {
+                let o = self.format_expr(operand)?;
+                match op {
+                    UnaryOp::Neg => Ok(format!("(-{o})")),
+                    UnaryOp::Pos => Ok(format!("(+{o})")),
+                    UnaryOp::Not => Ok(format!("(not {o})")),
+                    UnaryOp::BitNot => Ok(format!("(~{o})")),
+                }
+            }
+            ExprKind::Binary { op, left, right } => {
+                let l = self.format_expr(left)?;
+                let r = self.format_expr(right)?;
+                let sym = match op {
+                    BinaryOp::Add => "+",
+                    BinaryOp::Sub => "-",
+                    BinaryOp::Mul => "*",
+                    BinaryOp::Div => "//",
+                    BinaryOp::Mod => "%",
+                    BinaryOp::Eq => "==",
+                    BinaryOp::Ne => "!=",
+                    BinaryOp::Lt => "<",
+                    BinaryOp::Le => "<=",
+                    BinaryOp::Gt => ">",
+                    BinaryOp::Ge => ">=",
+                    BinaryOp::And => "and",
+                    BinaryOp::Xor => "^",
+                    BinaryOp::Or => "or",
+                    BinaryOp::BitAnd => "&",
+                    BinaryOp::BitOr => "|",
+                    BinaryOp::BitXor => "^",
+                    BinaryOp::Shl => "<<",
+                    BinaryOp::Shr => ">>",
+                };
+                Ok(format!("({l} {sym} {r})"))
+            }
+            ExprKind::Call { callee, args } => self.format_call_expr(callee, args),
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } => Ok(format!(
+                "{}.{method}({})",
+                self.format_expr(receiver)?,
+                self.format_call_args(args)?
+            )),
+            ExprKind::Foreign { language, text } => {
+                let site = ForeignSite {
+                    level: ForeignLevel::Expr,
+                    node_id: None,
+                    language: language.as_str(),
+                    fidelity: ForeignFidelity::F0,
+                    text: text.as_str(),
+                    pack_hint: None,
+                    span: expr.span,
+                };
+                match check_foreign_export(&site, LanguageId::Micropython, self.ctx)
+                    .map_err(|d| vec![d])?
+                {
+                    ForeignExportDecision::VerbatimSameLanguage(raw) => Ok(raw),
+                    ForeignExportDecision::DemarcatedNotTranslated(rendered) => {
+                        self.diagnostics.extend(rendered.diagnostics);
+                        Ok("0".to_owned())
+                    }
+                }
+            }
+        }
+    }
+
+    fn format_call_expr(
+        &mut self,
+        callee: &str,
+        args: &[CallArg],
+    ) -> Result<String, Vec<Diagnostic>> {
+        match callee {
+            "DIGITAL_READ" if args.len() == 1 => {
+                let p = self.format_expr(
+                    &args
+                        .first()
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                Ok(format!("{p}.value()"))
+            }
+            "ANALOG_TO_CODE" if args.len() == 2 => {
+                let src_expr = &args
+                    .first()
+                    .map(|a| a.value.clone())
+                    .unwrap_or_else(dummy_expr);
+                let dst_codec_id = match &args.get(1).map(|a| &a.value.kind) {
+                    Some(ExprKind::Literal(Literal::String(s))) => s.as_str(),
+                    _ => "",
+                };
+                // Composed cross-platform scaling: `ANALOG_TO_CODE(CODE_TO_ANALOG(val, src_codec), dst_codec)`
+                if let ExprKind::Call {
+                    callee: inner_fn,
+                    args: inner_args,
+                } = &src_expr.kind
+                    && inner_fn == "CODE_TO_ANALOG"
+                    && inner_args.len() == 2
+                    && let Some(ExprKind::Literal(Literal::String(src_codec_id))) =
+                        inner_args.get(1).map(|a| &a.value.kind)
+                    && let (Some(src), Some(dst)) = (
+                        resolve_codec(self.ctx, src_codec_id),
+                        resolve_codec(self.ctx, dst_codec_id),
+                    )
+                    && let Ok(plan) = ReducedRationalPlan::compute(&src, &dst)
+                {
+                    let inner_val = self.format_expr(
+                        &inner_args
+                            .first()
+                            .map(|a| a.value.clone())
+                            .unwrap_or_else(dummy_expr),
+                    )?;
+                    return Ok(plan.emit_micropython(&inner_val));
+                }
+
+                // Direct ADC pin read: `ANALOG_TO_CODE(pot, "mpy_adc_u16")` -> `pot.read_u16()`
+                if let ExprKind::Ident(label) = &src_expr.kind
+                    && self.hw_labels.contains(label.as_str())
+                {
+                    let u16_id = default_mpy_adc_u16_codec_id(self.ctx);
+                    let raw_id = default_raw_adc_codec_id(self.ctx);
+                    if dst_codec_id == u16_id {
+                        return Ok(format!("{label}.read_u16()"));
+                    }
+                    if dst_codec_id == raw_id {
+                        return Ok(format!("{label}.read()"));
+                    }
+                    if let (Some(src), Some(dst)) = (
+                        resolve_codec(self.ctx, &u16_id),
+                        resolve_codec(self.ctx, dst_codec_id),
+                    ) && let Ok(plan) = ReducedRationalPlan::compute(&src, &dst)
+                    {
+                        return Ok(plan.emit_micropython(&format!("{label}.read_u16()")));
+                    }
+                }
+                let s = self.format_expr(src_expr)?;
+                Ok(s)
+            }
+            "ADC_CODE" if args.len() == 1 => {
+                let p = self.format_expr(
+                    &args
+                        .first()
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                Ok(format!("{p}.read_u16()"))
+            }
+            "DINT_TO_REAL" if args.len() == 1 => {
+                let v = self.format_expr(
+                    &args
+                        .first()
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                Ok(format!("float({v})"))
+            }
+            "REAL_TO_DINT" | "INT_TO_DINT" | "BOOL_TO_INT" if args.len() == 1 => {
+                let v = self.format_expr(
+                    &args
+                        .first()
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                Ok(format!("int({v})"))
+            }
+            "MILLIS" if args.is_empty() => Ok("time.ticks_ms()".to_owned()),
+            "MICROS" if args.is_empty() => Ok("time.ticks_us()".to_owned()),
+            "TIME_DIFF" if args.len() == 2 => {
+                let a = self.format_expr(
+                    &args
+                        .first()
+                        .map(|x| x.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                let b = self.format_expr(
+                    &args
+                        .get(1)
+                        .map(|x| x.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                Ok(format!("time.ticks_diff({a}, {b})"))
+            }
+            "ABS" => Ok(format!("abs({})", self.format_call_args(args)?)),
+            "MIN" => Ok(format!("min({})", self.format_call_args(args)?)),
+            "MAX" => Ok(format!("max({})", self.format_call_args(args)?)),
+            "SIN" => Ok(format!("math.sin({})", self.format_call_args(args)?)),
+            "COS" => Ok(format!("math.cos({})", self.format_call_args(args)?)),
+            "TAN" => Ok(format!("math.tan({})", self.format_call_args(args)?)),
+            "SQRT" => Ok(format!("math.sqrt({})", self.format_call_args(args)?)),
+            "EXP" => Ok(format!("math.exp({})", self.format_call_args(args)?)),
+            "LN" => Ok(format!("math.log({})", self.format_call_args(args)?)),
+            "FLOOR" => Ok(format!("math.floor({})", self.format_call_args(args)?)),
+            "CEIL" => Ok(format!("math.ceil({})", self.format_call_args(args)?)),
+            _ => Ok(format!("{callee}({})", self.format_call_args(args)?)),
+        }
+    }
+}
+
+fn format_param_list(params: &[ParamDecl], include_self: bool) -> String {
+    let mut parts = Vec::new();
+    if include_self {
+        parts.push("self".to_owned());
+    }
+    for p in params {
+        parts.push(format!("{}: {}", p.name, format_type_ref(&p.ty)));
+    }
+    parts.join(", ")
+}
+
+fn format_type_ref(ty: &TypeRef) -> String {
+    match ty {
+        TypeRef::Void => "None".to_owned(),
+        TypeRef::Scalar { ty: s } => match s {
+            ScalarType::Bool => "bool".to_owned(),
+            ScalarType::Sint => "int8".to_owned(),
+            ScalarType::Int | ScalarType::Dint | ScalarType::Time => "int".to_owned(),
+            ScalarType::Lint => "int64".to_owned(),
+            ScalarType::Usint => "uint8".to_owned(),
+            ScalarType::Uint => "uint16".to_owned(),
+            ScalarType::Udint => "uint32".to_owned(),
+            ScalarType::Ulint => "uint64".to_owned(),
+            ScalarType::Byte => "uint8".to_owned(),
+            ScalarType::Word => "uint16".to_owned(),
+            ScalarType::Dword => "uint32".to_owned(),
+            ScalarType::Lword => "uint64".to_owned(),
+            ScalarType::Real => "float".to_owned(),
+            ScalarType::Lreal => "float64".to_owned(),
+            ScalarType::String { .. } => "str".to_owned(),
+            ScalarType::Analog | ScalarType::Duty | ScalarType::Code { .. } => "int".to_owned(),
+        },
+        TypeRef::Array { elem, .. } => format!("list[{}]", format_type_ref(elem)),
+        TypeRef::Named { name } => name.clone(),
+        TypeRef::Fb { fb_kind } => match fb_kind {
+            FbKind::User { fb_name } => fb_name.clone(),
+            FbKind::Ton => "TON".to_owned(),
+            FbKind::Tof => "TOF".to_owned(),
+            FbKind::Tp => "TP".to_owned(),
+            FbKind::Ctu => "CTU".to_owned(),
+            FbKind::Ctd => "CTD".to_owned(),
+            FbKind::Ctud => "CTUD".to_owned(),
+            FbKind::RTrig => "R_TRIG".to_owned(),
+            FbKind::FTrig => "F_TRIG".to_owned(),
+            FbKind::Sr => "SR".to_owned(),
+            FbKind::Rs => "RS".to_owned(),
+            FbKind::UartSend => "UART_SEND".to_owned(),
+            FbKind::UartRecv => "UART_RECV".to_owned(),
+            FbKind::I2cXfer => "I2C_XFER".to_owned(),
+            FbKind::SpiXfer => "SPI_XFER".to_owned(),
+            FbKind::MbClient => "MB_CLIENT".to_owned(),
+            FbKind::MbServer => "MB_SERVER".to_owned(),
+        },
+    }
+}
+
+fn default_value_for_type(ty: &TypeRef) -> String {
+    match ty {
+        TypeRef::Scalar {
+            ty: ScalarType::Bool,
+        } => "False".to_owned(),
+        TypeRef::Scalar {
+            ty: ScalarType::Real | ScalarType::Lreal,
+        } => "0.0".to_owned(),
+        TypeRef::Scalar {
+            ty: ScalarType::String { .. },
+        } => "\"\"".to_owned(),
+        TypeRef::Array { elem, len } => {
+            let dv = default_value_for_type(elem);
+            let items: Vec<String> = (0..*len).map(|_| dv.clone()).collect();
+            format!("[{}]", items.join(", "))
+        }
+        TypeRef::Fb {
+            fb_kind: FbKind::User { fb_name },
+        } => format!("{fb_name}()"),
+        TypeRef::Named { name } => format!("{name}()"),
+        TypeRef::Void
+        | TypeRef::Scalar {
+            ty:
+                ScalarType::Sint
+                | ScalarType::Int
+                | ScalarType::Dint
+                | ScalarType::Lint
+                | ScalarType::Usint
+                | ScalarType::Uint
+                | ScalarType::Udint
+                | ScalarType::Ulint
+                | ScalarType::Byte
+                | ScalarType::Word
+                | ScalarType::Dword
+                | ScalarType::Lword
+                | ScalarType::Time
+                | ScalarType::Analog
+                | ScalarType::Duty
+                | ScalarType::Code { .. },
+        }
+        | TypeRef::Fb {
+            fb_kind:
+                FbKind::Ton
+                | FbKind::Tof
+                | FbKind::Tp
+                | FbKind::Ctu
+                | FbKind::Ctd
+                | FbKind::Ctud
+                | FbKind::RTrig
+                | FbKind::FTrig
+                | FbKind::Sr
+                | FbKind::Rs
+                | FbKind::UartSend
+                | FbKind::UartRecv
+                | FbKind::I2cXfer
+                | FbKind::SpiXfer
+                | FbKind::MbClient
+                | FbKind::MbServer,
+        } => "0".to_owned(),
+    }
+}
+
+fn format_literal(lit: &Literal) -> String {
+    match lit {
+        Literal::Bool(true) => "True".to_owned(),
+        Literal::Bool(false) => "False".to_owned(),
+        Literal::Int(n) => n.to_string(),
+        Literal::Float(v) => {
+            let s = format!("{v}");
+            if s.contains('.') || s.contains('e') || s.contains('E') {
+                s
+            } else {
+                format!("{s}.0")
+            }
+        }
+        Literal::TimeUs(us) => us.to_string(),
+        Literal::String(s) => format!("\"{}\"", escape_py_string(s)),
+    }
+}
+
+fn escape_py_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn unwrap_pwm_code_chain(expr: &Expr) -> Option<(&Expr, &str)> {
+    let ExprKind::Call {
+        callee: outer,
+        args: outer_args,
+    } = &expr.kind
+    else {
+        return None;
+    };
+    if outer != "ANALOG_TO_DUTY" {
+        return None;
+    }
+    let inner = &outer_args.first()?.value;
+    let ExprKind::Call {
+        callee: mid,
+        args: mid_args,
+    } = &inner.kind
+    else {
+        return None;
+    };
+    if mid != "CODE_TO_ANALOG" {
+        return None;
+    }
+    let val_expr = &mid_args.first()?.value;
+    let ExprKind::Literal(Literal::String(codec_id)) = &mid_args.get(1)?.value.kind else {
+        return None;
+    };
+    Some((val_expr, codec_id.as_str()))
+}
+
+fn dummy_expr() -> Expr {
+    Expr::new(ExprKind::Literal(Literal::Int(0)), Span::default())
+}
+
+fn collect_for_counter_names(stmts: &[Stmt]) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    collect_for_counter_names_rec(stmts, &mut out);
+    out
+}
+
+fn collect_for_counter_names_rec(stmts: &[Stmt], out: &mut BTreeSet<String>) {
+    for st in stmts {
+        match &st.kind {
+            StmtKind::For { counter, body, .. } => {
+                out.insert(counter.clone());
+                collect_for_counter_names_rec(body, out);
+            }
+            StmtKind::If {
+                then_body,
+                elif_arms,
+                else_body,
+                ..
+            } => {
+                collect_for_counter_names_rec(then_body, out);
+                for a in elif_arms {
+                    collect_for_counter_names_rec(&a.body, out);
+                }
+                collect_for_counter_names_rec(else_body, out);
+            }
+            StmtKind::While { body, .. } => collect_for_counter_names_rec(body, out),
+            StmtKind::Switch { cases, default, .. } => {
+                for c in cases {
+                    collect_for_counter_names_rec(&c.body, out);
+                }
+                if let Some(d) = default {
+                    collect_for_counter_names_rec(d, out);
+                }
+            }
+            StmtKind::Assign { .. }
+            | StmtKind::Call { .. }
+            | StmtKind::MethodCall { .. }
+            | StmtKind::FbInvoke { .. }
+            | StmtKind::Break
+            | StmtKind::Continue
+            | StmtKind::Return { .. }
+            | StmtKind::Wait { .. }
+            | StmtKind::Foreign { .. } => {}
+        }
+    }
+}
+
+fn collect_written_vars(stmts: &[Stmt], out: &mut BTreeSet<String>) {
+    for st in stmts {
+        match &st.kind {
+            StmtKind::Assign { target, .. } => {
+                if let LValue::Var { name, .. } = target {
+                    out.insert(name.clone());
+                }
+            }
+            StmtKind::If {
+                then_body,
+                elif_arms,
+                else_body,
+                ..
+            } => {
+                collect_written_vars(then_body, out);
+                for a in elif_arms {
+                    collect_written_vars(&a.body, out);
+                }
+                collect_written_vars(else_body, out);
+            }
+            StmtKind::While { body, .. } | StmtKind::For { body, .. } => {
+                collect_written_vars(body, out);
+            }
+            StmtKind::Switch { cases, default, .. } => {
+                for c in cases {
+                    collect_written_vars(&c.body, out);
+                }
+                if let Some(d) = default {
+                    collect_written_vars(d, out);
+                }
+            }
+            StmtKind::Call { .. }
+            | StmtKind::MethodCall { .. }
+            | StmtKind::FbInvoke { .. }
+            | StmtKind::Break
+            | StmtKind::Continue
+            | StmtKind::Return { .. }
+            | StmtKind::Wait { .. }
+            | StmtKind::Foreign { .. } => {}
+        }
+    }
+}
+
+fn program_uses_any_callee(prog: &dendri_ast::BoardProgram, names: &[&str]) -> bool {
+    prog.pous.iter().any(|pou| match &pou.body {
+        PouBody::Statements(stmts) => stmts_use_any_callee(stmts, names),
+        PouBody::Network(_) | PouBody::Chart(_) => false,
+    })
+}
+
+fn stmts_use_any_callee(stmts: &[Stmt], names: &[&str]) -> bool {
+    for st in stmts {
+        match &st.kind {
+            StmtKind::Wait { .. } if names.contains(&"WAIT_TIME") => return true,
+            StmtKind::Call { callee, args } => {
+                if names.contains(&callee.as_str())
+                    || args.iter().any(|a| expr_uses_any_callee(&a.value, names))
+                {
+                    return true;
+                }
+            }
+            StmtKind::Assign { value, .. } => {
+                if expr_uses_any_callee(value, names) {
+                    return true;
+                }
+            }
+            StmtKind::MethodCall { args, .. } => {
+                if args.iter().any(|a| expr_uses_any_callee(&a.value, names)) {
+                    return true;
+                }
+            }
+            StmtKind::If {
+                condition,
+                then_body,
+                elif_arms,
+                else_body,
+            } => {
+                if expr_uses_any_callee(condition, names)
+                    || stmts_use_any_callee(then_body, names)
+                    || elif_arms.iter().any(|a| {
+                        expr_uses_any_callee(&a.condition, names)
+                            || stmts_use_any_callee(&a.body, names)
+                    })
+                    || stmts_use_any_callee(else_body, names)
+                {
+                    return true;
+                }
+            }
+            StmtKind::While { condition, body } => {
+                if expr_uses_any_callee(condition, names) || stmts_use_any_callee(body, names) {
+                    return true;
+                }
+            }
+            StmtKind::For {
+                from,
+                to,
+                step,
+                body,
+                ..
+            } => {
+                if expr_uses_any_callee(from, names)
+                    || expr_uses_any_callee(to, names)
+                    || expr_uses_any_callee(step, names)
+                    || stmts_use_any_callee(body, names)
+                {
+                    return true;
+                }
+            }
+            StmtKind::Switch {
+                scrutinee,
+                cases,
+                default,
+            } => {
+                if expr_uses_any_callee(scrutinee, names)
+                    || cases.iter().any(|c| stmts_use_any_callee(&c.body, names))
+                    || default
+                        .as_ref()
+                        .is_some_and(|d| stmts_use_any_callee(d, names))
+                {
+                    return true;
+                }
+            }
+            StmtKind::Return { value: Some(v) } => {
+                if expr_uses_any_callee(v, names) {
+                    return true;
+                }
+            }
+            StmtKind::FbInvoke { .. }
+            | StmtKind::Break
+            | StmtKind::Continue
+            | StmtKind::Return { value: None }
+            | StmtKind::Wait { .. }
+            | StmtKind::Foreign { .. } => {}
+        }
+    }
+    false
+}
+
+fn expr_uses_any_callee(expr: &Expr, names: &[&str]) -> bool {
+    match &expr.kind {
+        ExprKind::Call { callee, args } => {
+            names.contains(&callee.as_str())
+                || args.iter().any(|a| expr_uses_any_callee(&a.value, names))
+        }
+        ExprKind::MethodCall { receiver, args, .. } => {
+            expr_uses_any_callee(receiver, names)
+                || args.iter().any(|a| expr_uses_any_callee(&a.value, names))
+        }
+        ExprKind::Binary { left, right, .. } => {
+            expr_uses_any_callee(left, names) || expr_uses_any_callee(right, names)
+        }
+        ExprKind::Unary { operand, .. } => expr_uses_any_callee(operand, names),
+        ExprKind::Field { base, .. } => expr_uses_any_callee(base, names),
+        ExprKind::Index { base, index } => {
+            expr_uses_any_callee(base, names) || expr_uses_any_callee(index, names)
+        }
+        ExprKind::Literal(_) | ExprKind::Ident(_) | ExprKind::Foreign { .. } => false,
+    }
+}

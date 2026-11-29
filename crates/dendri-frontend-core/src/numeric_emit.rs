@@ -54,6 +54,17 @@ impl EmitIntWidth {
             (Self::Bits64, true) => "LINT",
         }
     }
+
+    /// Rust fixed-width integer type name (`u32`, `u64`, `i32`, or `i64`).
+    #[must_use]
+    pub const fn rust_type(self, signed: bool) -> &'static str {
+        match (self, signed) {
+            (Self::Bits32, false) => "u32",
+            (Self::Bits64, false) => "u64",
+            (Self::Bits32, true) => "i32",
+            (Self::Bits64, true) => "i64",
+        }
+    }
 }
 
 /// Verified reduced-rational conversion plan between a source [`Codec`] and destination [`Codec`].
@@ -311,6 +322,89 @@ impl ReducedRationalPlan {
             format!("LIMIT({min_bound}, {scaled}, {ty}#{})", self.n_max2)
         } else {
             format!("MIN({ty}#{}, {scaled})", self.n_max2)
+        }
+    }
+
+    /// Emits a MicroPython expression using exact integer arithmetic, NEVER emitting `M = 10^9`.
+    #[must_use]
+    pub fn emit_micropython(&self, expr: &str) -> String {
+        if self.is_identity {
+            return expr.to_owned();
+        }
+        let scaled = if !self.is_signed
+            && let Some(shift) = self.right_shift
+        {
+            format!("(({expr}) >> {shift})")
+        } else if self.d1_red == 1 && self.d2_red == 1 {
+            format!("({expr})")
+        } else if self.d1_red == 1 {
+            format!("(({expr}) * {})", self.d2_red)
+        } else if self.is_signed {
+            // Python `//` floors toward -inf; `int(a / b)` truncates toward zero for bipolar codecs.
+            if self.d2_red == 1 {
+                format!("int(({expr}) / {})", self.d1_red)
+            } else {
+                format!("int((({expr}) * {}) / {})", self.d2_red, self.d1_red)
+            }
+        } else if self.d2_red == 1 {
+            format!("(({expr}) // {})", self.d1_red)
+        } else {
+            format!("((({expr}) * {}) // {})", self.d2_red, self.d1_red)
+        };
+
+        if !self.needs_clamp {
+            return scaled;
+        }
+        if self.is_signed {
+            let min_bound = if self.dst_is_signed {
+                format!("-{}", self.n_max2)
+            } else {
+                "0".to_owned()
+            };
+            format!("max({min_bound}, min({}, {scaled}))", self.n_max2)
+        } else {
+            format!("min({}, {scaled})", self.n_max2)
+        }
+    }
+
+    /// Emits a Rust expression using exact `u32`/`u64`/`i32`/`i64` arithmetic and `.min`/`.clamp`,
+    /// NEVER emitting `M = 10^9`.
+    #[must_use]
+    pub fn emit_rust(&self, expr: &str) -> String {
+        if self.is_identity {
+            return expr.to_owned();
+        }
+        let ty = self.int_width.rust_type(self.is_signed);
+        let cast_expr = format!("(({expr}) as {ty})");
+        let scaled = if !self.is_signed
+            && let Some(shift) = self.right_shift
+        {
+            format!("({cast_expr} >> {shift}u32)")
+        } else if self.d1_red == 1 && self.d2_red == 1 {
+            cast_expr
+        } else if self.d1_red == 1 {
+            format!("({cast_expr} * {}_{ty})", self.d2_red)
+        } else if self.d2_red == 1 {
+            format!("({cast_expr} / {}_{ty})", self.d1_red)
+        } else {
+            format!(
+                "(({cast_expr} * {}_{ty}) / {}_{ty})",
+                self.d2_red, self.d1_red
+            )
+        };
+
+        if !self.needs_clamp {
+            return scaled;
+        }
+        if self.is_signed {
+            let min_bound = if self.dst_is_signed {
+                format!("-{}_{ty}", self.n_max2)
+            } else {
+                format!("0_{ty}")
+            };
+            format!("{scaled}.clamp({min_bound}, {}_{ty})", self.n_max2)
+        } else {
+            format!("{scaled}.min({}_{ty})", self.n_max2)
         }
     }
 }

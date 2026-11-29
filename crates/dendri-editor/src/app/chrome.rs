@@ -61,12 +61,14 @@ fn theme_button_label(mode: dendri_theme::ThemeMode) -> &'static str {
 fn app_short_desc(kind: AppKind) -> &'static str {
     match kind {
         AppKind::Simulation => "Circuit & live probes",
-        AppKind::CodeStudio => "C++ / IEC ST / ASL",
+        AppKind::CodeStudio => "C++ / ST / MPy / Rust / ASL",
         AppKind::Console => "Serial & diagnostics",
         AppKind::LadderPlc => "Rung logic editor",
         AppKind::Grafcet => "SFC chart editor",
         AppKind::Files => "Project bundles",
         AppKind::Settings => "Shell & theme settings",
+        AppKind::Hmi => "SCADA / IoT dashboards",
+        AppKind::Copilot => "AI assistant (BYOK)",
     }
 }
 
@@ -1099,6 +1101,8 @@ impl DendriEditorApp {
             Some(AppKind::LadderPlc) => Some("IEC 61131-3 LD".to_owned()),
             Some(AppKind::Grafcet) => Some("IEC 60848 SFC".to_owned()),
             Some(AppKind::Files) => Some("Bundles".to_owned()),
+            Some(AppKind::Hmi) => Some("SCADA · IoT".to_owned()),
+            Some(AppKind::Copilot) => Some("BYOK · Validated".to_owned()),
             Some(AppKind::Settings) | None => None,
         }
     }
@@ -1502,6 +1506,10 @@ impl DendriEditorApp {
                             self.paint_files(ui);
                         } else if kind == Some(AppKind::Settings) {
                             self.paint_settings(ui);
+                        } else if kind == Some(AppKind::Hmi) {
+                            self.paint_hmi(ui);
+                        } else if kind == Some(AppKind::Copilot) {
+                            self.paint_copilot(ui);
                         } else if self.dialog_window(placed.id) {
                             self.shortcut_panel(ui, placed.id);
                         } else {
@@ -2505,6 +2513,8 @@ fn open_action(kind: AppKind) -> Action {
         AppKind::Grafcet => Action::OpenGrafcet,
         AppKind::Files => Action::OpenFiles,
         AppKind::Settings => Action::OpenSettings,
+        AppKind::Hmi => Action::OpenHmi,
+        AppKind::Copilot => Action::OpenCopilot,
     }
 }
 

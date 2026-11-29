@@ -88,6 +88,105 @@ pub(crate) enum StartupBehavior {
     RestoreSession,
 }
 
+/// Provider-agnostic BYOK AI Copilot backend selection (`05-ide-and-roadmap.md` §2 Wave C).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CopilotProvider {
+    #[default]
+    LocalOffline,
+    OpenAi,
+    Anthropic,
+    Gemini,
+    Ollama,
+}
+
+impl CopilotProvider {
+    pub(crate) const ALL: [Self; 5] = [
+        Self::LocalOffline,
+        Self::OpenAi,
+        Self::Anthropic,
+        Self::Gemini,
+        Self::Ollama,
+    ];
+
+    #[must_use]
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::LocalOffline => "Local (Offline)",
+            Self::OpenAi => "OpenAI",
+            Self::Anthropic => "Anthropic",
+            Self::Gemini => "Gemini",
+            Self::Ollama => "Ollama (Local)",
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn default_model(self) -> &'static str {
+        match self {
+            Self::LocalOffline => "dendri-deterministic-v1",
+            Self::OpenAi => "gpt-4o-mini",
+            Self::Anthropic => "claude-3-5-sonnet-latest",
+            Self::Gemini => "gemini-2.5-flash",
+            Self::Ollama => "qwen2.5-coder:7b",
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn default_endpoint(self) -> &'static str {
+        match self {
+            Self::LocalOffline => "",
+            Self::OpenAi => "https://api.openai.com/v1/chat/completions",
+            Self::Anthropic => "https://api.anthropic.com/v1/messages",
+            Self::Gemini => {
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+            }
+            Self::Ollama => "http://127.0.0.1:11434/api/generate",
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn default_api_key_env(self) -> &'static str {
+        match self {
+            Self::LocalOffline | Self::Ollama => "",
+            Self::OpenAi => "OPENAI_API_KEY",
+            Self::Anthropic => "ANTHROPIC_API_KEY",
+            Self::Gemini => "GEMINI_API_KEY",
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn requires_api_key(self) -> bool {
+        matches!(self, Self::OpenAi | Self::Anthropic | Self::Gemini)
+    }
+}
+
+/// Non-secret BYOK Copilot preferences persisted in `workspace.toml`.
+/// API keys are NEVER stored in this struct or written to disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CopilotPref {
+    #[serde(default)]
+    pub provider: CopilotProvider,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub endpoint_url: String,
+    #[serde(default)]
+    pub api_key_env: String,
+}
+
+impl Default for CopilotPref {
+    fn default() -> Self {
+        let provider = CopilotProvider::LocalOffline;
+        Self {
+            provider,
+            model: provider.default_model().to_owned(),
+            endpoint_url: provider.default_endpoint().to_owned(),
+            api_key_env: provider.default_api_key_env().to_owned(),
+        }
+    }
+}
+
 fn default_font_scale() -> u32 {
     100
 }
@@ -135,6 +234,8 @@ pub(crate) struct Preferences {
     pub active_workspace: u32,
     pub workspaces: Vec<WorkspacePref>,
     pub keymap: BTreeMap<String, String>,
+    #[serde(default)]
+    pub copilot: CopilotPref,
 }
 
 impl Default for Preferences {
@@ -175,6 +276,7 @@ impl Default for Preferences {
                 },
             ],
             keymap: BTreeMap::new(),
+            copilot: CopilotPref::default(),
         }
     }
 }

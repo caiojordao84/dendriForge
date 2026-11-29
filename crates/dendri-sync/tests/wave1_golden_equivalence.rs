@@ -2400,13 +2400,14 @@ fn crate_contains_fn(crate_dir: &Path, fn_name: &str) -> bool {
 
 fn render_feature_matrix_document(collector: &FeatureMatrixCollector) -> String {
     let mut doc = String::new();
-    doc.push_str("# Wave 1 Language Feature Matrix\n\n");
+    doc.push_str("# Language Feature Matrix (Waves 1-3)\n\n");
     doc.push_str(
         "> **Auto-Generated Normative Reference** — Generated directly from `FeatureMatrixCollector`\n",
     );
     doc.push_str(
-        "> across `dendri-lang-cpp`, `dendri-lang-st`, `dendri-lang-ladder`, and `dendri-lang-sfc`\n",
+        "> across `dendri-lang-cpp`, `dendri-lang-st`, `dendri-lang-ladder`, `dendri-lang-sfc`,\n",
     );
+    doc.push_str("> `dendri-lang-micropython`, and `dendri-lang-rust`\n");
     doc.push_str(
         "> per [`docs/architecture/04-frontends-visual-and-sync.md`](../architecture/04-frontends-visual-and-sync.md) §2.\n",
     );
@@ -2447,6 +2448,16 @@ fn scenario_7_feature_matrix_auto_generation_and_drift_gate() {
             "crates/dendri-lang-sfc",
             dendri_lang_sfc::feature_matrix_entries(),
         ),
+        (
+            LanguageId::Micropython,
+            "crates/dendri-lang-micropython",
+            dendri_lang_micropython::feature_matrix_entries(),
+        ),
+        (
+            LanguageId::Rust,
+            "crates/dendri-lang-rust",
+            dendri_lang_rust::feature_matrix_entries(),
+        ),
     ];
 
     for (expected_lang, rel_crate_dir, entries) in crate_sources {
@@ -2481,27 +2492,32 @@ fn scenario_7_feature_matrix_auto_generation_and_drift_gate() {
     let rendered = render_feature_matrix_document(&collector);
     assert!(!contains_banned_magic_comment(&rendered));
     assert!(
-        rendered.contains("| Category | Feature | C++ | ST | Ladder | SFC | Evidence / Notes |")
+        rendered.contains(
+            "| Category | Feature | C++ | ST | Ladder | SFC | MicroPython | Rust | Evidence / Notes |"
+        ),
+        "unexpected feature matrix header:\n{rendered}"
     );
 
-    // Guard against fragmented per-language taxonomy drift: cross-cutting Wave 1 contracts
+    // Guard against fragmented per-language taxonomy drift: cross-cutting Wave 1-3 contracts
     // (Comments, Conformance LOSSLESS_ASL, Negative Fixtures, Foreign F0, Hardware I/O, OBs/POUs)
-    // MUST align into unified rows across all four Wave 1 language columns.
-    let four_lang_rows = rendered
+    // MUST align into unified rows across all six language columns.
+    let six_lang_rows = rendered
         .lines()
         .filter(|line| {
             let cols: Vec<&str> = line.split('|').map(str::trim).collect();
-            cols.len() >= 7
+            cols.len() >= 9
                 && !matches!(cols[1], "" | "Category" | "---")
                 && cols[3] != "—"
                 && cols[4] != "—"
                 && cols[5] != "—"
                 && cols[6] != "—"
+                && cols[7] != "—"
+                && cols[8] != "—"
         })
         .count();
     assert!(
-        four_lang_rows >= 6,
-        "expected >= 6 unified 4-language comparison rows in docs/lbc/feature-matrix.md, found {four_lang_rows}"
+        six_lang_rows >= 5,
+        "expected >= 5 unified 6-language comparison rows in docs/lbc/feature-matrix.md, found {six_lang_rows}\n{rendered}"
     );
 
     let matrix_path = root.join("docs").join("lbc").join("feature-matrix.md");

@@ -87,12 +87,13 @@ fn all_wave1_differential_scenarios_validate_against_live_asset_catalog() {
 #[test]
 fn phase6b_pr_gate_host_gxx_and_rusty_llvm_match_dendri_vm_bit_for_bit() {
     let toolchains = Toolchains::discover();
-    let report = run_differential_suite(DiffSuite::PrGate, &toolchains)
-        .expect("Phase 6b PR differential gate (g++ host + RuSTy LLVM) MUST pass 100%");
+    let report = run_differential_suite(DiffSuite::PrGate, &toolchains).expect(
+        "PR differential gate (g++ host + RuSTy LLVM + MicroPython host + rustc edition 2024) MUST pass 100%",
+    );
     assert_eq!(
         report.outcomes.len(),
-        13,
-        "expected 6 C++ host + 7 RuSTy ST/Ladder/SFC differential scenarios"
+        21,
+        "expected 6 C++ host + 7 RuSTy ST/Ladder/SFC + 4 MicroPython + 4 Rust host differential scenarios"
     );
 }
 
@@ -109,6 +110,17 @@ fn missing_toolchains_fail_explicitly_without_silent_skips() {
             tool: "plc (RuSTy)",
             ..
         })
+    ));
+    assert!(matches!(
+        run_differential_suite(DiffSuite::Micropython, &empty),
+        Err(DiffError::ToolchainMissing {
+            tool: "micropython / python3",
+            ..
+        })
+    ));
+    assert!(matches!(
+        run_differential_suite(DiffSuite::RustHost, &empty),
+        Err(DiffError::ToolchainMissing { tool: "rustc", .. })
     ));
     assert!(matches!(
         run_differential_suite(DiffSuite::ArduinoCli, &empty),

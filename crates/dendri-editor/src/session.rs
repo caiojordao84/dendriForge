@@ -17,10 +17,12 @@ pub(crate) enum AppKind {
     Grafcet,
     Files,
     Settings,
+    Hmi,
+    Copilot,
 }
 
 impl AppKind {
-    pub(crate) const ALL: [Self; 7] = [
+    pub(crate) const ALL: [Self; 9] = [
         Self::Simulation,
         Self::CodeStudio,
         Self::Console,
@@ -28,6 +30,8 @@ impl AppKind {
         Self::Grafcet,
         Self::Files,
         Self::Settings,
+        Self::Hmi,
+        Self::Copilot,
     ];
 
     #[must_use]
@@ -40,6 +44,8 @@ impl AppKind {
             Self::Grafcet => "GRAFCET",
             Self::Files => "Files",
             Self::Settings => "Settings",
+            Self::Hmi => "HMI",
+            Self::Copilot => "Copilot",
         }
     }
 
@@ -53,6 +59,8 @@ impl AppKind {
             Self::Grafcet => 5,
             Self::Files => 6,
             Self::Settings => 7,
+            Self::Hmi => 8,
+            Self::Copilot => 9,
         }
     }
 
@@ -66,6 +74,8 @@ impl AppKind {
             5 => Some(Self::Grafcet),
             6 => Some(Self::Files),
             7 => Some(Self::Settings),
+            8 => Some(Self::Hmi),
+            9 => Some(Self::Copilot),
             _ => None,
         }
     }
@@ -117,6 +127,20 @@ pub(crate) struct FilesStatus {
     pub selection: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct HmiStatus {
+    pub widgets: u32,
+    pub mode: String,
+    pub alarms: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct CopilotStatus {
+    pub provider: String,
+    pub proposals: u32,
+    pub ml_excluded: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MemoryBudget {
     pub ram_used: u64,
@@ -159,6 +183,8 @@ pub(crate) struct Session {
     ladder: LadderStatus,
     grafcet: GrafcetStatus,
     files: FilesStatus,
+    hmi: HmiStatus,
+    copilot: CopilotStatus,
     epoch: u64,
     project_generation: u64,
     board_generation: u64,
@@ -184,6 +210,8 @@ impl Default for Session {
             ladder: LadderStatus::default(),
             grafcet: GrafcetStatus::default(),
             files: FilesStatus::default(),
+            hmi: HmiStatus::default(),
+            copilot: CopilotStatus::default(),
             epoch: 0,
             project_generation: 0,
             board_generation: 0,
@@ -340,6 +368,18 @@ impl Session {
     pub(crate) fn set_files_status(&mut self, projects: u32, selection: Option<&str>) {
         self.files.projects = projects;
         self.files.selection = selection.map(str::to_owned);
+    }
+
+    pub(crate) fn set_hmi_status(&mut self, widgets: u32, mode: &str, alarms: u32) {
+        self.hmi.widgets = widgets;
+        self.hmi.mode = mode.to_owned();
+        self.hmi.alarms = alarms;
+    }
+
+    pub(crate) fn set_copilot_status(&mut self, provider: &str, proposals: u32, ml_excluded: u32) {
+        self.copilot.provider = provider.to_owned();
+        self.copilot.proposals = proposals;
+        self.copilot.ml_excluded = ml_excluded;
     }
 
     #[must_use]
@@ -661,6 +701,8 @@ execution = "cooperative"
             Some(AppKind::Grafcet) => grafcet_summary(&self.grafcet),
             Some(AppKind::Files) => files_summary(&self.files),
             Some(AppKind::Settings) => "settings".to_owned(),
+            Some(AppKind::Hmi) => hmi_summary(&self.hmi),
+            Some(AppKind::Copilot) => copilot_summary(&self.copilot),
             None => "no focused window".to_owned(),
         };
         StatusText {
@@ -744,6 +786,30 @@ fn grafcet_summary(status: &GrafcetStatus) -> String {
 fn files_summary(status: &FilesStatus) -> String {
     let selection = status.selection.clone().unwrap_or_else(|| "—".to_owned());
     format!("projects {} · selection {selection}", status.projects)
+}
+
+fn hmi_summary(status: &HmiStatus) -> String {
+    let mode = if status.mode.is_empty() {
+        "Runtime"
+    } else {
+        status.mode.as_str()
+    };
+    format!(
+        "widgets {} · mode {mode} · alarms {}",
+        status.widgets, status.alarms
+    )
+}
+
+fn copilot_summary(status: &CopilotStatus) -> String {
+    let provider = if status.provider.is_empty() {
+        "Local (Offline)"
+    } else {
+        status.provider.as_str()
+    };
+    format!(
+        "provider {provider} · proposals {} · ml-excluded {}",
+        status.proposals, status.ml_excluded
+    )
 }
 
 fn console_summary(status: &ConsoleStatus) -> String {
@@ -836,13 +902,17 @@ scan_period_us = 10000
                 "LadderPLC",
                 "GRAFCET",
                 "Files",
-                "Settings"
+                "Settings",
+                "HMI",
+                "Copilot",
             ]
         );
         assert_eq!(AppKind::from_tag(5), Some(AppKind::Grafcet));
         assert_eq!(AppKind::from_tag(6), Some(AppKind::Files));
         assert_eq!(AppKind::from_tag(7), Some(AppKind::Settings));
-        assert!(AppKind::from_tag(8).is_none());
+        assert_eq!(AppKind::from_tag(8), Some(AppKind::Hmi));
+        assert_eq!(AppKind::from_tag(9), Some(AppKind::Copilot));
+        assert!(AppKind::from_tag(10).is_none());
     }
 
     #[test]

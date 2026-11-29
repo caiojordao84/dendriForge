@@ -73,6 +73,8 @@ fn icon_file(kind: AppKind) -> &'static str {
         AppKind::Grafcet => "grafcet.svg",
         AppKind::Files => "files.svg",
         AppKind::Settings => "settings.svg",
+        AppKind::Hmi => "hmi.svg",
+        AppKind::Copilot => "copilot.svg",
     }
 }
 
@@ -176,9 +178,11 @@ mod tests {
             "simulation.svg",
             "codestudio.svg",
             "console.svg",
+            "copilot.svg",
             "ladderplc.svg",
             "grafcet.svg",
             "files.svg",
+            "hmi.svg",
             "settings.svg",
         ] {
             let svg = std::fs::read_to_string(dir.join(name)).expect(name);

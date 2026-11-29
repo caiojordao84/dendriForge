@@ -13,6 +13,8 @@
 pub mod arduino_cli;
 pub mod avr_simavr;
 pub mod cpp_host;
+pub mod mpy_host;
+pub mod rust_host;
 pub mod rusty_st;
 pub mod scenarios;
 pub mod toolchain;
@@ -20,6 +22,8 @@ pub mod toolchain;
 use crate::arduino_cli::verify_cpp_scenario_arduino_cli;
 use crate::avr_simavr::run_avr_simavr_oracle;
 use crate::cpp_host::run_cpp_host_scenario;
+use crate::mpy_host::{build_mpy_scenarios, run_mpy_host_scenario};
+use crate::rust_host::{build_rust_scenarios, run_rust_host_scenario};
 use crate::rusty_st::run_st_rusty_scenario;
 use crate::scenarios::{build_cpp_scenarios, build_st_rusty_scenarios};
 pub use crate::toolchain::{DiffError, Toolchains};
@@ -31,13 +35,17 @@ pub enum DiffSuite {
     CppHost,
     /// RuSTy `plc` (LLVM native) + deterministic I/O shim (6 ST/Ladder/SFC scenarios incl. C3).
     RustySt,
-    /// Default PR / workspace CI gate: `CppHost` + `RustySt`.
+    /// Host `micropython` / `python3` + deterministic `machine`/`time` shim (4 Wave 2 MicroPython scenarios).
+    Micropython,
+    /// Host `rustc --edition 2024 -D warnings` (`#![forbid(unsafe_code)]`) (4 Wave 3 Rust HAL scenarios).
+    RustHost,
+    /// Default PR / workspace CI gate: `CppHost` + `RustySt` + `Micropython` + `RustHost`.
     PrGate,
     /// Official `arduino-cli` (`arduino:avr:uno`) compile-only gate across all Wave 1 C++ scenarios.
     ArduinoCli,
     /// Independent ATmega328P ground-truth oracle (`avr-gcc` + `simavr`, 4 AVR hardware scenarios).
     AvrSimavr,
-    /// Complete Phase 6b Wave 1 Exit gate: all 4 real toolchains (`CppHost` + `RustySt` + `ArduinoCli` + `AvrSimavr`).
+    /// Complete multi-toolchain Exit gate: all real toolchains.
     All,
 }
 
@@ -90,6 +98,39 @@ pub fn run_differential_suite(
                 scenario: sc.name,
                 detail: format!(
                     "{} scan traces matched dendri-vm bit-for-bit (LLVM native)",
+                    trace.len()
+                ),
+            });
+        }
+    }
+
+    if matches!(
+        suite,
+        DiffSuite::Micropython | DiffSuite::PrGate | DiffSuite::All
+    ) {
+        let mpy_scenarios = build_mpy_scenarios()?;
+        for sc in &mpy_scenarios {
+            let trace = run_mpy_host_scenario(sc, toolchains)?;
+            outcomes.push(ScenarioOutcome {
+                suite: "micropython",
+                scenario: sc.name,
+                detail: format!("{} trace lines matched dendri-vm bit-for-bit", trace.len()),
+            });
+        }
+    }
+
+    if matches!(
+        suite,
+        DiffSuite::RustHost | DiffSuite::PrGate | DiffSuite::All
+    ) {
+        let rust_scenarios = build_rust_scenarios()?;
+        for sc in &rust_scenarios {
+            let trace = run_rust_host_scenario(sc, toolchains)?;
+            outcomes.push(ScenarioOutcome {
+                suite: "rust-host",
+                scenario: sc.name,
+                detail: format!(
+                    "{} trace lines matched dendri-vm bit-for-bit (rustc edition 2024 -D warnings)",
                     trace.len()
                 ),
             });

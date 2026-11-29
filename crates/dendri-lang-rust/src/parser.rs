@@ -1,0 +1,2922 @@
+//! Recursive-descent + Pratt parser & semantic lowering for the Wave 3 Rust Dendri HAL subset
+//! (`docs/lbc/rust.md`, `04-frontends-visual-and-sync.md`).
+
+use crate::board_pins::{
+    default_adc_codec_id, default_analog_range, default_pwm_codec_id, is_known_port,
+    resolve_pin_variant, supports_analog_in, supports_digital_out, supports_pull, supports_pwm,
+};
+use crate::lexer::{Token, TokenKind, lex_rust};
+use dendri_ast::{
+    AccessModifier, AuthoringLanguage, BinaryOp, BoardPresentation, BoardProgram, CallArg,
+    CasePattern, Comment, CommentAnchor, CommentOrigin, CommentPlacement, DataDecl, ElifArm,
+    EnumVariant, Expr, ExprKind, FbKind, ForeignFidelity, HardwareBinding, HardwareKind,
+    InterruptEdge, LValue, Literal, MethodSignature, NodeId, ObKind, ParamDecl, ParamDirection,
+    Pou, PouBody, PouKind, PullMode, ScalarType, Stmt, StmtKind, StorageScope, StructField,
+    SwitchCase, TypeDecl, TypeRef, UnaryOp,
+};
+use dendri_frontend_core::{
+    BoardContext, BoardProgramBundle, FrontendOutput, FrontendResult, LanguageId, RawComment,
+    detect_eol_style,
+};
+use dendri_span::{Diagnostic, ErrorCode, Span};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Parses Wave 3 Rust Dendri HAL source text into a validated [`BoardProgramBundle`].
+pub(crate) fn parse_rust(src: &str, ctx: &BoardContext) -> FrontendResult<BoardProgramBundle> {
+    let eol_style = detect_eol_style(src);
+    let lexed = lex_rust(src)?;
+    let mut parser = RustParser::new(src, lexed.tokens, lexed.comments, ctx);
+    let mut bundle = parser.parse_program();
+    bundle.presentation.eol_style = eol_style;
+
+    let has_errors = parser
+        .diagnostics
+        .iter()
+        .any(|d| d.severity == dendri_span::Severity::Error);
+    if has_errors {
+        Err(parser.diagnostics)
+    } else {
+        Ok(FrontendOutput::with_diagnostics(bundle, parser.diagnostics))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ParsedStructField {
+    id: NodeId,
+    name: String,
+    ty: TypeRef,
+    span: Span,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedAttr {
+    name: String,
+    args: BTreeMap<String, String>,
+    span: Span,
+}
+
+#[derive(Debug, Clone)]
+struct RawStruct {
+    id: NodeId,
+    fields: Vec<ParsedStructField>,
+    span: Span,
+}
+
+struct RustParser<'a> {
+    src: &'a str,
+    tokens: Vec<Token>,
+    pos: usize,
+    raw_comments: Vec<RawComment>,
+    next_comment: usize,
+    ctx: &'a BoardContext,
+    next_id: u32,
+    diagnostics: Vec<Diagnostic>,
+
+    imports: BTreeSet<String>,
+    hardware: Vec<HardwareBinding>,
+    hw_by_label: BTreeMap<String, HardwareKind>,
+    used_pins: BTreeMap<String, Span>,
+    types: Vec<TypeDecl>,
+    data: Vec<DataDecl>,
+    pous: Vec<Pou>,
+    comments: Vec<Comment>,
+
+    /// Pre-scanned type roles so `TypeRef::Fb` vs `TypeRef::Named` resolves cleanly.
+    fb_names: BTreeSet<String>,
+    struct_names: BTreeSet<String>,
+    iface_names: BTreeSet<String>,
+
+    /// Collected non-`Program` structs awaiting final Struct vs FB classification.
+    raw_structs: BTreeMap<String, RawStruct>,
+    fb_field_inits: BTreeMap<String, BTreeMap<String, Expr>>,
+    fb_implements: BTreeMap<String, Vec<String>>,
+    fb_methods: BTreeMap<String, Vec<Pou>>,
+    fb_execute: BTreeMap<String, (Vec<ParamDecl>, Vec<Stmt>)>,
+
+    /// Collected `Program` struct fields awaiting `Program::new()` initializers.
+    program_hw_fields: Vec<(NodeId, String, HardwareKind, Span)>,
+    program_data_fields: Vec<(NodeId, String, TypeRef, Span)>,
+
+    /// Active lowering context inside methods (`impl Program` vs `impl Motor`).
+    in_program_impl: bool,
+    in_fb_owner: Option<String>,
+    in_loop_depth: usize,
+}
+
+impl<'a> RustParser<'a> {
+    fn new(
+        src: &'a str,
+        tokens: Vec<Token>,
+        raw_comments: Vec<RawComment>,
+        ctx: &'a BoardContext,
+    ) -> Self {
+        let mut imports = BTreeSet::new();
+        imports.insert("std.iec.*".to_owned());
+        Self {
+            src,
+            tokens,
+            pos: 0,
+            raw_comments,
+            next_comment: 0,
+            ctx,
+            next_id: 1,
+            diagnostics: Vec::new(),
+            imports,
+            hardware: Vec::new(),
+            hw_by_label: BTreeMap::new(),
+            used_pins: BTreeMap::new(),
+            types: Vec::new(),
+            data: Vec::new(),
+            pous: Vec::new(),
+            comments: Vec::new(),
+            fb_names: BTreeSet::new(),
+            struct_names: BTreeSet::new(),
+            iface_names: BTreeSet::new(),
+            raw_structs: BTreeMap::new(),
+            fb_field_inits: BTreeMap::new(),
+            fb_implements: BTreeMap::new(),
+            fb_methods: BTreeMap::new(),
+            fb_execute: BTreeMap::new(),
+            program_hw_fields: Vec::new(),
+            program_data_fields: Vec::new(),
+            in_program_impl: false,
+            in_fb_owner: None,
+            in_loop_depth: 0,
+        }
+    }
+
+    fn fresh_id(&mut self) -> NodeId {
+        let id = NodeId::new(format!("n_{:04}", self.next_id));
+        self.next_id = self.next_id.saturating_add(1);
+        id
+    }
+
+    fn push_err(&mut self, code: ErrorCode, span: Span, msg: impl Into<String>) {
+        let mut d = Diagnostic::new(code, msg).with_board_id(&self.ctx.board_id);
+        d.span = Some(span);
+        self.diagnostics.push(d);
+    }
+
+    fn push_warn(&mut self, code: ErrorCode, span: Span, msg: impl Into<String>) {
+        let mut d = Diagnostic::new(code, msg).with_board_id(&self.ctx.board_id);
+        d.span = Some(span);
+        self.diagnostics.push(d);
+    }
+
+    fn peek(&self) -> &Token {
+        self.tokens
+            .get(self.pos)
+            .or_else(|| self.tokens.last())
+            .unwrap_or(&EOF_TOKEN)
+    }
+
+    fn peek_n(&self, offset: usize) -> &Token {
+        self.tokens
+            .get(self.pos.saturating_add(offset))
+            .or_else(|| self.tokens.last())
+            .unwrap_or(&EOF_TOKEN)
+    }
+
+    fn bump(&mut self) -> Token {
+        let tok = self.peek().clone();
+        if self.pos < self.tokens.len().saturating_sub(1) {
+            self.pos = self.pos.saturating_add(1);
+        }
+        tok
+    }
+
+    fn is_eof(&self) -> bool {
+        matches!(self.peek().kind, TokenKind::Eof)
+    }
+
+    fn eat(&mut self, expected: &TokenKind) -> bool {
+        if &self.peek().kind == expected {
+            let _ = self.bump();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect(&mut self, expected: &TokenKind, what: &str) -> Span {
+        if &self.peek().kind == expected {
+            self.bump().span
+        } else {
+            let span = self.peek().span;
+            self.push_err(
+                ErrorCode::ErrTomlSyntax,
+                span,
+                format!("expected {what}, found `{:?}`", self.peek().kind),
+            );
+            span
+        }
+    }
+
+    fn expect_ident(&mut self, what: &str) -> (String, Span) {
+        let tok = self.peek().clone();
+        if let TokenKind::Ident(name) = tok.kind {
+            let _ = self.bump();
+            (name, tok.span)
+        } else {
+            self.push_err(
+                ErrorCode::ErrTomlSyntax,
+                tok.span,
+                format!("expected {what} identifier, found `{:?}`", tok.kind),
+            );
+            (String::new(), tok.span)
+        }
+    }
+
+    fn attach_leading_comments(&mut self, before_byte: u32, anchor: CommentAnchor) {
+        while let Some(rc) = self.raw_comments.get(self.next_comment).cloned() {
+            if rc.span.start >= before_byte {
+                break;
+            }
+            self.next_comment = self.next_comment.saturating_add(1);
+            let placement = if matches!(anchor, CommentAnchor::Board { .. }) {
+                CommentPlacement::Header
+            } else {
+                CommentPlacement::Leading
+            };
+            let cid = format!("c_{:04}", self.comments.len().saturating_add(1));
+            self.comments.push(Comment {
+                id: cid,
+                anchor: anchor.clone(),
+                placement,
+                token_ordinal: None,
+                text: rc.text,
+                origin: CommentOrigin {
+                    language: LanguageId::Rust.as_str().to_owned(),
+                    style: rc.style,
+                },
+                span: rc.span,
+            });
+        }
+    }
+
+    fn attach_trailing_comment(&mut self, line: u32, anchor: CommentAnchor) {
+        if let Some(rc) = self.raw_comments.get(self.next_comment).cloned()
+            && rc.preceded_by_code_on_line
+            && rc.start_line == line
+        {
+            self.next_comment = self.next_comment.saturating_add(1);
+            let cid = format!("c_{:04}", self.comments.len().saturating_add(1));
+            self.comments.push(Comment {
+                id: cid,
+                anchor,
+                placement: CommentPlacement::Trailing,
+                token_ordinal: None,
+                text: rc.text,
+                origin: CommentOrigin {
+                    language: LanguageId::Rust.as_str().to_owned(),
+                    style: rc.style,
+                },
+                span: rc.span,
+            });
+        }
+    }
+
+    fn flush_remaining_comments(&mut self) {
+        let anchor = CommentAnchor::Board {
+            id: self.ctx.board_id.clone(),
+        };
+        while let Some(rc) = self.raw_comments.get(self.next_comment).cloned() {
+            self.next_comment = self.next_comment.saturating_add(1);
+            let cid = format!("c_{:04}", self.comments.len().saturating_add(1));
+            self.comments.push(Comment {
+                id: cid,
+                anchor: anchor.clone(),
+                placement: CommentPlacement::Body,
+                token_ordinal: None,
+                text: rc.text,
+                origin: CommentOrigin {
+                    language: LanguageId::Rust.as_str().to_owned(),
+                    style: rc.style,
+                },
+                span: rc.span,
+            });
+        }
+    }
+
+    fn parse_program(&mut self) -> BoardProgramBundle {
+        self.prescan_types();
+
+        // Attach header comments appearing before `use dendri_hal::...`
+        let board_anchor = CommentAnchor::Board {
+            id: self.ctx.board_id.clone(),
+        };
+        if !self.is_eof() {
+            let first_tok = self.peek().clone();
+            if matches!(first_tok.kind, TokenKind::KwUse) {
+                self.attach_leading_comments(first_tok.span.start, board_anchor);
+            }
+        }
+
+        while !self.is_eof() {
+            let before_pos = self.pos;
+            let attrs = self.parse_outer_attributes();
+            let item_start = attrs.first().map_or_else(|| self.peek().span, |a| a.span);
+            let _vis = self.parse_visibility();
+
+            let tok = self.peek().clone();
+            if matches!(tok.kind, TokenKind::KwUse) {
+                self.parse_use_decl(item_start);
+            } else if matches!(tok.kind, TokenKind::KwConst) {
+                self.parse_const_decl(item_start);
+            } else if matches!(tok.kind, TokenKind::KwTrait) {
+                self.parse_trait_decl(item_start);
+            } else if matches!(tok.kind, TokenKind::KwStruct) {
+                self.parse_struct_decl(item_start);
+            } else if matches!(tok.kind, TokenKind::KwEnum) {
+                self.parse_enum_decl(item_start, &attrs);
+            } else if matches!(tok.kind, TokenKind::KwImpl) {
+                self.parse_impl_block();
+            } else if matches!(tok.kind, TokenKind::KwFn) {
+                self.parse_top_level_fn(item_start, &attrs);
+            } else if matches!(tok.kind, TokenKind::Eof) {
+                break;
+            } else {
+                // Unknown top-level item preserved verbatim as Decl::Foreign(F0)
+                let (text, sp) = self.consume_foreign_item(item_start);
+                if !text.is_empty() {
+                    let id = self.fresh_id();
+                    self.attach_leading_comments(sp.start, CommentAnchor::Node { id: id.clone() });
+                    self.types.push(TypeDecl::Foreign {
+                        id,
+                        name: Some(format!(
+                            "rust_foreign_{}",
+                            self.types.len().saturating_add(1)
+                        )),
+                        language: LanguageId::Rust.as_str().to_owned(),
+                        fidelity: ForeignFidelity::F0,
+                        text,
+                        pack_hint: None,
+                        span: sp,
+                    });
+                }
+            }
+
+            if self.pos == before_pos && !self.is_eof() {
+                let _ = self.bump();
+            }
+        }
+
+        self.finalize_structs_and_fbs();
+        self.reconcile_loop_vars_and_code_types();
+        self.flush_remaining_comments();
+
+        BoardProgramBundle {
+            program: BoardProgram {
+                imports: self.imports.iter().cloned().collect(),
+                hardware: std::mem::take(&mut self.hardware),
+                types: std::mem::take(&mut self.types),
+                data: std::mem::take(&mut self.data),
+                modules: Vec::new(),
+                pous: std::mem::take(&mut self.pous),
+            },
+            comments: std::mem::take(&mut self.comments),
+            assumptions: Vec::new(),
+            presentation: BoardPresentation::default(),
+        }
+    }
+
+    /// Pre-scans `trait`, `struct`, and `impl` blocks so FB structs vs plain data structs
+    /// are distinguished before parsing fields and function bodies.
+    fn prescan_types(&mut self) {
+        let mut structs = BTreeSet::new();
+        let mut has_methods = BTreeSet::new();
+        let mut idx = 0usize;
+        while idx < self.tokens.len() {
+            let kind = self.tokens.get(idx).map(|t| &t.kind);
+            if matches!(kind, Some(TokenKind::KwTrait))
+                && let Some(Token {
+                    kind: TokenKind::Ident(n),
+                    ..
+                }) = self.tokens.get(idx.saturating_add(1))
+            {
+                self.iface_names.insert(n.clone());
+            } else if matches!(kind, Some(TokenKind::KwStruct))
+                && let Some(Token {
+                    kind: TokenKind::Ident(n),
+                    ..
+                }) = self.tokens.get(idx.saturating_add(1))
+                && n != "Program"
+            {
+                structs.insert(n.clone());
+            } else if matches!(kind, Some(TokenKind::KwImpl)) {
+                // `impl Trait for Target` or `impl Target`
+                if let Some(Token {
+                    kind: TokenKind::Ident(first),
+                    ..
+                }) = self.tokens.get(idx.saturating_add(1))
+                {
+                    if matches!(
+                        self.tokens.get(idx.saturating_add(2)).map(|t| &t.kind),
+                        Some(TokenKind::KwFor)
+                    ) && let Some(Token {
+                        kind: TokenKind::Ident(target),
+                        ..
+                    }) = self.tokens.get(idx.saturating_add(3))
+                    {
+                        if target != "Program" && first != "Default" {
+                            has_methods.insert(target.clone());
+                        }
+                    } else if first != "Program" {
+                        has_methods.insert(first.clone());
+                    }
+                }
+            }
+            idx = idx.saturating_add(1);
+        }
+        for s in structs {
+            if has_methods.contains(&s) {
+                self.fb_names.insert(s);
+            } else {
+                self.struct_names.insert(s);
+            }
+        }
+    }
+
+    fn parse_outer_attributes(&mut self) -> Vec<ParsedAttr> {
+        let mut attrs = Vec::new();
+        while matches!(self.peek().kind, TokenKind::Hash)
+            && matches!(self.peek_n(1).kind, TokenKind::LBracket | TokenKind::Bang)
+        {
+            let start = self.bump().span; // `#`
+            let _inner = self.eat(&TokenKind::Bang);
+            let _ = self.expect(&TokenKind::LBracket, "`[`");
+            let (name, _) = self.expect_ident("attribute");
+            let mut args = BTreeMap::new();
+            if self.eat(&TokenKind::LParen) {
+                let mut depth = 1usize;
+                while !self.is_eof() && depth > 0 {
+                    if matches!(self.peek().kind, TokenKind::LParen) {
+                        let _ = self.bump();
+                        depth = depth.saturating_add(1);
+                    } else if matches!(self.peek().kind, TokenKind::RParen) {
+                        let _ = self.bump();
+                        depth = depth.saturating_sub(1);
+                    } else if let TokenKind::Ident(k) = self.peek().kind.clone() {
+                        let _ = self.bump();
+                        if self.eat(&TokenKind::Eq) {
+                            let tok_val = self.bump().kind;
+                            let val = if let TokenKind::Ident(v) | TokenKind::StrLit(v) = tok_val {
+                                v
+                            } else if let TokenKind::IntLit(n) = tok_val {
+                                n.to_string()
+                            } else if matches!(tok_val, TokenKind::KwTrue) {
+                                "true".to_owned()
+                            } else if matches!(tok_val, TokenKind::KwFalse) {
+                                "false".to_owned()
+                            } else {
+                                String::new()
+                            };
+                            args.insert(k, val);
+                        } else {
+                            args.insert(k, String::new());
+                        }
+                        let _ = self.eat(&TokenKind::Comma);
+                    } else {
+                        let _ = self.bump();
+                    }
+                }
+            }
+            let end = self.expect(&TokenKind::RBracket, "`]`");
+            attrs.push(ParsedAttr {
+                name,
+                args,
+                span: start.merge(end),
+            });
+        }
+        attrs
+    }
+
+    fn parse_visibility(&mut self) -> AccessModifier {
+        if !self.eat(&TokenKind::KwPub) {
+            return AccessModifier::Private;
+        }
+        if self.eat(&TokenKind::LParen) {
+            let is_crate = self.eat(&TokenKind::KwCrate);
+            while !self.is_eof() && !matches!(self.peek().kind, TokenKind::RParen) {
+                let _ = self.bump();
+            }
+            let _ = self.expect(&TokenKind::RParen, "`)`");
+            if is_crate {
+                return AccessModifier::Protected;
+            }
+        }
+        AccessModifier::Public
+    }
+
+    fn parse_use_decl(&mut self, start_span: Span) {
+        let _ = self.bump(); // `use`
+        let line = self.peek().line;
+        let path_start = self.peek().span.start;
+        let mut root_seg = String::new();
+        while !self.is_eof() && !matches!(self.peek().kind, TokenKind::Semi) {
+            if root_seg.is_empty()
+                && let TokenKind::Ident(id) = &self.peek().kind
+            {
+                root_seg = id.clone();
+            }
+            let _ = self.bump();
+        }
+        let end = self.expect(&TokenKind::Semi, "`;`");
+        let full_span = start_span.merge(end);
+        if root_seg == "dendri_hal" {
+            self.imports.insert("std.rust.*".to_owned());
+        } else {
+            let _ = path_start;
+            let raw = self
+                .src
+                .get(
+                    usize::try_from(full_span.start).unwrap_or(0)
+                        ..usize::try_from(full_span.end).unwrap_or(0),
+                )
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let id = self.fresh_id();
+            self.attach_leading_comments(full_span.start, CommentAnchor::Node { id: id.clone() });
+            self.attach_trailing_comment(line, CommentAnchor::Node { id: id.clone() });
+            self.types.push(TypeDecl::Foreign {
+                id,
+                name: Some(format!("use_{root_seg}")),
+                language: LanguageId::Rust.as_str().to_owned(),
+                fidelity: ForeignFidelity::F0,
+                text: raw,
+                pack_hint: None,
+                span: full_span,
+            });
+        }
+    }
+
+    fn parse_const_decl(&mut self, start_span: Span) {
+        let const_tok = self.bump(); // `const`
+        let (name, _) = self.expect_ident("const");
+        let _ = self.expect(&TokenKind::Colon, "`:`");
+        let ty = self.parse_type();
+        let _ = self.expect(&TokenKind::Eq, "`=`");
+        let init = self.parse_expr();
+        let end = self.expect(&TokenKind::Semi, "`;`");
+        let id = self.fresh_id();
+        self.attach_leading_comments(start_span.start, CommentAnchor::Node { id: id.clone() });
+        self.attach_trailing_comment(const_tok.line, CommentAnchor::Node { id: id.clone() });
+        self.data.push(DataDecl {
+            id,
+            name,
+            scope: StorageScope::Const,
+            ty,
+            initial: Some(init),
+            span: start_span.merge(end),
+        });
+    }
+
+    fn parse_trait_decl(&mut self, start_span: Span) {
+        let trait_tok = self.bump(); // `trait`
+        let (name, _) = self.expect_ident("trait");
+        let mut extends = Vec::new();
+        if self.eat(&TokenKind::Colon) {
+            loop {
+                let (sup, _) = self.expect_ident("supertrait");
+                if !sup.is_empty() {
+                    extends.push(sup);
+                }
+                if !self.eat(&TokenKind::Plus) {
+                    break;
+                }
+            }
+        }
+        let _ = self.expect(&TokenKind::LBrace, "`{`");
+        let id = self.fresh_id();
+        self.attach_leading_comments(start_span.start, CommentAnchor::Node { id: id.clone() });
+        self.attach_trailing_comment(trait_tok.line, CommentAnchor::Node { id: id.clone() });
+
+        let mut methods = Vec::new();
+        while !self.is_eof() && !matches!(self.peek().kind, TokenKind::RBrace) {
+            let before = self.pos;
+            let _ = self.parse_outer_attributes();
+            let _ = self.parse_visibility();
+            if self.eat(&TokenKind::KwFn) {
+                let (mname, _) = self.expect_ident("trait method");
+                let params = self.parse_param_list();
+                let return_type = if self.eat(&TokenKind::Arrow) {
+                    self.parse_type()
+                } else {
+                    TypeRef::Void
+                };
+                let _ = self.expect(&TokenKind::Semi, "`;`");
+                methods.push(MethodSignature {
+                    name: mname,
+                    params,
+                    return_type,
+                });
+            } else if self.pos == before {
+                let _ = self.bump();
+            }
+        }
+        let end = self.expect(&TokenKind::RBrace, "`}`");
+        self.types.push(TypeDecl::Interface {
+            id,
+            name,
+            extends,
+            methods,
+            span: start_span.merge(end),
+        });
+    }
+
+    fn parse_struct_decl(&mut self, start_span: Span) {
+        let st_tok = self.bump(); // `struct`
+        let (name, _) = self.expect_ident("struct");
+        let _ = self.expect(&TokenKind::LBrace, "`{`");
+
+        if name == "Program" {
+            while !self.is_eof() && !matches!(self.peek().kind, TokenKind::RBrace) {
+                let before = self.pos;
+                let f_start = self.peek().span;
+                let f_line = self.peek().line;
+                let _ = self.parse_visibility();
+                let (fname, fspan) = self.expect_ident("Program field");
+                let _ = self.expect(&TokenKind::Colon, "`:`");
+                let fid = self.fresh_id();
+                self.attach_leading_comments(
+                    f_start.start,
+                    CommentAnchor::Node { id: fid.clone() },
+                );
+                if let TokenKind::Ident(ty_name) = self.peek().kind.clone()
+                    && let Some(hw_kind) = parse_hal_hw_type(&ty_name)
+                {
+                    let _ = self.bump();
+                    let _ = self.eat(&TokenKind::Comma);
+                    self.attach_trailing_comment(f_line, CommentAnchor::Node { id: fid.clone() });
+                    self.program_hw_fields
+                        .push((fid, fname.clone(), hw_kind, fspan));
+                    self.hw_by_label.insert(fname, hw_kind);
+                } else {
+                    let fty = self.parse_type();
+                    let _ = self.eat(&TokenKind::Comma);
+                    self.attach_trailing_comment(f_line, CommentAnchor::Node { id: fid.clone() });
+                    self.program_data_fields.push((fid, fname, fty, fspan));
+                }
+                if self.pos == before {
+                    let _ = self.bump();
+                }
+            }
+            let _ = self.expect(&TokenKind::RBrace, "`}`");
+            return;
+        }
+
+        let id = self.fresh_id();
+        self.attach_leading_comments(start_span.start, CommentAnchor::Node { id: id.clone() });
+        self.attach_trailing_comment(st_tok.line, CommentAnchor::Node { id: id.clone() });
+
+        let mut fields = Vec::new();
+        while !self.is_eof() && !matches!(self.peek().kind, TokenKind::RBrace) {
+            let before = self.pos;
+            let f_start = self.peek().span;
+            let f_line = self.peek().line;
+            let _ = self.parse_visibility();
+            let (fname, fspan) = self.expect_ident("field");
+            let _ = self.expect(&TokenKind::Colon, "`:`");
+            let fty = self.parse_type();
+            let _ = self.eat(&TokenKind::Comma);
+            let fid = self.fresh_id();
+            self.attach_leading_comments(f_start.start, CommentAnchor::Node { id: fid.clone() });
+            self.attach_trailing_comment(f_line, CommentAnchor::Node { id: fid.clone() });
+            fields.push(ParsedStructField {
+                id: fid,
+                name: fname,
+                ty: fty,
+                span: fspan,
+            });
+            if self.pos == before {
+                let _ = self.bump();
+            }
+        }
+        let end = self.expect(&TokenKind::RBrace, "`}`");
+        self.raw_structs.insert(
+            name,
+            RawStruct {
+                id,
+                fields,
+                span: start_span.merge(end),
+            },
+        );
+    }
+
+    fn parse_enum_decl(&mut self, start_span: Span, attrs: &[ParsedAttr]) {
+        let enum_tok = self.bump(); // `enum`
+        let (name, _) = self.expect_ident("enum");
+        let _ = self.expect(&TokenKind::LBrace, "`{`");
+
+        let backing = attrs
+            .iter()
+            .find(|a| a.name == "repr")
+            .and_then(|a| a.args.keys().next())
+            .and_then(|s| parse_scalar_type_name(s))
+            .unwrap_or_else(|| self.ctx.c_int_asl_type());
+
+        let id = self.fresh_id();
+        self.attach_leading_comments(start_span.start, CommentAnchor::Node { id: id.clone() });
+        self.attach_trailing_comment(enum_tok.line, CommentAnchor::Node { id: id.clone() });
+
+        let mut variants = Vec::new();
+        let mut next_val: i64 = 0;
+        while !self.is_eof() && !matches!(self.peek().kind, TokenKind::RBrace) {
+            let before = self.pos;
+            let (vname, _) = self.expect_ident("enum variant");
+            let val = if self.eat(&TokenKind::Eq) {
+                let e = self.parse_expr();
+                eval_const_int(&e)
+                    .and_then(|n| i64::try_from(n).ok())
+                    .unwrap_or(next_val)
+            } else {
+                next_val
+            };
+            next_val = val.saturating_add(1);
+            let _ = self.eat(&TokenKind::Comma);
+            variants.push(EnumVariant {
+                name: vname,
+                value: val,
+            });
+            if self.pos == before {
+                let _ = self.bump();
+            }
+        }
+        let end = self.expect(&TokenKind::RBrace, "`}`");
+        self.types.push(TypeDecl::Enum {
+            id,
+            name,
+            backing,
+            variants,
+            span: start_span.merge(end),
+        });
+    }
+
+    fn parse_impl_block(&mut self) {
+        let _ = self.bump(); // `impl`
+        let (first_name, first_span) = self.expect_ident("impl target");
+        let (trait_name, target_name) = if self.eat(&TokenKind::KwFor) {
+            let (t, _) = self.expect_ident("impl target type");
+            (Some(first_name), t)
+        } else {
+            (None, first_name)
+        };
+        let _ = self.expect(&TokenKind::LBrace, "`{`");
+
+        if trait_name.as_deref() == Some("Default") {
+            self.parse_default_impl_body(&target_name);
+            let _ = self.expect(&TokenKind::RBrace, "`}`");
+            return;
+        }
+
+        if let Some(ref tr) = trait_name
+            && target_name != "Program"
+        {
+            self.fb_implements
+                .entry(target_name.clone())
+                .or_default()
+                .push(tr.clone());
+        }
+
+        if target_name == "Program" {
+            self.parse_program_impl_body();
+            let _ = self.expect(&TokenKind::RBrace, "`}`");
+            return;
+        }
+
+        // FB trait or inherent `impl`
+        let is_trait_impl = trait_name.is_some();
+        while !self.is_eof() && !matches!(self.peek().kind, TokenKind::RBrace) {
+            let before = self.pos;
+            let attrs = self.parse_outer_attributes();
+            let fn_start = attrs.first().map_or_else(|| self.peek().span, |a| a.span);
+            let vis = self.parse_visibility();
+            if self.eat(&TokenKind::KwFn) {
+                let fn_line = self.peek().line;
+                let (mname, _) = self.expect_ident("method");
+                let params = self.parse_param_list();
+                let return_type = if self.eat(&TokenKind::Arrow) {
+                    self.parse_type()
+                } else {
+                    TypeRef::Void
+                };
+                let id = self.fresh_id();
+                self.attach_leading_comments(
+                    fn_start.start,
+                    CommentAnchor::Node { id: id.clone() },
+                );
+                self.attach_trailing_comment(fn_line, CommentAnchor::Node { id: id.clone() });
+                let prev_fb = self.in_fb_owner.replace(target_name.clone());
+                let (locals, body, end_sp) = self.parse_block(true);
+                self.in_fb_owner = prev_fb;
+
+                if mname == "execute" && !is_trait_impl {
+                    self.fb_execute.insert(target_name.clone(), (params, body));
+                } else {
+                    let access = if is_trait_impl {
+                        AccessModifier::Public
+                    } else {
+                        vis
+                    };
+                    self.fb_methods
+                        .entry(target_name.clone())
+                        .or_default()
+                        .push(Pou {
+                            id,
+                            name: mname,
+                            kind: PouKind::Method {
+                                owner_fb: target_name.clone(),
+                                access,
+                                return_type,
+                            },
+                            preferred_view: Some(AuthoringLanguage::Rust),
+                            params,
+                            locals,
+                            body: PouBody::Statements(body),
+                            span: fn_start.merge(end_sp),
+                        });
+                }
+            } else if self.pos == before {
+                let _ = self.bump();
+            }
+        }
+        let _ = first_span;
+        let _ = self.expect(&TokenKind::RBrace, "`}`");
+    }
+
+    fn parse_default_impl_body(&mut self, target_name: &str) {
+        // Parse `fn default() -> Self { Self { field: expr, ... } }`
+        while !self.is_eof() && !matches!(self.peek().kind, TokenKind::RBrace) {
+            let before = self.pos;
+            if self.eat(&TokenKind::KwFn) {
+                let _ = self.expect_ident("default");
+                let _ = self.parse_param_list();
+                if self.eat(&TokenKind::Arrow) {
+                    let _ = self.parse_type();
+                }
+                let _ = self.expect(&TokenKind::LBrace, "`{`");
+                if self.eat(&TokenKind::KwSelfUpper)
+                    || matches!(self.peek().kind, TokenKind::Ident(_))
+                {
+                    if !matches!(self.peek().kind, TokenKind::LBrace) {
+                        let _ = self.bump();
+                    }
+                    let _ = self.expect(&TokenKind::LBrace, "`{`");
+                    let inits = self.parse_struct_field_inits();
+                    let _ = self.expect(&TokenKind::RBrace, "`}`");
+                    self.fb_field_inits.insert(target_name.to_owned(), inits);
+                }
+                let _ = self.expect(&TokenKind::RBrace, "`}`");
+            } else if self.pos == before {
+                let _ = self.bump();
+            }
+        }
+    }
+
+    fn parse_program_impl_body(&mut self) {
+        while !self.is_eof() && !matches!(self.peek().kind, TokenKind::RBrace) {
+            let before = self.pos;
+            let attrs = self.parse_outer_attributes();
+            let fn_start = attrs.first().map_or_else(|| self.peek().span, |a| a.span);
+            let _vis = self.parse_visibility();
+            if self.eat(&TokenKind::KwFn) {
+                let fn_line = self.peek().line;
+                let (mname, _) = self.expect_ident("Program method");
+                let params = self.parse_param_list();
+                let return_type = if self.eat(&TokenKind::Arrow) {
+                    self.parse_type()
+                } else {
+                    TypeRef::Void
+                };
+
+                if mname == "new" {
+                    self.parse_program_new_body();
+                    continue;
+                }
+
+                let id = self.fresh_id();
+                self.attach_leading_comments(
+                    fn_start.start,
+                    CommentAnchor::Node { id: id.clone() },
+                );
+                self.attach_trailing_comment(fn_line, CommentAnchor::Node { id: id.clone() });
+
+                let prev_in_prog = std::mem::replace(&mut self.in_program_impl, true);
+                let (locals, body, end_sp) = self.parse_block(true);
+                self.in_program_impl = prev_in_prog;
+
+                let (pou_name, pou_kind) = if let Some(irq) = attrs
+                    .iter()
+                    .find(|a| a.name == "dendri_irq" || a.name == "irq")
+                {
+                    let pin_label = irq.args.get("pin").cloned().unwrap_or_default();
+                    if !self.hw_by_label.contains_key(&pin_label) {
+                        self.push_err(
+                            ErrorCode::ErrUnresolvedIsr,
+                            irq.span,
+                            format!("unknown pin label `{pin_label}` in `#[dendri_irq]`"),
+                        );
+                    }
+                    let edge = match irq.args.get("edge").map(String::as_str) {
+                        Some("falling") => InterruptEdge::Falling,
+                        Some("change") => InterruptEdge::Change,
+                        Some("low") => InterruptEdge::Low,
+                        Some("high") => InterruptEdge::High,
+                        _ => InterruptEdge::Rising,
+                    };
+                    let mut bad_spans = Vec::new();
+                    find_blocking_calls(&body, &mut bad_spans);
+                    for sp in bad_spans {
+                        self.push_err(
+                            ErrorCode::ErrIsrForbiddenOp,
+                            sp,
+                            "blocking `delay_ms`/`delay_us` is forbidden inside an interrupt handler",
+                        );
+                    }
+                    (
+                        mname,
+                        PouKind::Ob {
+                            ob: ObKind::HwInt {
+                                pin_label,
+                                edge,
+                                priority: 1,
+                            },
+                        },
+                    )
+                } else if mname == "setup" && params.is_empty() {
+                    (
+                        "OB_STARTUP".to_owned(),
+                        PouKind::Ob {
+                            ob: ObKind::Startup,
+                        },
+                    )
+                } else if (mname == "loop_tick" || mname == "loop_step") && params.is_empty() {
+                    ("OB_MAIN".to_owned(), PouKind::Ob { ob: ObKind::Main })
+                } else {
+                    (mname, PouKind::Fc { return_type })
+                };
+
+                self.pous.push(Pou {
+                    id,
+                    name: pou_name,
+                    kind: pou_kind,
+                    preferred_view: Some(AuthoringLanguage::Rust),
+                    params,
+                    locals,
+                    body: PouBody::Statements(body),
+                    span: fn_start.merge(end_sp),
+                });
+            } else if self.pos == before {
+                let _ = self.bump();
+            }
+        }
+    }
+
+    fn parse_program_new_body(&mut self) {
+        let _ = self.expect(&TokenKind::LBrace, "`{`");
+        let mut field_inits: BTreeMap<String, Expr> = BTreeMap::new();
+        if self.eat(&TokenKind::KwSelfUpper)
+            || matches!(&self.peek().kind, TokenKind::Ident(s) if s == "Program")
+        {
+            if !matches!(self.peek().kind, TokenKind::LBrace) {
+                let _ = self.bump();
+            }
+            let _ = self.expect(&TokenKind::LBrace, "`{`");
+            field_inits = self.parse_struct_field_inits();
+            let _ = self.expect(&TokenKind::RBrace, "`}`");
+        }
+        let _ = self.expect(&TokenKind::RBrace, "`}`");
+
+        // Reconcile hardware bindings from `Program::new()` constructors (`PinOut::new(...)`, etc.)
+        let hw_fields = std::mem::take(&mut self.program_hw_fields);
+        for (id, label, hw_kind, span) in hw_fields {
+            if let Some(init_expr) = field_inits.get(&label) {
+                self.register_hw_from_ctor(id, label, hw_kind, init_expr, span);
+            }
+        }
+
+        // Reconcile non-const board data fields from `Program::new()` initializers
+        let data_fields = std::mem::take(&mut self.program_data_fields);
+        for (id, name, ty, span) in data_fields {
+            let init = field_inits
+                .remove(&name)
+                .filter(|e| !is_default_or_repeat_array_init(e, &ty));
+            self.data.push(DataDecl {
+                id,
+                name,
+                scope: StorageScope::Var,
+                ty,
+                initial: init,
+                span,
+            });
+        }
+    }
+
+    fn register_hw_from_ctor(
+        &mut self,
+        id: NodeId,
+        label: String,
+        hw_kind: HardwareKind,
+        ctor_expr: &Expr,
+        span: Span,
+    ) {
+        self.imports.insert("std.rust.*".to_owned());
+        let ExprKind::Call { args, .. } = &ctor_expr.kind else {
+            self.push_err(
+                ErrorCode::ErrUnknownPort,
+                span,
+                format!("expected HAL pin constructor for `{label}`"),
+            );
+            return;
+        };
+
+        let pin_variant = args.first().and_then(|a| extract_path_tail(&a.value));
+        let Some(port) = pin_variant
+            .as_deref()
+            .and_then(|v| resolve_pin_variant(v, self.ctx))
+        else {
+            self.push_err(
+                ErrorCode::ErrUnknownPort,
+                ctor_expr.span,
+                format!(
+                    "unknown hardware pin `{}` for `{label}` on `{}`",
+                    pin_variant.as_deref().unwrap_or("<missing>"),
+                    self.ctx.profile_id
+                ),
+            );
+            return;
+        };
+
+        if !is_known_port(&port, self.ctx) {
+            self.push_err(
+                ErrorCode::ErrUnknownPort,
+                ctor_expr.span,
+                format!("unknown port `{port}` on `{}`", self.ctx.profile_id),
+            );
+            return;
+        }
+
+        if self.used_pins.contains_key(&port) {
+            self.push_err(
+                ErrorCode::ErrHardwarePinConflict,
+                ctor_expr.span,
+                format!("hardware pin `{port}` is bound more than once"),
+            );
+        } else {
+            self.used_pins.insert(port.clone(), ctor_expr.span);
+        }
+
+        let pull = match hw_kind {
+            HardwareKind::DigitalIn | HardwareKind::DigitalBidirectional => {
+                match args
+                    .get(1)
+                    .and_then(|a| extract_path_tail(&a.value))
+                    .as_deref()
+                {
+                    Some("Up") => {
+                        if !supports_pull(&port, false, self.ctx) {
+                            self.push_err(
+                                ErrorCode::ErrPinCapabilityMismatch,
+                                ctor_expr.span,
+                                format!("port `{port}` does not support `Pull::Up`"),
+                            );
+                        }
+                        PullMode::PullUp
+                    }
+                    Some("Down") => {
+                        if !supports_pull(&port, true, self.ctx) {
+                            self.push_err(
+                                ErrorCode::ErrPinCapabilityMismatch,
+                                ctor_expr.span,
+                                format!("port `{port}` does not support `Pull::Down`"),
+                            );
+                        }
+                        PullMode::PullDown
+                    }
+                    _ => PullMode::None,
+                }
+            }
+            HardwareKind::DigitalOut => {
+                if !supports_digital_out(&port, self.ctx) {
+                    self.push_err(
+                        ErrorCode::ErrPinCapabilityMismatch,
+                        ctor_expr.span,
+                        format!("port `{port}` is input-only and does not support `PinOut`"),
+                    );
+                }
+                PullMode::None
+            }
+            HardwareKind::AnalogIn => {
+                if !supports_analog_in(&port, self.ctx) {
+                    self.push_err(
+                        ErrorCode::ErrPinCapabilityMismatch,
+                        ctor_expr.span,
+                        format!("port `{port}` does not support analog input `AdcPin`"),
+                    );
+                }
+                PullMode::None
+            }
+            HardwareKind::PwmOut => {
+                if !supports_pwm(&port, self.ctx) {
+                    self.push_err(
+                        ErrorCode::ErrPinCapabilityMismatch,
+                        ctor_expr.span,
+                        format!("port `{port}` does not support PWM output `PwmPin`"),
+                    );
+                }
+                PullMode::None
+            }
+            HardwareKind::AnalogOut | HardwareKind::BusPin => PullMode::None,
+        };
+
+        let (codec, range) = match hw_kind {
+            HardwareKind::AnalogIn => (
+                Some(default_adc_codec_id(self.ctx)),
+                Some(default_analog_range(self.ctx)),
+            ),
+            HardwareKind::PwmOut => (Some(default_pwm_codec_id(self.ctx)), None),
+            HardwareKind::DigitalIn
+            | HardwareKind::DigitalOut
+            | HardwareKind::DigitalBidirectional
+            | HardwareKind::AnalogOut
+            | HardwareKind::BusPin => (None, None),
+        };
+
+        self.hardware.push(HardwareBinding {
+            id,
+            label,
+            pin: port,
+            kind: hw_kind,
+            pull,
+            active_low: false,
+            codec,
+            range,
+            span,
+        });
+    }
+
+    fn parse_top_level_fn(&mut self, start_span: Span, _attrs: &[ParsedAttr]) {
+        let fn_tok = self.bump(); // `fn`
+        let (name, _) = self.expect_ident("function");
+        let params = self.parse_param_list();
+        let return_type = if self.eat(&TokenKind::Arrow) {
+            self.parse_type()
+        } else {
+            TypeRef::Void
+        };
+        let id = self.fresh_id();
+        self.attach_leading_comments(start_span.start, CommentAnchor::Node { id: id.clone() });
+        self.attach_trailing_comment(fn_tok.line, CommentAnchor::Node { id: id.clone() });
+        let (locals, body, end_sp) = self.parse_block(true);
+        let (pou_name, pou_kind) = if name == "setup" && params.is_empty() {
+            (
+                "OB_STARTUP".to_owned(),
+                PouKind::Ob {
+                    ob: ObKind::Startup,
+                },
+            )
+        } else if (name == "loop_tick" || name == "loop_step") && params.is_empty() {
+            ("OB_MAIN".to_owned(), PouKind::Ob { ob: ObKind::Main })
+        } else {
+            (name, PouKind::Fc { return_type })
+        };
+        self.pous.push(Pou {
+            id,
+            name: pou_name,
+            kind: pou_kind,
+            preferred_view: Some(AuthoringLanguage::Rust),
+            params,
+            locals,
+            body: PouBody::Statements(body),
+            span: start_span.merge(end_sp),
+        });
+    }
+
+    fn finalize_structs_and_fbs(&mut self) {
+        let structs = std::mem::take(&mut self.raw_structs);
+        for (name, rs) in structs {
+            if self.fb_names.contains(&name) {
+                let mut inits = self.fb_field_inits.remove(&name).unwrap_or_default();
+                let locals: Vec<DataDecl> = rs
+                    .fields
+                    .into_iter()
+                    .map(|f| {
+                        let initial = inits
+                            .remove(&f.name)
+                            .filter(|e| !is_default_or_repeat_array_init(e, &f.ty));
+                        DataDecl {
+                            id: f.id,
+                            name: f.name,
+                            scope: StorageScope::Var,
+                            ty: f.ty,
+                            initial,
+                            span: f.span,
+                        }
+                    })
+                    .collect();
+                if let Some(ifaces) = self.fb_implements.remove(&name) {
+                    let impl_id = self.fresh_id();
+                    self.types.push(TypeDecl::Implements {
+                        id: impl_id,
+                        fb_name: name.clone(),
+                        interfaces: ifaces,
+                        span: rs.span,
+                    });
+                }
+                let (fb_params, fb_body) = self.fb_execute.remove(&name).unwrap_or_default();
+                self.pous.push(Pou {
+                    id: rs.id,
+                    name: name.clone(),
+                    kind: PouKind::Fb,
+                    preferred_view: Some(AuthoringLanguage::Rust),
+                    params: fb_params,
+                    locals,
+                    body: PouBody::Statements(fb_body),
+                    span: rs.span,
+                });
+                if let Some(methods) = self.fb_methods.remove(&name) {
+                    self.pous.extend(methods);
+                }
+            } else {
+                let fields: Vec<StructField> = rs
+                    .fields
+                    .into_iter()
+                    .map(|f| StructField {
+                        name: f.name,
+                        ty: f.ty,
+                    })
+                    .collect();
+                self.types.push(TypeDecl::Struct {
+                    id: rs.id,
+                    name,
+                    fields,
+                    span: rs.span,
+                });
+            }
+        }
+    }
+
+    fn reconcile_loop_vars_and_code_types(&mut self) {
+        let int_ty = TypeRef::scalar(self.ctx.c_int_asl_type());
+        let mut assigned_code_globals: BTreeMap<String, String> = BTreeMap::new();
+        for pou in &self.pous {
+            if let PouBody::Statements(stmts) = &pou.body {
+                collect_code_assigned_vars(stmts, &mut assigned_code_globals);
+            }
+        }
+        for decl in &mut self.data {
+            if decl.ty == int_ty
+                && let Some(codec_id) = decl
+                    .initial
+                    .as_ref()
+                    .and_then(extract_analog_to_code_codec)
+                    .or_else(|| assigned_code_globals.get(&decl.name).cloned())
+            {
+                decl.ty = TypeRef::scalar(ScalarType::Code { codec_id });
+            }
+        }
+
+        let mut next_id = self.next_id;
+        for pou in &mut self.pous {
+            let mut local_code_vars: BTreeMap<String, String> = BTreeMap::new();
+            let mut loop_counters: Vec<(String, Span)> = Vec::new();
+            if let PouBody::Statements(stmts) = &pou.body {
+                collect_code_assigned_vars(stmts, &mut local_code_vars);
+                collect_for_counters(stmts, &mut loop_counters);
+            }
+            for local in &mut pou.locals {
+                if local.ty == int_ty
+                    && let Some(codec_id) = local
+                        .initial
+                        .as_ref()
+                        .and_then(extract_analog_to_code_codec)
+                        .or_else(|| local_code_vars.get(&local.name).cloned())
+                {
+                    local.ty = TypeRef::scalar(ScalarType::Code { codec_id });
+                }
+            }
+            let mut declared: BTreeSet<String> = pou
+                .params
+                .iter()
+                .map(|p| p.name.clone())
+                .chain(pou.locals.iter().map(|l| l.name.clone()))
+                .chain(self.data.iter().map(|d| d.name.clone()))
+                .collect();
+            for (counter, sp) in loop_counters {
+                if declared.insert(counter.clone()) {
+                    let id = NodeId::new(format!("n_{next_id:04}"));
+                    next_id = next_id.saturating_add(1);
+                    pou.locals.push(DataDecl {
+                        id,
+                        name: counter,
+                        scope: StorageScope::Var,
+                        ty: int_ty.clone(),
+                        initial: None,
+                        span: sp,
+                    });
+                }
+            }
+        }
+        self.next_id = next_id;
+    }
+
+    fn parse_struct_field_inits(&mut self) -> BTreeMap<String, Expr> {
+        let mut map = BTreeMap::new();
+        while !self.is_eof() && !matches!(self.peek().kind, TokenKind::RBrace) {
+            let before = self.pos;
+            let (fname, _) = self.expect_ident("field init");
+            let _ = self.expect(&TokenKind::Colon, "`:`");
+            let val = self.parse_expr();
+            let _ = self.eat(&TokenKind::Comma);
+            if !fname.is_empty() {
+                map.insert(fname, val);
+            }
+            if self.pos == before {
+                let _ = self.bump();
+            }
+        }
+        map
+    }
+
+    fn parse_param_list(&mut self) -> Vec<ParamDecl> {
+        let _ = self.expect(&TokenKind::LParen, "`(`");
+        let mut params = Vec::new();
+        while !self.is_eof() && !matches!(self.peek().kind, TokenKind::RParen) {
+            let before = self.pos;
+            // Skip `&self`, `&mut self`, `self`, `mut self`
+            if self.eat(&TokenKind::Amp) {
+                let _ = self.eat(&TokenKind::KwMut);
+                if self.eat(&TokenKind::KwSelfLower) {
+                    let _ = self.eat(&TokenKind::Comma);
+                    continue;
+                }
+            } else if (self.eat(&TokenKind::KwMut) && self.eat(&TokenKind::KwSelfLower))
+                || self.eat(&TokenKind::KwSelfLower)
+            {
+                let _ = self.eat(&TokenKind::Comma);
+                continue;
+            }
+
+            let _ = self.eat(&TokenKind::KwMut);
+            let (pname, _) = self.expect_ident("parameter");
+            let _ = self.expect(&TokenKind::Colon, "`:`");
+            let is_mut_ref = if self.eat(&TokenKind::Amp) {
+                self.eat(&TokenKind::KwMut)
+            } else {
+                false
+            };
+            let ty = self.parse_type();
+            if !pname.is_empty() {
+                let dir = if is_mut_ref || matches!(ty, TypeRef::Fb { .. }) {
+                    ParamDirection::InOut
+                } else {
+                    ParamDirection::In
+                };
+                params.push(ParamDecl {
+                    name: pname,
+                    direction: dir,
+                    ty,
+                });
+            }
+            let _ = self.eat(&TokenKind::Comma);
+            if self.pos == before {
+                let _ = self.bump();
+            }
+        }
+        let _ = self.expect(&TokenKind::RParen, "`)`");
+        params
+    }
+
+    fn parse_block(&mut self, collect_locals: bool) -> (Vec<DataDecl>, Vec<Stmt>, Span) {
+        let _ = self.expect(&TokenKind::LBrace, "`{`");
+        let mut locals = Vec::new();
+        let mut stmts = Vec::new();
+        while !self.is_eof() && !matches!(self.peek().kind, TokenKind::RBrace) {
+            let before = self.pos;
+            if collect_locals && matches!(self.peek().kind, TokenKind::KwLet) {
+                let decl = self.parse_local_let();
+                locals.push(decl);
+            } else if let Some(st) = self.parse_stmt() {
+                stmts.push(st);
+            }
+            if self.pos == before {
+                let _ = self.bump();
+            }
+        }
+        let end = self.expect(&TokenKind::RBrace, "`}`");
+        (locals, stmts, end)
+    }
+
+    fn parse_local_let(&mut self) -> DataDecl {
+        let let_tok = self.bump(); // `let`
+        let is_mut = self.eat(&TokenKind::KwMut);
+        let (name, _) = self.expect_ident("local variable");
+        let explicit_ty = if self.eat(&TokenKind::Colon) {
+            Some(self.parse_type())
+        } else {
+            None
+        };
+        let init_expr = if self.eat(&TokenKind::Eq) {
+            Some(self.parse_expr())
+        } else {
+            None
+        };
+        let end = self.expect(&TokenKind::Semi, "`;`");
+        let ty = explicit_ty.unwrap_or_else(|| {
+            init_expr.as_ref().map_or_else(
+                || TypeRef::scalar(self.ctx.c_int_asl_type()),
+                |e| self.infer_expr_type(e),
+            )
+        });
+        let initial = init_expr.filter(|e| !is_default_or_repeat_array_init(e, &ty));
+        let id = self.fresh_id();
+        self.attach_leading_comments(let_tok.span.start, CommentAnchor::Node { id: id.clone() });
+        self.attach_trailing_comment(let_tok.line, CommentAnchor::Node { id: id.clone() });
+        DataDecl {
+            id,
+            name,
+            scope: if is_mut {
+                StorageScope::Var
+            } else {
+                StorageScope::Const
+            },
+            ty,
+            initial,
+            span: let_tok.span.merge(end),
+        }
+    }
+
+    fn parse_stmt(&mut self) -> Option<Stmt> {
+        let tok = self.peek().clone();
+        let line = tok.line;
+        if matches!(tok.kind, TokenKind::Semi) {
+            let _ = self.bump();
+            return None;
+        }
+        if matches!(tok.kind, TokenKind::KwIf) {
+            return Some(self.parse_if_stmt());
+        }
+        if matches!(tok.kind, TokenKind::KwWhile) {
+            return Some(self.parse_while_stmt());
+        }
+        if matches!(tok.kind, TokenKind::KwFor) {
+            return Some(self.parse_for_stmt());
+        }
+        if matches!(tok.kind, TokenKind::KwMatch) {
+            return Some(self.parse_match_stmt());
+        }
+        if matches!(tok.kind, TokenKind::KwBreak) {
+            let sp = self.bump().span;
+            let end = self.expect(&TokenKind::Semi, "`;`");
+            if self.in_loop_depth == 0 {
+                self.push_err(
+                    ErrorCode::ErrBreakOutsideLoop,
+                    sp,
+                    "`break` statement outside of loop",
+                );
+            }
+            let id = self.fresh_id();
+            self.attach_leading_comments(sp.start, CommentAnchor::Node { id: id.clone() });
+            self.attach_trailing_comment(line, CommentAnchor::Node { id: id.clone() });
+            return Some(Stmt::new(id, StmtKind::Break, sp.merge(end)));
+        }
+        if matches!(tok.kind, TokenKind::KwContinue) {
+            let sp = self.bump().span;
+            let end = self.expect(&TokenKind::Semi, "`;`");
+            if self.in_loop_depth == 0 {
+                self.push_err(
+                    ErrorCode::ErrContinueOutsideLoop,
+                    sp,
+                    "`continue` statement outside of loop",
+                );
+            }
+            let id = self.fresh_id();
+            self.attach_leading_comments(sp.start, CommentAnchor::Node { id: id.clone() });
+            self.attach_trailing_comment(line, CommentAnchor::Node { id: id.clone() });
+            return Some(Stmt::new(id, StmtKind::Continue, sp.merge(end)));
+        }
+        if matches!(tok.kind, TokenKind::KwReturn) {
+            let sp = self.bump().span;
+            let value = if matches!(self.peek().kind, TokenKind::Semi) {
+                None
+            } else {
+                Some(self.parse_expr())
+            };
+            let end = self.expect(&TokenKind::Semi, "`;`");
+            let id = self.fresh_id();
+            self.attach_leading_comments(sp.start, CommentAnchor::Node { id: id.clone() });
+            self.attach_trailing_comment(line, CommentAnchor::Node { id: id.clone() });
+            return Some(Stmt::new(id, StmtKind::Return { value }, sp.merge(end)));
+        }
+        if matches!(tok.kind, TokenKind::KwLoop)
+            || (matches!(tok.kind, TokenKind::Ident(_))
+                && matches!(self.peek_n(1).kind, TokenKind::Bang))
+        {
+            // Unsupported macro invocation (`println!(...)`, `assert!(...)`) or `loop { ... }` -> Foreign(F0)
+            let (text, sp) = self.consume_foreign_stmt(tok.span);
+            let id = self.fresh_id();
+            self.attach_leading_comments(sp.start, CommentAnchor::Node { id: id.clone() });
+            self.attach_trailing_comment(line, CommentAnchor::Node { id: id.clone() });
+            return Some(Stmt::new(
+                id,
+                StmtKind::Foreign {
+                    language: LanguageId::Rust.as_str().to_owned(),
+                    fidelity: ForeignFidelity::F0,
+                    text,
+                    pack_hint: None,
+                },
+                sp,
+            ));
+        }
+
+        Some(self.parse_simple_stmt())
+    }
+
+    fn parse_if_stmt(&mut self) -> Stmt {
+        let start = self.bump(); // `if`
+        let id = self.fresh_id();
+        self.attach_leading_comments(start.span.start, CommentAnchor::Node { id: id.clone() });
+        let condition = self.parse_expr();
+        self.attach_trailing_comment(start.line, CommentAnchor::Node { id: id.clone() });
+        let (_, then_body, mut end_sp) = self.parse_block(false);
+
+        let mut elif_arms = Vec::new();
+        let mut else_body = Vec::new();
+        while self.eat(&TokenKind::KwElse) {
+            if self.eat(&TokenKind::KwIf) {
+                let c = self.parse_expr();
+                let (_, b, sp) = self.parse_block(false);
+                end_sp = sp;
+                elif_arms.push(ElifArm {
+                    condition: c,
+                    body: b,
+                });
+            } else {
+                let (_, b, sp) = self.parse_block(false);
+                end_sp = sp;
+                else_body = b;
+                break;
+            }
+        }
+        Stmt::new(
+            id,
+            StmtKind::If {
+                condition,
+                then_body,
+                elif_arms,
+                else_body,
+            },
+            start.span.merge(end_sp),
+        )
+    }
+
+    fn parse_while_stmt(&mut self) -> Stmt {
+        let start = self.bump(); // `while`
+        let id = self.fresh_id();
+        self.attach_leading_comments(start.span.start, CommentAnchor::Node { id: id.clone() });
+        let condition = self.parse_expr();
+        self.attach_trailing_comment(start.line, CommentAnchor::Node { id: id.clone() });
+        self.in_loop_depth = self.in_loop_depth.saturating_add(1);
+        let (_, body, end_sp) = self.parse_block(false);
+        self.in_loop_depth = self.in_loop_depth.saturating_sub(1);
+        Stmt::new(
+            id,
+            StmtKind::While { condition, body },
+            start.span.merge(end_sp),
+        )
+    }
+
+    fn parse_for_stmt(&mut self) -> Stmt {
+        let start = self.bump(); // `for`
+        let id = self.fresh_id();
+        self.attach_leading_comments(start.span.start, CommentAnchor::Node { id: id.clone() });
+        let (counter, _) = self.expect_ident("loop counter");
+        let _ = self.expect(&TokenKind::KwIn, "`in`");
+
+        let had_paren = self.eat(&TokenKind::LParen);
+        let from = self.parse_expr();
+        let inclusive = if self.eat(&TokenKind::DotDotEq) {
+            true
+        } else {
+            let _ = self.expect(&TokenKind::DotDot, "`..` or `..=`");
+            false
+        };
+        let to = self.parse_expr();
+        if had_paren {
+            let _ = self.expect(&TokenKind::RParen, "`)`");
+        }
+        let step = if self.eat(&TokenKind::Dot) {
+            let (m, _) = self.expect_ident("step_by");
+            if m == "step_by" {
+                let _ = self.expect(&TokenKind::LParen, "`(`");
+                let s = self.parse_expr();
+                let _ = self.expect(&TokenKind::RParen, "`)`");
+                s
+            } else {
+                Expr::new(ExprKind::Literal(Literal::Int(1)), start.span)
+            }
+        } else {
+            Expr::new(ExprKind::Literal(Literal::Int(1)), start.span)
+        };
+
+        self.attach_trailing_comment(start.line, CommentAnchor::Node { id: id.clone() });
+        self.in_loop_depth = self.in_loop_depth.saturating_add(1);
+        let (_, body, end_sp) = self.parse_block(false);
+        self.in_loop_depth = self.in_loop_depth.saturating_sub(1);
+        Stmt::new(
+            id,
+            StmtKind::For {
+                counter,
+                from,
+                to,
+                step,
+                inclusive,
+                body,
+            },
+            start.span.merge(end_sp),
+        )
+    }
+
+    fn parse_match_stmt(&mut self) -> Stmt {
+        let start = self.bump(); // `match`
+        let id = self.fresh_id();
+        self.attach_leading_comments(start.span.start, CommentAnchor::Node { id: id.clone() });
+        let scrutinee = self.parse_expr();
+        self.attach_trailing_comment(start.line, CommentAnchor::Node { id: id.clone() });
+        let _ = self.expect(&TokenKind::LBrace, "`{`");
+
+        let mut cases = Vec::new();
+        let mut default = None;
+        while !self.is_eof() && !matches!(self.peek().kind, TokenKind::RBrace) {
+            let before = self.pos;
+            if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "_") {
+                let _ = self.bump();
+                let _ = self.expect(&TokenKind::FatArrow, "`=>`");
+                let body = self.parse_match_arm_body();
+                if !body.is_empty() {
+                    default = Some(body);
+                }
+            } else {
+                let mut patterns = Vec::new();
+                loop {
+                    let lo = self.parse_expr();
+                    if self.eat(&TokenKind::DotDotEq) {
+                        let hi = self.parse_expr();
+                        patterns.push(CasePattern::Range { start: lo, end: hi });
+                    } else {
+                        patterns.push(CasePattern::Value(lo));
+                    }
+                    if !self.eat(&TokenKind::Pipe) {
+                        break;
+                    }
+                }
+                let _ = self.expect(&TokenKind::FatArrow, "`=>`");
+                let body = self.parse_match_arm_body();
+                cases.push(SwitchCase { patterns, body });
+            }
+            let _ = self.eat(&TokenKind::Comma);
+            if self.pos == before {
+                let _ = self.bump();
+            }
+        }
+        let end = self.expect(&TokenKind::RBrace, "`}`");
+        Stmt::new(
+            id,
+            StmtKind::Switch {
+                scrutinee,
+                cases,
+                default,
+            },
+            start.span.merge(end),
+        )
+    }
+
+    fn parse_match_arm_body(&mut self) -> Vec<Stmt> {
+        if matches!(self.peek().kind, TokenKind::LBrace) {
+            let (_, body, _) = self.parse_block(false);
+            body
+        } else {
+            self.parse_stmt().into_iter().collect()
+        }
+    }
+
+    fn parse_simple_stmt(&mut self) -> Stmt {
+        let start_tok = self.peek().clone();
+        let line = start_tok.line;
+        let lhs = self.parse_expr();
+
+        // Direct assignment `lhs = rhs;`
+        if self.eat(&TokenKind::Eq) {
+            let rhs = self.parse_expr();
+            let end = self.expect(&TokenKind::Semi, "`;`");
+            let sp = lhs.span.merge(end);
+            let id = self.fresh_id();
+            self.attach_leading_comments(
+                start_tok.span.start,
+                CommentAnchor::Node { id: id.clone() },
+            );
+            self.attach_trailing_comment(line, CommentAnchor::Node { id: id.clone() });
+            let Some(target) = expr_to_lvalue(&lhs) else {
+                self.push_err(
+                    ErrorCode::ErrTomlSyntax,
+                    lhs.span,
+                    "invalid assignment target",
+                );
+                return Stmt::new(
+                    id,
+                    StmtKind::Assign {
+                        target: LValue::Var {
+                            name: "_invalid".to_owned(),
+                            span: lhs.span,
+                        },
+                        value: rhs,
+                    },
+                    sp,
+                );
+            };
+            return Stmt::new(id, StmtKind::Assign { target, value: rhs }, sp);
+        }
+
+        // Compound assignment `+=`, `-=`, etc.
+        let aug_op = if matches!(self.peek().kind, TokenKind::PlusEq) {
+            Some(BinaryOp::Add)
+        } else if matches!(self.peek().kind, TokenKind::MinusEq) {
+            Some(BinaryOp::Sub)
+        } else if matches!(self.peek().kind, TokenKind::StarEq) {
+            Some(BinaryOp::Mul)
+        } else if matches!(self.peek().kind, TokenKind::SlashEq) {
+            Some(BinaryOp::Div)
+        } else if matches!(self.peek().kind, TokenKind::PercentEq) {
+            Some(BinaryOp::Mod)
+        } else if matches!(self.peek().kind, TokenKind::AmpEq) {
+            Some(BinaryOp::BitAnd)
+        } else if matches!(self.peek().kind, TokenKind::PipeEq) {
+            Some(BinaryOp::BitOr)
+        } else if matches!(self.peek().kind, TokenKind::CaretEq) {
+            Some(BinaryOp::BitXor)
+        } else if matches!(self.peek().kind, TokenKind::ShlEq) {
+            Some(BinaryOp::Shl)
+        } else if matches!(self.peek().kind, TokenKind::ShrEq) {
+            Some(BinaryOp::Shr)
+        } else {
+            None
+        };
+
+        if let Some(op) = aug_op {
+            let _ = self.bump();
+            let rhs = self.parse_expr();
+            let end = self.expect(&TokenKind::Semi, "`;`");
+            let sp = lhs.span.merge(end);
+            let id = self.fresh_id();
+            self.attach_leading_comments(
+                start_tok.span.start,
+                CommentAnchor::Node { id: id.clone() },
+            );
+            self.attach_trailing_comment(line, CommentAnchor::Node { id: id.clone() });
+            let Some(target) = expr_to_lvalue(&lhs) else {
+                self.push_err(
+                    ErrorCode::ErrTomlSyntax,
+                    lhs.span,
+                    "invalid compound assignment target",
+                );
+                return Stmt::new(
+                    id,
+                    StmtKind::Assign {
+                        target: LValue::Var {
+                            name: "_invalid".to_owned(),
+                            span: lhs.span,
+                        },
+                        value: rhs,
+                    },
+                    sp,
+                );
+            };
+            let value = Expr::new(
+                ExprKind::Binary {
+                    op,
+                    left: Box::new(lhs),
+                    right: Box::new(rhs),
+                },
+                sp,
+            );
+            return Stmt::new(id, StmtKind::Assign { target, value }, sp);
+        }
+
+        let end = if self.eat(&TokenKind::Semi) {
+            self.peek().span
+        } else {
+            lhs.span
+        };
+        let sp = lhs.span.merge(end);
+        let id = self.fresh_id();
+        self.attach_leading_comments(start_tok.span.start, CommentAnchor::Node { id: id.clone() });
+        self.attach_trailing_comment(line, CommentAnchor::Node { id: id.clone() });
+
+        match lhs.kind {
+            ExprKind::Call { callee, args } => Stmt::new(id, StmtKind::Call { callee, args }, sp),
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } => {
+                if let ExprKind::Ident(ref label) = receiver.kind
+                    && let Some(&hw_kind) = self.hw_by_label.get(label)
+                    && let Some(hw_stmt) = self.lower_hardware_method_stmt(
+                        id.clone(),
+                        label,
+                        hw_kind,
+                        &method,
+                        &args,
+                        sp,
+                    )
+                {
+                    return hw_stmt;
+                }
+                if let Some(recv_lv) = expr_to_lvalue(&receiver) {
+                    Stmt::new(
+                        id,
+                        StmtKind::MethodCall {
+                            receiver: recv_lv,
+                            method,
+                            args,
+                        },
+                        sp,
+                    )
+                } else {
+                    let raw = self
+                        .src
+                        .get(
+                            usize::try_from(sp.start).unwrap_or(0)
+                                ..usize::try_from(sp.end).unwrap_or(0),
+                        )
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned();
+                    Stmt::new(
+                        id,
+                        StmtKind::Foreign {
+                            language: LanguageId::Rust.as_str().to_owned(),
+                            fidelity: ForeignFidelity::F0,
+                            text: raw,
+                            pack_hint: None,
+                        },
+                        sp,
+                    )
+                }
+            }
+            ExprKind::Foreign { language, text } => Stmt::new(
+                id,
+                StmtKind::Foreign {
+                    language,
+                    fidelity: ForeignFidelity::F0,
+                    text,
+                    pack_hint: None,
+                },
+                sp,
+            ),
+            ExprKind::Literal(_)
+            | ExprKind::Ident(_)
+            | ExprKind::Index { .. }
+            | ExprKind::Field { .. }
+            | ExprKind::Unary { .. }
+            | ExprKind::Binary { .. } => {
+                // Tail return expression inside a function body (no trailing `;`)
+                Stmt::new(id, StmtKind::Return { value: Some(lhs) }, sp)
+            }
+        }
+    }
+
+    fn lower_hardware_method_stmt(
+        &mut self,
+        id: NodeId,
+        label: &str,
+        hw_kind: HardwareKind,
+        method: &str,
+        args: &[CallArg],
+        span: Span,
+    ) -> Option<Stmt> {
+        let pin_arg = CallArg {
+            name: None,
+            value: Expr::new(ExprKind::Ident(label.to_owned()), span),
+            span,
+        };
+        match (hw_kind, method) {
+            (HardwareKind::DigitalOut | HardwareKind::DigitalBidirectional, "set_high") => {
+                Some(Stmt::new(
+                    id,
+                    StmtKind::Call {
+                        callee: "DIGITAL_WRITE".to_owned(),
+                        args: vec![
+                            pin_arg,
+                            CallArg {
+                                name: None,
+                                value: Expr::new(ExprKind::Literal(Literal::Bool(true)), span),
+                                span,
+                            },
+                        ],
+                    },
+                    span,
+                ))
+            }
+            (HardwareKind::DigitalOut | HardwareKind::DigitalBidirectional, "set_low") => {
+                Some(Stmt::new(
+                    id,
+                    StmtKind::Call {
+                        callee: "DIGITAL_WRITE".to_owned(),
+                        args: vec![
+                            pin_arg,
+                            CallArg {
+                                name: None,
+                                value: Expr::new(ExprKind::Literal(Literal::Bool(false)), span),
+                                span,
+                            },
+                        ],
+                    },
+                    span,
+                ))
+            }
+            (HardwareKind::DigitalOut | HardwareKind::DigitalBidirectional, "write")
+                if args.len() == 1 =>
+            {
+                let v = args.first()?.value.clone();
+                Some(Stmt::new(
+                    id,
+                    StmtKind::Call {
+                        callee: "DIGITAL_WRITE".to_owned(),
+                        args: vec![
+                            pin_arg,
+                            CallArg {
+                                name: None,
+                                value: v,
+                                span,
+                            },
+                        ],
+                    },
+                    span,
+                ))
+            }
+            (HardwareKind::PwmOut, "write_duty_code" | "write_duty_u16") if args.len() == 1 => {
+                let v = args.first()?.value.clone();
+                let pwm_codec =
+                    if method == "write_duty_u16" && self.ctx.codecs.contains_key("mpy_pwm_u16") {
+                        "mpy_pwm_u16".to_owned()
+                    } else {
+                        default_pwm_codec_id(self.ctx)
+                    };
+                let max_n = self
+                    .ctx
+                    .codecs
+                    .get(&pwm_codec)
+                    .map_or(65_535_i128, |c| i128::from(c.n_max));
+                if let Some(cval) = eval_const_int(&v)
+                    && !(0..=max_n).contains(&cval)
+                {
+                    self.push_warn(
+                        ErrorCode::WarnDutyClamped,
+                        v.span,
+                        format!(
+                            "`{method}({cval})` exceeds PWM range [0, {max_n}] for `{pwm_codec}` and will clamp"
+                        ),
+                    );
+                }
+                let code_to_analog = Expr::new(
+                    ExprKind::Call {
+                        callee: "CODE_TO_ANALOG".to_owned(),
+                        args: vec![
+                            CallArg {
+                                name: None,
+                                value: v,
+                                span,
+                            },
+                            CallArg {
+                                name: None,
+                                value: Expr::new(
+                                    ExprKind::Literal(Literal::String(pwm_codec)),
+                                    span,
+                                ),
+                                span,
+                            },
+                        ],
+                    },
+                    span,
+                );
+                let analog_to_duty = Expr::new(
+                    ExprKind::Call {
+                        callee: "ANALOG_TO_DUTY".to_owned(),
+                        args: vec![CallArg {
+                            name: None,
+                            value: code_to_analog,
+                            span,
+                        }],
+                    },
+                    span,
+                );
+                Some(Stmt::new(
+                    id,
+                    StmtKind::Call {
+                        callee: "PWM_WRITE".to_owned(),
+                        args: vec![
+                            pin_arg,
+                            CallArg {
+                                name: None,
+                                value: analog_to_duty,
+                                span,
+                            },
+                        ],
+                    },
+                    span,
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Pratt Expression Parser
+    // -----------------------------------------------------------------------
+
+    fn parse_expr(&mut self) -> Expr {
+        self.parse_expr_bp(0, 0)
+    }
+
+    fn parse_expr_bp(&mut self, min_bp: u8, depth: usize) -> Expr {
+        if depth > 64 {
+            let sp = self.peek().span;
+            self.push_err(
+                ErrorCode::ErrRecursionDepth,
+                sp,
+                "expression nesting exceeds Rust parser depth limit",
+            );
+            return Expr::new(ExprKind::Literal(Literal::Int(0)), sp);
+        }
+
+        let mut lhs = self.parse_prefix(depth);
+        let mut last_was_cmp = false;
+
+        loop {
+            // Postfix: `as Type`, `::Path`, `.field`, `.method(...)`, `[index]`, `(args...)`
+            if matches!(self.peek().kind, TokenKind::KwAs) {
+                let _ = self.bump();
+                let target_ty = self.parse_type();
+                let sp = lhs.span.merge(self.peek().span);
+                lhs = match target_ty {
+                    TypeRef::Scalar {
+                        ty: ScalarType::Real | ScalarType::Lreal,
+                    } => Expr::new(
+                        ExprKind::Call {
+                            callee: "DINT_TO_REAL".to_owned(),
+                            args: vec![CallArg {
+                                name: None,
+                                value: lhs,
+                                span: sp,
+                            }],
+                        },
+                        sp,
+                    ),
+                    // `index as usize` -> strip Rust-only indexing cast transparently
+                    TypeRef::Named { ref name } if name == "usize" => lhs,
+                    TypeRef::Void
+                    | TypeRef::Scalar { .. }
+                    | TypeRef::Array { .. }
+                    | TypeRef::Named { .. }
+                    | TypeRef::Fb { .. } => Expr::new(
+                        ExprKind::Call {
+                            callee: "REAL_TO_DINT".to_owned(),
+                            args: vec![CallArg {
+                                name: None,
+                                value: lhs,
+                                span: sp,
+                            }],
+                        },
+                        sp,
+                    ),
+                };
+                last_was_cmp = false;
+                continue;
+            }
+            if matches!(self.peek().kind, TokenKind::ColonColon) {
+                let _ = self.bump();
+                let (seg, seg_sp) = self.expect_ident("path segment");
+                let sp = lhs.span.merge(seg_sp);
+                if let ExprKind::Ident(base) = lhs.kind {
+                    lhs = Expr::new(ExprKind::Ident(format!("{base}::{seg}")), sp);
+                } else {
+                    lhs = Expr::new(
+                        ExprKind::Field {
+                            base: Box::new(lhs),
+                            field: seg,
+                        },
+                        sp,
+                    );
+                }
+                last_was_cmp = false;
+                continue;
+            }
+            if matches!(self.peek().kind, TokenKind::Dot) {
+                let _ = self.bump();
+                let (field, fspan) = self.expect_ident("field or method");
+                if self.eat(&TokenKind::LParen) {
+                    let args = self.parse_call_args(depth);
+                    let end_sp = self.expect(&TokenKind::RParen, "`)`");
+                    let sp = lhs.span.merge(end_sp);
+                    lhs = self.lower_method_call_expr(lhs, field, args, sp);
+                } else if matches!(&lhs.kind, ExprKind::Ident(s) if s == "__PROGRAM_SELF__") {
+                    lhs = Expr::new(ExprKind::Ident(field), lhs.span.merge(fspan));
+                } else {
+                    let sp = lhs.span.merge(fspan);
+                    lhs = Expr::new(
+                        ExprKind::Field {
+                            base: Box::new(lhs),
+                            field,
+                        },
+                        sp,
+                    );
+                }
+                last_was_cmp = false;
+                continue;
+            }
+            if matches!(self.peek().kind, TokenKind::LBracket) {
+                let _ = self.bump();
+                let index = self.parse_expr_bp(0, depth.saturating_add(1));
+                let end_sp = self.expect(&TokenKind::RBracket, "`]`");
+                let sp = lhs.span.merge(end_sp);
+                lhs = Expr::new(
+                    ExprKind::Index {
+                        base: Box::new(lhs),
+                        index: Box::new(index),
+                    },
+                    sp,
+                );
+                last_was_cmp = false;
+                continue;
+            }
+            if matches!(self.peek().kind, TokenKind::LParen) {
+                let _ = self.bump();
+                let args = self.parse_call_args(depth);
+                let end_sp = self.expect(&TokenKind::RParen, "`)`");
+                let sp = lhs.span.merge(end_sp);
+                lhs = self.lower_call_expr(lhs, args, sp);
+                last_was_cmp = false;
+                continue;
+            }
+
+            let Some((l_bp, r_bp, op, is_cmp)) = infix_binding_power(&self.peek().kind) else {
+                break;
+            };
+            if l_bp < min_bp {
+                break;
+            }
+            if is_cmp && last_was_cmp {
+                let sp = self.peek().span;
+                self.push_err(
+                    ErrorCode::ErrTomlSyntax,
+                    sp,
+                    "chained comparisons are not allowed; use explicit `&&`",
+                );
+            }
+            let _ = self.bump();
+            let rhs = self.parse_expr_bp(r_bp, depth.saturating_add(1));
+            let sp = lhs.span.merge(rhs.span);
+            lhs = Expr::new(
+                ExprKind::Binary {
+                    op,
+                    left: Box::new(lhs),
+                    right: Box::new(rhs),
+                },
+                sp,
+            );
+            last_was_cmp = is_cmp;
+        }
+
+        lhs
+    }
+
+    fn parse_prefix(&mut self, depth: usize) -> Expr {
+        let tok = self.peek().clone();
+        if let TokenKind::IntLit(v) = tok.kind {
+            let _ = self.bump();
+            Expr::new(ExprKind::Literal(Literal::Int(v)), tok.span)
+        } else if let TokenKind::FloatLit(v) = tok.kind {
+            let _ = self.bump();
+            Expr::new(ExprKind::Literal(Literal::Float(v)), tok.span)
+        } else if let TokenKind::StrLit(s) = tok.kind {
+            let _ = self.bump();
+            Expr::new(ExprKind::Literal(Literal::String(s)), tok.span)
+        } else if matches!(tok.kind, TokenKind::KwTrue) {
+            let _ = self.bump();
+            Expr::new(ExprKind::Literal(Literal::Bool(true)), tok.span)
+        } else if matches!(tok.kind, TokenKind::KwFalse) {
+            let _ = self.bump();
+            Expr::new(ExprKind::Literal(Literal::Bool(false)), tok.span)
+        } else if matches!(tok.kind, TokenKind::KwSelfLower) {
+            let _ = self.bump();
+            let name = if self.in_fb_owner.is_some() {
+                "THIS".to_owned()
+            } else if self.in_program_impl {
+                "__PROGRAM_SELF__".to_owned()
+            } else {
+                "self".to_owned()
+            };
+            Expr::new(ExprKind::Ident(name), tok.span)
+        } else if let TokenKind::Ident(name) = tok.kind {
+            let _ = self.bump();
+            // Macro expression `vec![...]`, `format!(...)` -> Expr::Foreign(F0)
+            if matches!(self.peek().kind, TokenKind::Bang) {
+                let _ = self.bump();
+                let end_sp = self.skip_delimited_group();
+                let sp = tok.span.merge(end_sp);
+                let raw = self
+                    .src
+                    .get(
+                        usize::try_from(sp.start).unwrap_or(0)
+                            ..usize::try_from(sp.end).unwrap_or(0),
+                    )
+                    .unwrap_or("")
+                    .to_owned();
+                return Expr::new(
+                    ExprKind::Foreign {
+                        language: LanguageId::Rust.as_str().to_owned(),
+                        text: raw,
+                    },
+                    sp,
+                );
+            }
+            Expr::new(ExprKind::Ident(name), tok.span)
+        } else if matches!(tok.kind, TokenKind::Minus) {
+            let _ = self.bump();
+            let operand = self.parse_expr_bp(90, depth.saturating_add(1));
+            let sp = tok.span.merge(operand.span);
+            Expr::new(
+                ExprKind::Unary {
+                    op: UnaryOp::Neg,
+                    operand: Box::new(operand),
+                },
+                sp,
+            )
+        } else if matches!(tok.kind, TokenKind::Bang) {
+            let _ = self.bump();
+            let operand = self.parse_expr_bp(90, depth.saturating_add(1));
+            let sp = tok.span.merge(operand.span);
+            Expr::new(
+                ExprKind::Unary {
+                    op: UnaryOp::Not,
+                    operand: Box::new(operand),
+                },
+                sp,
+            )
+        } else if matches!(tok.kind, TokenKind::Amp) {
+            let _ = self.bump();
+            let _ = self.eat(&TokenKind::KwMut);
+            self.parse_expr_bp(90, depth.saturating_add(1))
+        } else if matches!(tok.kind, TokenKind::LParen) {
+            let _ = self.bump();
+            let inner = self.parse_expr_bp(0, depth.saturating_add(1));
+            let _ = self.expect(&TokenKind::RParen, "`)`");
+            inner
+        } else if matches!(tok.kind, TokenKind::LBracket) {
+            let end_sp = self.skip_delimited_group();
+            let sp = tok.span.merge(end_sp);
+            let raw = self
+                .src
+                .get(usize::try_from(sp.start).unwrap_or(0)..usize::try_from(sp.end).unwrap_or(0))
+                .unwrap_or("[]")
+                .to_owned();
+            Expr::new(
+                ExprKind::Foreign {
+                    language: LanguageId::Rust.as_str().to_owned(),
+                    text: raw,
+                },
+                sp,
+            )
+        } else {
+            self.push_err(
+                ErrorCode::ErrTomlSyntax,
+                tok.span,
+                format!("unexpected token `{:?}` in Rust expression", tok.kind),
+            );
+            let _ = self.bump();
+            Expr::new(ExprKind::Literal(Literal::Int(0)), tok.span)
+        }
+    }
+
+    fn parse_call_args(&mut self, depth: usize) -> Vec<CallArg> {
+        let mut args = Vec::new();
+        while !self.is_eof() && !matches!(self.peek().kind, TokenKind::RParen) {
+            let before = self.pos;
+            let value = self.parse_expr_bp(0, depth.saturating_add(1));
+            let sp = value.span;
+            args.push(CallArg {
+                name: None,
+                value,
+                span: sp,
+            });
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+            if self.pos == before {
+                break;
+            }
+        }
+        args
+    }
+
+    fn lower_call_expr(&mut self, callee_expr: Expr, args: Vec<CallArg>, span: Span) -> Expr {
+        let ExprKind::Ident(callee) = callee_expr.kind else {
+            return Expr::new(
+                ExprKind::Call {
+                    callee: "_call".to_owned(),
+                    args,
+                },
+                span,
+            );
+        };
+        match callee.as_str() {
+            "delay_ms" => {
+                self.imports.insert("std.rust.*".to_owned());
+                Expr::new(
+                    ExprKind::Call {
+                        callee: "WAIT_TIME".to_owned(),
+                        args,
+                    },
+                    span,
+                )
+            }
+            "delay_us" => {
+                self.imports.insert("std.rust.*".to_owned());
+                Expr::new(
+                    ExprKind::Call {
+                        callee: "WAIT_TIME_US".to_owned(),
+                        args,
+                    },
+                    span,
+                )
+            }
+            "millis" => {
+                self.imports.insert("std.rust.*".to_owned());
+                Expr::new(
+                    ExprKind::Call {
+                        callee: "MILLIS".to_owned(),
+                        args,
+                    },
+                    span,
+                )
+            }
+            "micros" => {
+                self.imports.insert("std.rust.*".to_owned());
+                Expr::new(
+                    ExprKind::Call {
+                        callee: "MICROS".to_owned(),
+                        args,
+                    },
+                    span,
+                )
+            }
+            "hal_println" => {
+                self.imports.insert("std.rust.*".to_owned());
+                Expr::new(
+                    ExprKind::Call {
+                        callee: "Serial.println".to_owned(),
+                        args,
+                    },
+                    span,
+                )
+            }
+            _ => Expr::new(ExprKind::Call { callee, args }, span),
+        }
+    }
+
+    fn lower_method_call_expr(
+        &mut self,
+        receiver: Expr,
+        method: String,
+        args: Vec<CallArg>,
+        span: Span,
+    ) -> Expr {
+        // Hardware Pin/ADC read methods (`btn.read()`, `pot.read_code()`, `pot.read_u16()`)
+        if let ExprKind::Ident(ref label) = receiver.kind
+            && let Some(&hw_kind) = self.hw_by_label.get(label)
+        {
+            match (hw_kind, method.as_str()) {
+                (
+                    HardwareKind::DigitalIn
+                    | HardwareKind::DigitalOut
+                    | HardwareKind::DigitalBidirectional,
+                    "read",
+                ) if args.is_empty() => {
+                    return Expr::new(
+                        ExprKind::Call {
+                            callee: "DIGITAL_READ".to_owned(),
+                            args: vec![CallArg {
+                                name: None,
+                                value: receiver,
+                                span,
+                            }],
+                        },
+                        span,
+                    );
+                }
+                (HardwareKind::AnalogIn, "read_code") if args.is_empty() => {
+                    let codec_id = default_adc_codec_id(self.ctx);
+                    return Expr::new(
+                        ExprKind::Call {
+                            callee: "ANALOG_TO_CODE".to_owned(),
+                            args: vec![
+                                CallArg {
+                                    name: None,
+                                    value: receiver,
+                                    span,
+                                },
+                                CallArg {
+                                    name: None,
+                                    value: Expr::new(
+                                        ExprKind::Literal(Literal::String(codec_id)),
+                                        span,
+                                    ),
+                                    span,
+                                },
+                            ],
+                        },
+                        span,
+                    );
+                }
+                (HardwareKind::AnalogIn, "read_u16") if args.is_empty() => {
+                    let codec_id = if self.ctx.codecs.contains_key("mpy_adc_u16") {
+                        "mpy_adc_u16".to_owned()
+                    } else {
+                        default_adc_codec_id(self.ctx)
+                    };
+                    return Expr::new(
+                        ExprKind::Call {
+                            callee: "ANALOG_TO_CODE".to_owned(),
+                            args: vec![
+                                CallArg {
+                                    name: None,
+                                    value: receiver,
+                                    span,
+                                },
+                                CallArg {
+                                    name: None,
+                                    value: Expr::new(
+                                        ExprKind::Literal(Literal::String(codec_id)),
+                                        span,
+                                    ),
+                                    span,
+                                },
+                            ],
+                        },
+                        span,
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        // Standard numeric methods (`x.abs()`, `a.min(b)`, `a.max(b)`)
+        if method == "abs" && args.is_empty() {
+            return Expr::new(
+                ExprKind::Call {
+                    callee: "ABS".to_owned(),
+                    args: vec![CallArg {
+                        name: None,
+                        value: receiver,
+                        span,
+                    }],
+                },
+                span,
+            );
+        }
+        if (method == "min" || method == "max") && args.len() == 1 {
+            let mut full = vec![CallArg {
+                name: None,
+                value: receiver,
+                span,
+            }];
+            full.extend(args);
+            return Expr::new(
+                ExprKind::Call {
+                    callee: if method == "min" {
+                        "MIN".to_owned()
+                    } else {
+                        "MAX".to_owned()
+                    },
+                    args: full,
+                },
+                span,
+            );
+        }
+
+        Expr::new(
+            ExprKind::MethodCall {
+                receiver: Box::new(receiver),
+                method,
+                args,
+            },
+            span,
+        )
+    }
+
+    fn parse_type(&mut self) -> TypeRef {
+        if self.eat(&TokenKind::LParen) {
+            let _ = self.expect(&TokenKind::RParen, "`)`");
+            return TypeRef::Void;
+        }
+        if self.eat(&TokenKind::LBracket) {
+            let elem = self.parse_type();
+            let _ = self.expect(&TokenKind::Semi, "`;`");
+            let len_expr = self.parse_expr();
+            let len = eval_const_int(&len_expr)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0);
+            let _ = self.expect(&TokenKind::RBracket, "`]`");
+            return TypeRef::Array {
+                elem: Box::new(elem),
+                len,
+            };
+        }
+        if self.eat(&TokenKind::KwSelfUpper) {
+            return TypeRef::Named {
+                name: "Self".to_owned(),
+            };
+        }
+        let (name, _) = self.expect_ident("type");
+        if let Some(s) = parse_scalar_type_name(&name) {
+            return TypeRef::scalar(s);
+        }
+        if name == "String" {
+            return TypeRef::scalar(ScalarType::String { max_len: 128 });
+        }
+        if self.fb_names.contains(&name) {
+            return TypeRef::Fb {
+                fb_kind: FbKind::User { fb_name: name },
+            };
+        }
+        TypeRef::Named { name }
+    }
+
+    fn infer_expr_type(&self, expr: &Expr) -> TypeRef {
+        match &expr.kind {
+            ExprKind::Literal(Literal::Bool(_)) => TypeRef::scalar(ScalarType::Bool),
+            ExprKind::Literal(Literal::Int(_)) => TypeRef::scalar(self.ctx.c_int_asl_type()),
+            ExprKind::Literal(Literal::Float(_)) => TypeRef::scalar(ScalarType::Real),
+            ExprKind::Literal(Literal::String(_)) => {
+                TypeRef::scalar(ScalarType::String { max_len: 128 })
+            }
+            ExprKind::Literal(Literal::TimeUs(_))
+            | ExprKind::Ident(_)
+            | ExprKind::Index { .. }
+            | ExprKind::Field { .. }
+            | ExprKind::Call { .. }
+            | ExprKind::MethodCall { .. }
+            | ExprKind::Unary { .. }
+            | ExprKind::Binary { .. }
+            | ExprKind::Foreign { .. } => TypeRef::scalar(self.ctx.c_int_asl_type()),
+        }
+    }
+
+    fn skip_delimited_group(&mut self) -> Span {
+        let open = self.peek().kind.clone();
+        let close = if matches!(open, TokenKind::LParen) {
+            TokenKind::RParen
+        } else if matches!(open, TokenKind::LBracket) {
+            TokenKind::RBracket
+        } else if matches!(open, TokenKind::LBrace) {
+            TokenKind::RBrace
+        } else {
+            return self.bump().span;
+        };
+        let mut end = self.bump().span;
+        let mut depth = 1usize;
+        while !self.is_eof() && depth > 0 {
+            let t = self.bump();
+            end = t.span;
+            if t.kind == open {
+                depth = depth.saturating_add(1);
+            } else if t.kind == close {
+                depth = depth.saturating_sub(1);
+            }
+        }
+        end
+    }
+
+    fn consume_foreign_item(&mut self, start_span: Span) -> (String, Span) {
+        let mut end = start_span;
+        let mut consumed = false;
+        while !self.is_eof() {
+            if matches!(self.peek().kind, TokenKind::Semi) {
+                end = self.bump().span;
+                consumed = true;
+                break;
+            }
+            if matches!(self.peek().kind, TokenKind::LBrace) {
+                end = self.skip_delimited_group();
+                consumed = true;
+                break;
+            }
+            end = self.bump().span;
+            consumed = true;
+        }
+        if !consumed && !self.is_eof() {
+            end = self.bump().span;
+        }
+        let sp = start_span.merge(end);
+        let raw = self
+            .src
+            .get(usize::try_from(sp.start).unwrap_or(0)..usize::try_from(sp.end).unwrap_or(0))
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        (raw, sp)
+    }
+
+    fn consume_foreign_stmt(&mut self, start_span: Span) -> (String, Span) {
+        self.consume_foreign_item(start_span)
+    }
+}
+
+static EOF_TOKEN: Token = Token {
+    kind: TokenKind::Eof,
+    span: Span { start: 0, end: 0 },
+    line: 1,
+};
+
+fn parse_hal_hw_type(name: &str) -> Option<HardwareKind> {
+    match name {
+        "PinOut" => Some(HardwareKind::DigitalOut),
+        "PinIn" => Some(HardwareKind::DigitalIn),
+        "AdcPin" => Some(HardwareKind::AnalogIn),
+        "PwmPin" => Some(HardwareKind::PwmOut),
+        _ => None,
+    }
+}
+
+fn parse_scalar_type_name(name: &str) -> Option<ScalarType> {
+    match name {
+        "bool" => Some(ScalarType::Bool),
+        "i8" => Some(ScalarType::Sint),
+        "i16" => Some(ScalarType::Int),
+        "i32" => Some(ScalarType::Dint),
+        "i64" => Some(ScalarType::Lint),
+        "u8" => Some(ScalarType::Usint),
+        "u16" => Some(ScalarType::Uint),
+        "u32" => Some(ScalarType::Udint),
+        "u64" => Some(ScalarType::Ulint),
+        "f32" => Some(ScalarType::Real),
+        "f64" => Some(ScalarType::Lreal),
+        _ => None,
+    }
+}
+
+fn is_default_or_repeat_array_init(expr: &Expr, ty: &TypeRef) -> bool {
+    if matches!(ty, TypeRef::Array { .. }) && matches!(expr.kind, ExprKind::Foreign { .. }) {
+        return true;
+    }
+    if let ExprKind::Call { callee, args } = &expr.kind
+        && args.is_empty()
+        && (callee.ends_with("::default") || callee == "String::new")
+    {
+        return true;
+    }
+    false
+}
+
+fn extract_path_tail(expr: &Expr) -> Option<String> {
+    if let ExprKind::Ident(s) = &expr.kind {
+        return Some(s.rsplit("::").next().unwrap_or(s).to_owned());
+    }
+    None
+}
+
+const fn infix_binding_power(kind: &TokenKind) -> Option<(u8, u8, BinaryOp, bool)> {
+    if matches!(kind, TokenKind::PipePipe) {
+        Some((10, 11, BinaryOp::Or, false))
+    } else if matches!(kind, TokenKind::AmpAmp) {
+        Some((20, 21, BinaryOp::And, false))
+    } else if matches!(kind, TokenKind::EqEq) {
+        Some((30, 31, BinaryOp::Eq, true))
+    } else if matches!(kind, TokenKind::BangEq) {
+        Some((30, 31, BinaryOp::Ne, true))
+    } else if matches!(kind, TokenKind::Lt) {
+        Some((30, 31, BinaryOp::Lt, true))
+    } else if matches!(kind, TokenKind::Le) {
+        Some((30, 31, BinaryOp::Le, true))
+    } else if matches!(kind, TokenKind::Gt) {
+        Some((30, 31, BinaryOp::Gt, true))
+    } else if matches!(kind, TokenKind::Ge) {
+        Some((30, 31, BinaryOp::Ge, true))
+    } else if matches!(kind, TokenKind::Pipe) {
+        Some((40, 41, BinaryOp::BitOr, false))
+    } else if matches!(kind, TokenKind::Caret) {
+        Some((45, 46, BinaryOp::BitXor, false))
+    } else if matches!(kind, TokenKind::Amp) {
+        Some((50, 51, BinaryOp::BitAnd, false))
+    } else if matches!(kind, TokenKind::Shl) {
+        Some((60, 61, BinaryOp::Shl, false))
+    } else if matches!(kind, TokenKind::Shr) {
+        Some((60, 61, BinaryOp::Shr, false))
+    } else if matches!(kind, TokenKind::Plus) {
+        Some((70, 71, BinaryOp::Add, false))
+    } else if matches!(kind, TokenKind::Minus) {
+        Some((70, 71, BinaryOp::Sub, false))
+    } else if matches!(kind, TokenKind::Star) {
+        Some((80, 81, BinaryOp::Mul, false))
+    } else if matches!(kind, TokenKind::Slash) {
+        Some((80, 81, BinaryOp::Div, false))
+    } else if matches!(kind, TokenKind::Percent) {
+        Some((80, 81, BinaryOp::Mod, false))
+    } else {
+        None
+    }
+}
+
+fn expr_to_lvalue(expr: &Expr) -> Option<LValue> {
+    match &expr.kind {
+        ExprKind::Ident(name) => Some(LValue::Var {
+            name: name.clone(),
+            span: expr.span,
+        }),
+        ExprKind::Field { base, field } => Some(LValue::Field {
+            base: Box::new(expr_to_lvalue(base)?),
+            field: field.clone(),
+            span: expr.span,
+        }),
+        ExprKind::Index { base, index } => Some(LValue::Index {
+            base: Box::new(expr_to_lvalue(base)?),
+            index: index.clone(),
+            span: expr.span,
+        }),
+        ExprKind::Literal(_)
+        | ExprKind::Call { .. }
+        | ExprKind::MethodCall { .. }
+        | ExprKind::Unary { .. }
+        | ExprKind::Binary { .. }
+        | ExprKind::Foreign { .. } => None,
+    }
+}
+
+fn eval_const_int(expr: &Expr) -> Option<i128> {
+    match &expr.kind {
+        ExprKind::Literal(Literal::Int(n)) => Some(*n),
+        ExprKind::Unary {
+            op: UnaryOp::Neg,
+            operand,
+        } => eval_const_int(operand).map(|v| -v),
+        ExprKind::Literal(
+            Literal::Bool(_) | Literal::Float(_) | Literal::TimeUs(_) | Literal::String(_),
+        )
+        | ExprKind::Ident(_)
+        | ExprKind::Index { .. }
+        | ExprKind::Field { .. }
+        | ExprKind::Call { .. }
+        | ExprKind::MethodCall { .. }
+        | ExprKind::Unary {
+            op: UnaryOp::Pos | UnaryOp::Not | UnaryOp::BitNot,
+            ..
+        }
+        | ExprKind::Binary { .. }
+        | ExprKind::Foreign { .. } => None,
+    }
+}
+
+fn find_blocking_calls(stmts: &[Stmt], out: &mut Vec<Span>) {
+    for st in stmts {
+        match &st.kind {
+            StmtKind::Call { callee, .. }
+                if matches!(callee.as_str(), "WAIT_TIME" | "WAIT_TIME_US") =>
+            {
+                out.push(st.span);
+            }
+            StmtKind::Wait { .. } => out.push(st.span),
+            StmtKind::If {
+                then_body,
+                elif_arms,
+                else_body,
+                ..
+            } => {
+                find_blocking_calls(then_body, out);
+                for arm in elif_arms {
+                    find_blocking_calls(&arm.body, out);
+                }
+                find_blocking_calls(else_body, out);
+            }
+            StmtKind::While { body, .. } | StmtKind::For { body, .. } => {
+                find_blocking_calls(body, out);
+            }
+            StmtKind::Switch { cases, default, .. } => {
+                for c in cases {
+                    find_blocking_calls(&c.body, out);
+                }
+                if let Some(d) = default {
+                    find_blocking_calls(d, out);
+                }
+            }
+            StmtKind::Assign { .. }
+            | StmtKind::Call { .. }
+            | StmtKind::MethodCall { .. }
+            | StmtKind::FbInvoke { .. }
+            | StmtKind::Break
+            | StmtKind::Continue
+            | StmtKind::Return { .. }
+            | StmtKind::Foreign { .. } => {}
+        }
+    }
+}
+
+fn extract_analog_to_code_codec(expr: &Expr) -> Option<String> {
+    if let ExprKind::Call { callee, args } = &expr.kind
+        && callee == "ANALOG_TO_CODE"
+        && let Some(arg1) = args.get(1)
+        && let ExprKind::Literal(Literal::String(codec_id)) = &arg1.value.kind
+    {
+        return Some(codec_id.clone());
+    }
+    None
+}
+
+fn collect_code_assigned_vars(stmts: &[Stmt], out: &mut BTreeMap<String, String>) {
+    for st in stmts {
+        match &st.kind {
+            StmtKind::Assign {
+                target: LValue::Var { name, .. },
+                value,
+            } => {
+                if let Some(codec_id) = extract_analog_to_code_codec(value) {
+                    out.entry(name.clone()).or_insert(codec_id);
+                }
+            }
+            StmtKind::If {
+                then_body,
+                elif_arms,
+                else_body,
+                ..
+            } => {
+                collect_code_assigned_vars(then_body, out);
+                for arm in elif_arms {
+                    collect_code_assigned_vars(&arm.body, out);
+                }
+                collect_code_assigned_vars(else_body, out);
+            }
+            StmtKind::While { body, .. } | StmtKind::For { body, .. } => {
+                collect_code_assigned_vars(body, out);
+            }
+            StmtKind::Switch { cases, default, .. } => {
+                for c in cases {
+                    collect_code_assigned_vars(&c.body, out);
+                }
+                if let Some(d) = default {
+                    collect_code_assigned_vars(d, out);
+                }
+            }
+            StmtKind::Assign { .. }
+            | StmtKind::Call { .. }
+            | StmtKind::MethodCall { .. }
+            | StmtKind::FbInvoke { .. }
+            | StmtKind::Break
+            | StmtKind::Continue
+            | StmtKind::Return { .. }
+            | StmtKind::Wait { .. }
+            | StmtKind::Foreign { .. } => {}
+        }
+    }
+}
+
+fn collect_for_counters(stmts: &[Stmt], out: &mut Vec<(String, Span)>) {
+    for st in stmts {
+        match &st.kind {
+            StmtKind::For { counter, body, .. } => {
+                out.push((counter.clone(), st.span));
+                collect_for_counters(body, out);
+            }
+            StmtKind::If {
+                then_body,
+                elif_arms,
+                else_body,
+                ..
+            } => {
+                collect_for_counters(then_body, out);
+                for arm in elif_arms {
+                    collect_for_counters(&arm.body, out);
+                }
+                collect_for_counters(else_body, out);
+            }
+            StmtKind::While { body, .. } => collect_for_counters(body, out),
+            StmtKind::Switch { cases, default, .. } => {
+                for c in cases {
+                    collect_for_counters(&c.body, out);
+                }
+                if let Some(d) = default {
+                    collect_for_counters(d, out);
+                }
+            }
+            StmtKind::Assign { .. }
+            | StmtKind::Call { .. }
+            | StmtKind::MethodCall { .. }
+            | StmtKind::FbInvoke { .. }
+            | StmtKind::Break
+            | StmtKind::Continue
+            | StmtKind::Return { .. }
+            | StmtKind::Wait { .. }
+            | StmtKind::Foreign { .. } => {}
+        }
+    }
+}

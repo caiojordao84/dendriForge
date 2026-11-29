@@ -17,6 +17,8 @@ dendri-files = { path = "../crates/dendri-files" }
 dendri-frontend-core = { path = "../crates/dendri-frontend-core" }
 dendri-lang-cpp = { path = "../crates/dendri-lang-cpp" }
 dendri-lang-ladder = { path = "../crates/dendri-lang-ladder" }
+dendri-lang-micropython = { path = "../crates/dendri-lang-micropython" }
+dendri-lang-rust = { path = "../crates/dendri-lang-rust" }
 dendri-lang-sfc = { path = "../crates/dendri-lang-sfc" }
 dendri-lang-st = { path = "../crates/dendri-lang-st" }
 dendri-project = { path = "../crates/dendri-project" }
@@ -74,6 +76,20 @@ bench = false
 [[bin]]
 name = "lang_sfc"
 path = "fuzz_targets/lang_sfc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "lang_micropython"
+path = "fuzz_targets/lang_micropython.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "lang_rust"
+path = "fuzz_targets/lang_rust.rs"
 test = false
 doc = false
 bench = false

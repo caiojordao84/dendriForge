@@ -17,6 +17,8 @@ members = [
     "crates/dendri-frontend-core",
     "crates/dendri-lang-cpp",
     "crates/dendri-lang-ladder",
+    "crates/dendri-lang-micropython",
+    "crates/dendri-lang-rust",
     "crates/dendri-lang-sfc",
     "crates/dendri-lang-st",
     "crates/dendri-sync",
@@ -93,6 +95,8 @@ dendri-physics = { path = "crates/dendri-physics" }
 dendri-frontend-core = { path = "crates/dendri-frontend-core" }
 dendri-lang-cpp = { path = "crates/dendri-lang-cpp" }
 dendri-lang-ladder = { path = "crates/dendri-lang-ladder" }
+dendri-lang-micropython = { path = "crates/dendri-lang-micropython" }
+dendri-lang-rust = { path = "crates/dendri-lang-rust" }
 dendri-lang-sfc = { path = "crates/dendri-lang-sfc" }
 dendri-lang-st = { path = "crates/dendri-lang-st" }
 dendri-sync = { path = "crates/dendri-sync" }

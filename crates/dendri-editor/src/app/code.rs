@@ -1,4 +1,4 @@
-//! CodeStudio: C++, IEC ST, and ASL tabs, plus read-only Ladder and GRAFCET projections.
+//! CodeStudio: C++, IEC ST, MicroPython, Rust, and ASL tabs, plus read-only Ladder and GRAFCET projections.
 //! An invalid edit stays in `BoardDoc::dirty_buffers` and does not replace the last valid board.
 
 use super::DendriEditorApp;
@@ -11,6 +11,8 @@ use dendri_ast::{
 use dendri_frontend_core::{BoardContext, LanguageId};
 use dendri_lang_cpp::CppFrontend;
 use dendri_lang_ladder::project_network_to_statements;
+use dendri_lang_micropython::MicropythonFrontend;
+use dendri_lang_rust::RustFrontend;
 use dendri_lang_sfc::project_chart_to_statements;
 use dendri_lang_st::StFrontend;
 use dendri_project::{load_project_str, to_toml_string};
@@ -22,24 +24,38 @@ use egui::{Rect, Sense, Stroke, Vec2};
 
 const CPP_VIEW: &str = "cpp";
 const ST_VIEW: &str = "st";
+const MPY_VIEW: &str = "micropython";
+const RUST_VIEW: &str = "rust";
 const ASL_VIEW: &str = "asl";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Cpp,
     St,
+    Micropython,
+    Rust,
     Asl,
     Ladder,
     Grafcet,
 }
 
 impl Tab {
-    const ALL: [Self; 5] = [Self::Cpp, Self::St, Self::Asl, Self::Ladder, Self::Grafcet];
+    const ALL: [Self; 7] = [
+        Self::Cpp,
+        Self::St,
+        Self::Micropython,
+        Self::Rust,
+        Self::Asl,
+        Self::Ladder,
+        Self::Grafcet,
+    ];
 
     const fn label(self) -> &'static str {
         match self {
             Self::Cpp => "C++",
             Self::St => "IEC ST",
+            Self::Micropython => "MicroPython",
+            Self::Rust => "Rust",
             Self::Asl => "ASL",
             Self::Ladder => "Ladder projection",
             Self::Grafcet => "GRAFCET projection",
@@ -50,6 +66,8 @@ impl Tab {
         match self {
             Self::Cpp => "C++ source",
             Self::St => "IEC ST source",
+            Self::Micropython => "MicroPython source",
+            Self::Rust => "Rust HAL source",
             Self::Asl => "ASL source",
             Self::Ladder => "Ladder projection",
             Self::Grafcet => "GRAFCET projection",
@@ -58,7 +76,7 @@ impl Tab {
 
     const fn editable(self) -> bool {
         match self {
-            Self::Cpp | Self::St | Self::Asl => true,
+            Self::Cpp | Self::St | Self::Micropython | Self::Rust | Self::Asl => true,
             Self::Ladder | Self::Grafcet => false,
         }
     }
@@ -116,9 +134,13 @@ pub(super) struct CodeStudio {
     panel: Inspector,
     cpp_text: String,
     st_text: String,
+    mpy_text: String,
+    rust_text: String,
     asl_text: String,
     cpp_loaded: bool,
     st_loaded: bool,
+    mpy_loaded: bool,
+    rust_loaded: bool,
     asl_loaded: bool,
     diagnostics: Vec<String>,
     cursor: usize,
@@ -139,9 +161,13 @@ impl CodeStudio {
             panel: Inspector::Diagnostics,
             cpp_text: String::new(),
             st_text: String::new(),
+            mpy_text: String::new(),
+            rust_text: String::new(),
             asl_text: String::new(),
             cpp_loaded: false,
             st_loaded: false,
+            mpy_loaded: false,
+            rust_loaded: false,
             asl_loaded: false,
             diagnostics: Vec::new(),
             cursor: 0,
@@ -168,9 +194,13 @@ impl CodeStudio {
         self.bound_generation = generation;
         self.cpp_text.clear();
         self.st_text.clear();
+        self.mpy_text.clear();
+        self.rust_text.clear();
         self.asl_text.clear();
         self.cpp_loaded = false;
         self.st_loaded = false;
+        self.mpy_loaded = false;
+        self.rust_loaded = false;
         self.asl_loaded = false;
         self.diagnostics.clear();
         self.updated = false;
@@ -201,9 +231,13 @@ impl CodeStudio {
         self.bound_epoch = 0;
         self.cpp_text.clear();
         self.st_text.clear();
+        self.mpy_text.clear();
+        self.rust_text.clear();
         self.asl_text.clear();
         self.cpp_loaded = false;
         self.st_loaded = false;
+        self.mpy_loaded = false;
+        self.rust_loaded = false;
         self.asl_loaded = false;
         self.diagnostics.clear();
         self.updated = false;
@@ -214,8 +248,16 @@ impl CodeStudio {
         match self.tab {
             Tab::Cpp if !self.cpp_loaded => self.load_cpp(),
             Tab::St if !self.st_loaded => self.load_st(),
+            Tab::Micropython if !self.mpy_loaded => self.load_mpy(),
+            Tab::Rust if !self.rust_loaded => self.load_rust(),
             Tab::Asl if !self.asl_loaded => self.load_asl(),
-            Tab::Cpp | Tab::St | Tab::Asl | Tab::Ladder | Tab::Grafcet => {}
+            Tab::Cpp
+            | Tab::St
+            | Tab::Micropython
+            | Tab::Rust
+            | Tab::Asl
+            | Tab::Ladder
+            | Tab::Grafcet => {}
         }
     }
 
@@ -230,6 +272,14 @@ impl CodeStudio {
                 self.st_loaded = false;
                 self.load_st();
             }
+            Tab::Micropython => {
+                self.mpy_loaded = false;
+                self.load_mpy();
+            }
+            Tab::Rust => {
+                self.rust_loaded = false;
+                self.load_rust();
+            }
             Tab::Asl => {
                 self.asl_loaded = false;
                 self.load_asl();
@@ -242,6 +292,8 @@ impl CodeStudio {
         match self.tab {
             Tab::Cpp => self.apply_cpp(src),
             Tab::St => self.apply_st(src),
+            Tab::Micropython => self.apply_mpy(src),
+            Tab::Rust => self.apply_rust(src),
             Tab::Asl => self.apply_asl(src),
             Tab::Ladder | Tab::Grafcet => Ok(()),
         }
@@ -274,6 +326,43 @@ impl CodeStudio {
             let ctx = context_for(&doc.board);
             let frontend = StFrontend::new();
             match SyncEngine::new().apply_view_edit(doc, ST_VIEW, src, &frontend, &ctx, &catalog) {
+                Ok(report) => Apply::Ok(messages(&report.diagnostics)),
+                Err(err) => Apply::Err(messages(err.diagnostics()), err.to_string()),
+            }
+        } else {
+            Apply::NoBoard
+        };
+        self.finish_cpp(outcome)
+    }
+
+    pub(super) fn apply_mpy(&mut self, src: &str) -> Result<(), String> {
+        self.tab = Tab::Micropython;
+        self.mpy_text = src.to_owned();
+        self.mpy_loaded = true;
+        let catalog = self.catalog.clone();
+        let outcome = if let Some(doc) = self.doc.as_mut() {
+            let ctx = context_for(&doc.board);
+            let frontend = MicropythonFrontend::new();
+            match SyncEngine::new().apply_view_edit(doc, MPY_VIEW, src, &frontend, &ctx, &catalog) {
+                Ok(report) => Apply::Ok(messages(&report.diagnostics)),
+                Err(err) => Apply::Err(messages(err.diagnostics()), err.to_string()),
+            }
+        } else {
+            Apply::NoBoard
+        };
+        self.finish_cpp(outcome)
+    }
+
+    pub(super) fn apply_rust(&mut self, src: &str) -> Result<(), String> {
+        self.tab = Tab::Rust;
+        self.rust_text = src.to_owned();
+        self.rust_loaded = true;
+        let catalog = self.catalog.clone();
+        let outcome = if let Some(doc) = self.doc.as_mut() {
+            let ctx = context_for(&doc.board);
+            let frontend = RustFrontend::new();
+            match SyncEngine::new().apply_view_edit(doc, RUST_VIEW, src, &frontend, &ctx, &catalog)
+            {
                 Ok(report) => Apply::Ok(messages(&report.diagnostics)),
                 Err(err) => Apply::Err(messages(err.diagnostics()), err.to_string()),
             }
@@ -332,6 +421,8 @@ impl CodeStudio {
         self.updated = true;
         self.cpp_loaded = false;
         self.st_loaded = false;
+        self.mpy_loaded = false;
+        self.rust_loaded = false;
         self.diagnostics.clear();
         Ok(())
     }
@@ -341,6 +432,8 @@ impl CodeStudio {
         match self.tab {
             Tab::Cpp => self.cpp_text.clone(),
             Tab::St => self.st_text.clone(),
+            Tab::Micropython => self.mpy_text.clone(),
+            Tab::Rust => self.rust_text.clone(),
             Tab::Asl => self.asl_text.clone(),
             Tab::Ladder => derived_projection(self.board(), false),
             Tab::Grafcet => derived_projection(self.board(), true),
@@ -456,6 +549,34 @@ impl CodeStudio {
         self.st_loaded = true;
     }
 
+    fn load_mpy(&mut self) {
+        match self.project_mpy() {
+            CppLoad::Missing => {
+                self.mpy_text.clear();
+                self.diagnostics = vec!["No board loaded".to_owned()];
+            }
+            CppLoad::Ready { text, diagnostics } => {
+                self.mpy_text = text;
+                self.diagnostics = diagnostics;
+            }
+        }
+        self.mpy_loaded = true;
+    }
+
+    fn load_rust(&mut self) {
+        match self.project_rust() {
+            CppLoad::Missing => {
+                self.rust_text.clear();
+                self.diagnostics = vec!["No board loaded".to_owned()];
+            }
+            CppLoad::Ready { text, diagnostics } => {
+                self.rust_text = text;
+                self.diagnostics = diagnostics;
+            }
+        }
+        self.rust_loaded = true;
+    }
+
     fn load_asl(&mut self) {
         if let Some(dirty) = self
             .doc
@@ -543,6 +664,64 @@ impl CodeStudio {
         }
     }
 
+    fn project_mpy(&self) -> CppLoad {
+        let Some(doc) = &self.doc else {
+            return CppLoad::Missing;
+        };
+        let ctx = context_for(&doc.board);
+        let frontend = MicropythonFrontend::new();
+        match SyncEngine::new().project_view_or_dirty(
+            doc,
+            MPY_VIEW,
+            ExportScope::Board,
+            &frontend,
+            &ctx,
+            false,
+        ) {
+            Ok(ViewProjection::Dirty(buf)) => CppLoad::Ready {
+                text: buf.source,
+                diagnostics: messages(&buf.diagnostics),
+            },
+            Ok(ViewProjection::Clean(out)) => CppLoad::Ready {
+                text: out.value,
+                diagnostics: messages(&out.diagnostics),
+            },
+            Err(diags) => CppLoad::Ready {
+                text: String::new(),
+                diagnostics: messages(&diags),
+            },
+        }
+    }
+
+    fn project_rust(&self) -> CppLoad {
+        let Some(doc) = &self.doc else {
+            return CppLoad::Missing;
+        };
+        let ctx = context_for(&doc.board);
+        let frontend = RustFrontend::new();
+        match SyncEngine::new().project_view_or_dirty(
+            doc,
+            RUST_VIEW,
+            ExportScope::Board,
+            &frontend,
+            &ctx,
+            false,
+        ) {
+            Ok(ViewProjection::Dirty(buf)) => CppLoad::Ready {
+                text: buf.source,
+                diagnostics: messages(&buf.diagnostics),
+            },
+            Ok(ViewProjection::Clean(out)) => CppLoad::Ready {
+                text: out.value,
+                diagnostics: messages(&out.diagnostics),
+            },
+            Err(diags) => CppLoad::Ready {
+                text: String::new(),
+                diagnostics: messages(&diags),
+            },
+        }
+    }
+
     fn finish_cpp(&mut self, outcome: Apply) -> Result<(), String> {
         match outcome {
             Apply::NoBoard => {
@@ -551,6 +730,21 @@ impl CodeStudio {
             }
             Apply::Ok(diagnostics) => {
                 self.diagnostics = diagnostics;
+                if self.tab != Tab::Cpp {
+                    self.cpp_loaded = false;
+                }
+                if self.tab != Tab::St {
+                    self.st_loaded = false;
+                }
+                if self.tab != Tab::Micropython {
+                    self.mpy_loaded = false;
+                }
+                if self.tab != Tab::Rust {
+                    self.rust_loaded = false;
+                }
+                if self.tab != Tab::Asl {
+                    self.asl_loaded = false;
+                }
                 let board = self.doc.as_ref().map(|doc| doc.board.clone());
                 if let Some(board) = board
                     && let Some(project) = &mut self.project
@@ -1649,6 +1843,8 @@ void loop() {
         for label in [
             "C++",
             "IEC ST",
+            "MicroPython",
+            "Rust",
             "ASL",
             "Ladder projection",
             "GRAFCET projection",
@@ -1663,9 +1859,55 @@ void loop() {
         ] {
             assert!(harness.query_by_label(label).is_some(), "{label}");
         }
-        for label in ["MicroPython", "ladder-ro"] {
-            assert!(harness.query_by_label(label).is_none(), "{label}");
-        }
+        assert!(harness.query_by_label("ladder-ro").is_none(), "ladder-ro");
+    }
+
+    #[test]
+    fn micropython_and_rust_tabs_roundtrip_and_project_live_board() {
+        const ESP32_FIXTURE: &str = r#"
+[project]
+schema_version = "2.0"
+asl_version = "0.1.0"
+requires = ["asl-core@1"]
+name = "ESP32 Multi-Lang"
+
+[[boards]]
+id = "esp"
+profile = "esp32-devkitc-v4"
+authoring_language = "micropython"
+execution = "cooperative"
+"#;
+        let mut code = CodeStudio::new();
+        code.open_str(ESP32_FIXTURE).expect("open esp32 fixture");
+
+        let mpy_src = r#"from machine import Pin
+
+btn = Pin(4, Pin.IN, Pin.PULL_UP)
+led = Pin(2, Pin.OUT)
+
+def loop():
+    led.value(not btn.value())
+"#;
+        code.apply_mpy(mpy_src)
+            .unwrap_or_else(|err| panic!("apply_mpy failed: {err}: {:?}", code.diagnostics));
+        code.select_tab(Tab::Micropython);
+        assert!(code.editor_text().contains("from machine import"));
+        assert!(code.editor_text().contains("led.value("));
+
+        // Project the exact same board into Rust HAL tab and edit it back!
+        code.select_tab(Tab::Rust);
+        let projected_rust = code.editor_text();
+        assert!(
+            projected_rust.contains("use dendri_hal::prelude::*;"),
+            "expected Rust HAL projection, got:\n{projected_rust}"
+        );
+        assert!(projected_rust.contains("pub struct Program"));
+        code.apply_rust(&projected_rust)
+            .unwrap_or_else(|err| panic!("apply_rust failed: {err}: {:?}", code.diagnostics));
+
+        // Verify cross-tab reprojection back to MicroPython stays clean.
+        code.select_tab(Tab::Micropython);
+        assert!(code.editor_text().contains("led.value("));
     }
 
     #[test]

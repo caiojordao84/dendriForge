@@ -1,0 +1,25 @@
+[package]
+name = "dendri-lang-micropython"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "100% pure-Rust MicroPython Wave 2 frontend (machine.Pin/ADC/PWM, asl-oop@1 classes/protocols, LBC)"
+
+[lints]
+workspace = true
+
+[dependencies]
+dendri-ast.workspace = true
+dendri-frontend-core.workspace = true
+dendri-lang-ladder.workspace = true
+dendri-lang-sfc.workspace = true
+dendri-span.workspace = true
+dendri-stdlib.workspace = true
+
+[dev-dependencies]
+dendri-validate.workspace = true
+dendri-vm.workspace = true
+proptest.workspace = true

@@ -984,6 +984,8 @@ dependencies = [
  "dendri-frontend-core",
  "dendri-lang-cpp",
  "dendri-lang-ladder",
+ "dendri-lang-micropython",
+ "dendri-lang-rust",
  "dendri-lang-sfc",
  "dendri-lang-st",
  "dendri-project",
@@ -1013,6 +1015,8 @@ dependencies = [
  "dendri-frontend-core",
  "dendri-lang-cpp",
  "dendri-lang-ladder",
+ "dendri-lang-micropython",
+ "dendri-lang-rust",
  "dendri-lang-sfc",
  "dendri-lang-st",
  "dendri-span",
@@ -1034,6 +1038,8 @@ dependencies = [
  "dendri-frontend-core",
  "dendri-lang-cpp",
  "dendri-lang-ladder",
+ "dendri-lang-micropython",
+ "dendri-lang-rust",
  "dendri-lang-sfc",
  "dendri-lang-st",
  "dendri-physics",
@@ -1121,6 +1127,36 @@ dependencies = [
  "dendri-frontend-core",
  "dendri-span",
  "dendri-stdlib",
+ "dendri-vm",
+ "proptest",
+]
+
+[[package]]
+name = "dendri-lang-micropython"
+version = "0.1.0"
+dependencies = [
+ "dendri-ast",
+ "dendri-frontend-core",
+ "dendri-lang-ladder",
+ "dendri-lang-sfc",
+ "dendri-span",
+ "dendri-stdlib",
+ "dendri-validate",
+ "dendri-vm",
+ "proptest",
+]
+
+[[package]]
+name = "dendri-lang-rust"
+version = "0.1.0"
+dependencies = [
+ "dendri-ast",
+ "dendri-frontend-core",
+ "dendri-lang-ladder",
+ "dendri-lang-sfc",
+ "dendri-span",
+ "dendri-stdlib",
+ "dendri-validate",
  "dendri-vm",
  "proptest",
 ]
@@ -1219,6 +1255,8 @@ dependencies = [
  "dendri-frontend-core",
  "dendri-lang-cpp",
  "dendri-lang-ladder",
+ "dendri-lang-micropython",
+ "dendri-lang-rust",
  "dendri-lang-sfc",
  "dendri-lang-st",
  "dendri-project",

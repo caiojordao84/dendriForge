@@ -40,7 +40,7 @@ struct Cli {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum CliDiffSuite {
-    /// PR gate: host `g++` Arduino shim + RuSTy `plc` (LLVM native ST/Ladder/SFC).
+    /// PR gate: host `g++` Arduino shim + RuSTy `plc` + MicroPython host shim.
     Pr,
     /// Host `g++` + deterministic Arduino API shim only.
     #[value(name = "cpp-host")]
@@ -48,13 +48,19 @@ enum CliDiffSuite {
     /// RuSTy `plc` (LLVM native) ST/Ladder/SFC only.
     #[value(name = "rusty-st")]
     RustySt,
+    /// Wave 2 MicroPython (`micropython`/`python3`) host shim only.
+    #[value(name = "micropython", alias = "mpy")]
+    Micropython,
+    /// Wave 3 Rust HAL (`rustc --edition 2024 -D warnings`) host shim only.
+    #[value(name = "rust-host", alias = "rust")]
+    RustHost,
     /// Official `arduino-cli` (`arduino:avr:uno`) compile-only gate.
     #[value(name = "arduino-cli")]
     ArduinoCli,
     /// Independent ATmega328P oracle (`avr-gcc` + `simavr`).
     #[value(name = "avr-simavr")]
     AvrSimavr,
-    /// Full Phase 6b Wave 1 Exit gate across all 4 external toolchains.
+    /// Complete multi-toolchain Exit gate across all external toolchains.
     All,
 }
 
@@ -64,6 +70,8 @@ impl CliDiffSuite {
             Self::Pr => DiffSuite::PrGate,
             Self::CppHost => DiffSuite::CppHost,
             Self::RustySt => DiffSuite::RustySt,
+            Self::Micropython => DiffSuite::Micropython,
+            Self::RustHost => DiffSuite::RustHost,
             Self::ArduinoCli => DiffSuite::ArduinoCli,
             Self::AvrSimavr => DiffSuite::AvrSimavr,
             Self::All => DiffSuite::All,

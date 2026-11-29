@@ -382,6 +382,7 @@ impl DendriEditorApp {
     }
 
     pub(super) fn publish_snapshot(&mut self, snapshot: Arc<SimSnapshot>) {
+        self.hmi.publish_snapshot(Arc::clone(&snapshot));
         let time_us = self.simulation.publish(snapshot);
         self.session.set_virtual_time_us(time_us);
     }

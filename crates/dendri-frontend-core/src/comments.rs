@@ -399,6 +399,99 @@ pub fn lex_cpp_comment(
     lex_c_block_comment(cursor)
 }
 
+/// Lexes a single Python / MicroPython `# ...` line comment without consuming its newline.
+///
+/// Returns `None` if `cursor` does not start with `#`.
+pub fn lex_hash_line_comment(cursor: &mut Cursor<'_>) -> Option<(String, CommentStyle, Span)> {
+    if !cursor.starts_with("#") {
+        return None;
+    }
+    let start = cursor.pos();
+    let _ = cursor.eat_str("#");
+    let body = cursor.eat_line();
+    Some((body.to_owned(), CommentStyle::Line, cursor.span_from(start)))
+}
+
+/// Returns `true` iff all `/*` and `*/` sequences inside `text` are strictly balanced
+/// (Rust nested block comment rule).
+#[must_use]
+pub fn has_balanced_c_block_delimiters(text: &str) -> bool {
+    let mut cur = Cursor::new(text);
+    let mut depth = 0usize;
+    while !cur.is_eof() {
+        if cur.eat_str("/*") {
+            depth = depth.saturating_add(1);
+        } else if cur.eat_str("*/") {
+            let Some(next) = depth.checked_sub(1) else {
+                return false;
+            };
+            depth = next;
+        } else {
+            let _ = cur.bump();
+        }
+    }
+    depth == 0
+}
+
+/// Lexes a single Rust comment (`//`, `///`, `//!`, or nested `/* ... */`, `/** ... */`, `/*! ... */`).
+pub fn lex_rust_comment(
+    cursor: &mut Cursor<'_>,
+) -> Result<Option<(String, CommentStyle, Span)>, Diagnostic> {
+    if let Some(line) = lex_slash_line_comment(cursor) {
+        return Ok(Some(line));
+    }
+    if !cursor.starts_with("/*") {
+        return Ok(None);
+    }
+    let start = cursor.pos();
+    if cursor.eat_str("/**/") {
+        return Ok(Some((
+            String::new(),
+            CommentStyle::Block,
+            cursor.span_from(start),
+        )));
+    }
+    let style = if cursor.starts_with("/**") && !cursor.starts_with("/***") {
+        let _ = cursor.eat_str("/**");
+        CommentStyle::DocBlock
+    } else if cursor.eat_str("/*!") {
+        CommentStyle::DocBlock
+    } else {
+        let _ = cursor.eat_str("/*");
+        CommentStyle::Block
+    };
+    let body_start = cursor.pos();
+    let mut depth = 1usize;
+    while !cursor.is_eof() {
+        if cursor.starts_with("/*") {
+            let _ = cursor.eat_str("/*");
+            depth = depth.saturating_add(1);
+        } else if cursor.starts_with("*/") {
+            let body_end = cursor.pos();
+            let _ = cursor.eat_str("*/");
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                let raw_body = cursor.source().get(body_start..body_end).unwrap_or("");
+                return Ok(Some((
+                    normalize_eol_to_lf(raw_body),
+                    style,
+                    cursor.span_from(start),
+                )));
+            }
+        } else {
+            let _ = cursor.bump();
+        }
+    }
+    let span = cursor.span_from(start);
+    let mut diag = Diagnostic::new(
+        ErrorCode::ErrCommentField,
+        "unterminated Rust `/* ... */` block comment",
+    )
+    .with_hint("Close every opened `/*` delimiter with a matching `*/`.");
+    diag.span = Some(span);
+    Err(diag)
+}
+
 /// Lexes a single IEC 61131-3 ST comment according to `dialect` (`DEF-006`).
 pub fn lex_st_comment(
     cursor: &mut Cursor<'_>,
@@ -559,6 +652,8 @@ pub fn render_comment_for_language(
             degraded,
             diagnostics,
         ),
+        LanguageId::Micropython => render_micropython(&projected, style, degraded, diagnostics),
+        LanguageId::Rust => render_rust(&projected, style, placement, degraded, diagnostics),
         LanguageId::Ladder | LanguageId::Sfc => RenderedComment {
             rendered: projected,
             emitted_style: CommentStyle::Visual,
@@ -878,6 +973,113 @@ fn render_st(
     }
 }
 
+fn render_micropython(
+    projected: &str,
+    style: CommentStyle,
+    mut degraded: bool,
+    diagnostics: Vec<Diagnostic>,
+) -> RenderedComment {
+    if style != CommentStyle::Line {
+        degraded = true;
+    }
+    RenderedComment {
+        rendered: render_prefixed_lines("#", projected),
+        emitted_style: CommentStyle::Line,
+        degraded,
+        diagnostics,
+    }
+}
+
+fn render_rust(
+    projected: &str,
+    style: CommentStyle,
+    placement: CommentPlacement,
+    mut degraded: bool,
+    diagnostics: Vec<Diagnostic>,
+) -> RenderedComment {
+    let is_inner = matches!(placement, CommentPlacement::Inner { .. });
+    let is_header = matches!(placement, CommentPlacement::Header);
+    let balanced_block = has_balanced_c_block_delimiters(projected) && !projected.ends_with('/');
+
+    if is_inner {
+        let body = if balanced_block && !collides_with_c_block_open("/*", projected) {
+            projected.to_owned()
+        } else {
+            degraded = true;
+            let mut esc = escape_c_block_delimiters(projected);
+            if collides_with_c_block_open("/*", &esc) {
+                esc.insert(0, ' ');
+            }
+            esc
+        };
+        return RenderedComment {
+            rendered: format!("/*{body}*/"),
+            emitted_style: CommentStyle::Block,
+            degraded,
+            diagnostics,
+        };
+    }
+
+    match style {
+        CommentStyle::Line | CommentStyle::DocLine | CommentStyle::Visual => {
+            let (prefix, line_style) = match style {
+                CommentStyle::DocLine => {
+                    if is_header {
+                        ("//!", CommentStyle::DocLine)
+                    } else {
+                        ("///", CommentStyle::DocLine)
+                    }
+                }
+                CommentStyle::Line | CommentStyle::Visual => ("//", CommentStyle::Line),
+                CommentStyle::Block | CommentStyle::ParenBlock | CommentStyle::DocBlock => {
+                    ("//", CommentStyle::Line)
+                }
+            };
+            let rendered = render_cpp_slash_lines(prefix, projected, &mut degraded);
+            RenderedComment {
+                rendered,
+                emitted_style: line_style,
+                degraded,
+                diagnostics,
+            }
+        }
+        CommentStyle::Block | CommentStyle::DocBlock | CommentStyle::ParenBlock => {
+            let (open, block_style, line_prefix, line_style) = match style {
+                CommentStyle::DocBlock => {
+                    if is_header {
+                        ("/*!", CommentStyle::DocBlock, "//!", CommentStyle::DocLine)
+                    } else {
+                        ("/**", CommentStyle::DocBlock, "///", CommentStyle::DocLine)
+                    }
+                }
+                CommentStyle::Block | CommentStyle::ParenBlock => {
+                    ("/*", CommentStyle::Block, "//", CommentStyle::Line)
+                }
+                CommentStyle::Line | CommentStyle::DocLine | CommentStyle::Visual => {
+                    ("/*", CommentStyle::Block, "//", CommentStyle::Line)
+                }
+            };
+            if balanced_block && !collides_with_c_block_open(open, projected) {
+                RenderedComment {
+                    rendered: format!("{open}{projected}*/"),
+                    emitted_style: block_style,
+                    degraded,
+                    diagnostics,
+                }
+            } else {
+                degraded = true;
+                let rendered = render_cpp_slash_lines(line_prefix, projected, &mut degraded);
+                RenderedComment {
+                    rendered,
+                    emitted_style: line_style,
+                    degraded,
+                    diagnostics,
+                }
+            }
+        }
+    }
+}
+
 fn render_prefixed_lines(prefix: &str, text: &str) -> String {
     let mut out = String::with_capacity(text.len().saturating_add(16));
     for (idx, line) in text.split('\n').enumerate() {
@@ -925,6 +1127,28 @@ pub fn unwrap_comment_delimiters(
                 if cur.is_eof() { Some(body) } else { None }
             } else if lf.starts_with("//") && st_dialect.supports_line_comments() {
                 unwrap_slash_lines(&lf, false)
+            } else {
+                None
+            }
+        }
+        LanguageId::Micropython => {
+            if lf.starts_with('#') {
+                let mut lines = Vec::new();
+                for line in lf.split('\n') {
+                    lines.push(line.strip_prefix('#')?);
+                }
+                Some(lines.join("\n"))
+            } else {
+                None
+            }
+        }
+        LanguageId::Rust => {
+            if lf.starts_with("/*") {
+                let mut cur = Cursor::new(&lf);
+                let (body, _, _) = lex_rust_comment(&mut cur).ok()??;
+                if cur.is_eof() { Some(body) } else { None }
+            } else if lf.starts_with("//") {
+                unwrap_slash_lines(&lf, true)
             } else {
                 None
             }
@@ -1045,12 +1269,15 @@ pub fn relocate_inner_comments(
 ) -> (Vec<Comment>, Vec<Diagnostic>) {
     let mut projected = Vec::with_capacity(comments.len());
     let mut diagnostics = Vec::new();
-    let is_visual_target = matches!(target_language, LanguageId::Ladder | LanguageId::Sfc);
+    let no_inline_block = matches!(
+        target_language,
+        LanguageId::Ladder | LanguageId::Sfc | LanguageId::Micropython
+    );
 
     for comment in comments {
         let mut copy = comment.clone();
         if copy.placement == AstCommentPlacement::Inner
-            && (is_visual_target || copy.origin.language != target_language.as_str())
+            && (no_inline_block || copy.origin.language != target_language.as_str())
         {
             copy.placement = AstCommentPlacement::Leading;
             copy.token_ordinal = None;

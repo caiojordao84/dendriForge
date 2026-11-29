@@ -1929,6 +1929,7 @@ fn is_int_like_target(ty: &TypeRef) -> bool {
                 | ScalarType::Lword
                 | ScalarType::Duty
                 | ScalarType::Analog
+                | ScalarType::Code { .. }
         }
     )
 }

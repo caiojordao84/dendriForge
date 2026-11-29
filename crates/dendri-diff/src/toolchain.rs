@@ -18,6 +18,9 @@ pub struct Toolchains {
     pub simavr: Option<PathBuf>,
     pub simavr_lib_dir: Option<PathBuf>,
     pub arduino_cli: Option<PathBuf>,
+    pub micropython: Option<PathBuf>,
+    pub python3: Option<PathBuf>,
+    pub rustc: Option<PathBuf>,
 }
 
 /// Errors produced by Phase 6b differential verification harnesses.
@@ -77,6 +80,9 @@ impl Toolchains {
             simavr,
             simavr_lib_dir,
             arduino_cli: find_binary("DENDRI_ARDUINO_CLI_BIN", &["arduino-cli"]),
+            micropython: find_binary("DENDRI_MICROPYTHON_BIN", &["micropython"]),
+            python3: find_binary("DENDRI_PYTHON3_BIN", &["python3", "python"]),
+            rustc: find_binary("DENDRI_RUSTC_BIN", &["rustc"]),
         }
     }
 
@@ -136,6 +142,28 @@ impl Toolchains {
             .ok_or_else(|| DiffError::ToolchainMissing {
                 tool: "arduino-cli",
                 hint: "install arduino-cli + `arduino-cli core install arduino:avr`, or set DENDRI_ARDUINO_CLI_BIN".to_owned(),
+            })
+    }
+
+    /// Requires MicroPython or Python 3 interpreter for Wave 2 MicroPython differential execution.
+    pub fn require_micropython_runtime(&self) -> Result<&Path, DiffError> {
+        self.micropython
+            .as_deref()
+            .or(self.python3.as_deref())
+            .ok_or_else(|| DiffError::ToolchainMissing {
+                tool: "micropython / python3",
+                hint: "install micropython or python3, or set DENDRI_MICROPYTHON_BIN / DENDRI_PYTHON3_BIN"
+                    .to_owned(),
+            })
+    }
+
+    /// Requires host `rustc` compiler for Wave 3 Rust HAL differential verification.
+    pub fn require_rustc(&self) -> Result<&Path, DiffError> {
+        self.rustc
+            .as_deref()
+            .ok_or_else(|| DiffError::ToolchainMissing {
+                tool: "rustc",
+                hint: "install rustc (edition 2024) or set DENDRI_RUSTC_BIN".to_owned(),
             })
     }
 

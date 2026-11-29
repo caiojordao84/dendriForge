@@ -3,8 +3,10 @@
 files = [
   "codestudio.svg",
   "console.svg",
+  "copilot.svg",
   "files.svg",
   "grafcet.svg",
+  "hmi.svg",
   "ladderplc.svg",
   "settings.svg",
   "simulation.svg",

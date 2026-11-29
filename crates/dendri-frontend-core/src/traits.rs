@@ -16,23 +16,34 @@ use std::str::FromStr;
 /// Canonical alias for a board's executable ASL v2 program module.
 pub type AslModule = BoardProgram;
 
-/// Normative Wave 1 frontend language identifier (`04` §1.1–1.2).
+/// Normative Waves 1–3 frontend language identifier (`04` §1.1–1.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LanguageId {
-    /// Arduino C++ subset (`dendri-lang-cpp`).
+    /// Arduino C++ subset (`dendri-lang-cpp`, Wave 1).
     Cpp,
-    /// IEC 61131-3 Structured Text (`dendri-lang-st`).
+    /// IEC 61131-3 Structured Text (`dendri-lang-st`, Wave 1).
     St,
-    /// IEC 61131-3 Ladder Diagram (`dendri-lang-ladder`).
+    /// IEC 61131-3 Ladder Diagram (`dendri-lang-ladder`, Wave 1).
     Ladder,
-    /// IEC 60848 / IEC 61131-3 GRAFCET / Sequential Function Chart (`dendri-lang-sfc`).
+    /// IEC 60848 / IEC 61131-3 GRAFCET / Sequential Function Chart (`dendri-lang-sfc`, Wave 1).
     Sfc,
+    /// MicroPython MCU subset (`dendri-lang-micropython`, Wave 2).
+    Micropython,
+    /// Rust Dendri HAL subset (`dendri-lang-rust`, Wave 3).
+    Rust,
 }
 
 impl LanguageId {
-    /// Complete ordered list of Wave 1 languages.
-    pub const ALL: &'static [Self] = &[Self::Cpp, Self::St, Self::Ladder, Self::Sfc];
+    /// Complete ordered list of Waves 1–3 languages.
+    pub const ALL: &'static [Self] = &[
+        Self::Cpp,
+        Self::St,
+        Self::Ladder,
+        Self::Sfc,
+        Self::Micropython,
+        Self::Rust,
+    ];
 
     /// Canonical lowercase language tag matching `origin.language` and `pack.toml`.
     #[must_use]
@@ -42,6 +53,8 @@ impl LanguageId {
             Self::St => "st",
             Self::Ladder => "ladder",
             Self::Sfc => "sfc",
+            Self::Micropython => "micropython",
+            Self::Rust => "rust",
         }
     }
 
@@ -53,10 +66,12 @@ impl LanguageId {
             Self::St => AuthoringLanguage::St,
             Self::Ladder => AuthoringLanguage::Ladder,
             Self::Sfc => AuthoringLanguage::Sfc,
+            Self::Micropython => AuthoringLanguage::Micropython,
+            Self::Rust => AuthoringLanguage::Rust,
         }
     }
 
-    /// Converts from a project-level [`AuthoringLanguage`] if it is a Wave 1 frontend.
+    /// Converts from a project-level [`AuthoringLanguage`] if it is a supported frontend.
     #[must_use]
     pub const fn from_authoring_language(lang: AuthoringLanguage) -> Option<Self> {
         match lang {
@@ -64,9 +79,9 @@ impl LanguageId {
             AuthoringLanguage::St => Some(Self::St),
             AuthoringLanguage::Ladder => Some(Self::Ladder),
             AuthoringLanguage::Sfc => Some(Self::Sfc),
-            AuthoringLanguage::Asl | AuthoringLanguage::Micropython | AuthoringLanguage::Rust => {
-                None
-            }
+            AuthoringLanguage::Micropython => Some(Self::Micropython),
+            AuthoringLanguage::Rust => Some(Self::Rust),
+            AuthoringLanguage::Asl => None,
         }
     }
 
@@ -74,7 +89,7 @@ impl LanguageId {
     #[must_use]
     pub const fn default_paradigm(self) -> Paradigm {
         match self {
-            Self::Cpp | Self::St => Paradigm::Textual,
+            Self::Cpp | Self::St | Self::Micropython | Self::Rust => Paradigm::Textual,
             Self::Ladder => Paradigm::Ladder,
             Self::Sfc => Paradigm::Grafcet,
         }
@@ -113,6 +128,13 @@ impl FromStr for LanguageId {
             Ok(Self::Ladder)
         } else if s.eq_ignore_ascii_case("sfc") || s.eq_ignore_ascii_case("grafcet") {
             Ok(Self::Sfc)
+        } else if s.eq_ignore_ascii_case("micropython")
+            || s.eq_ignore_ascii_case("mpy")
+            || s.eq_ignore_ascii_case("py")
+        {
+            Ok(Self::Micropython)
+        } else if s.eq_ignore_ascii_case("rust") || s.eq_ignore_ascii_case("rs") {
+            Ok(Self::Rust)
         } else {
             Err(ParseLanguageIdError {
                 input: s.to_owned(),
@@ -336,6 +358,37 @@ impl LanguageCapabilities {
             supports_line_comments: false,
             comment_encoding,
             capabilities: vec!["asl-core@1".to_owned()],
+            st_dialect: None,
+        }
+    }
+
+    /// Standard capabilities for the Wave 2 MicroPython frontend (`dendri-lang-micropython`).
+    #[must_use]
+    pub fn micropython(comment_encoding: CommentEncoding) -> Self {
+        Self {
+            supported_comment_styles: vec![CommentStyle::Line],
+            supports_nested_paren_comments: false,
+            supports_line_comments: true,
+            comment_encoding,
+            capabilities: vec!["asl-core@1".to_owned(), "asl-oop@1".to_owned()],
+            st_dialect: None,
+        }
+    }
+
+    /// Standard capabilities for the Wave 3 Rust HAL frontend (`dendri-lang-rust`).
+    #[must_use]
+    pub fn rust(comment_encoding: CommentEncoding) -> Self {
+        Self {
+            supported_comment_styles: vec![
+                CommentStyle::Line,
+                CommentStyle::Block,
+                CommentStyle::DocLine,
+                CommentStyle::DocBlock,
+            ],
+            supports_nested_paren_comments: false,
+            supports_line_comments: true,
+            comment_encoding,
+            capabilities: vec!["asl-core@1".to_owned(), "asl-oop@1".to_owned()],
             st_dialect: None,
         }
     }

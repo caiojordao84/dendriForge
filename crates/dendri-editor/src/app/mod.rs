@@ -3,9 +3,11 @@
 mod chrome;
 mod code;
 mod console;
+mod copilot;
 mod files;
 mod grafcet;
 mod highlight;
+mod hmi;
 mod icons;
 mod ladder;
 mod live;
@@ -64,6 +66,8 @@ pub struct DendriEditorApp {
     ladder: ladder::LadderPlc,
     grafcet: grafcet::Grafcet,
     files: files::Files,
+    hmi: hmi::HmiApp,
+    copilot: copilot::CopilotApp,
     toasts: Vec<ToastItem>,
     snap_preview: Option<dendri_wm::SnapZone>,
     tile_drag: Option<WindowId>,
@@ -143,6 +147,8 @@ impl DendriEditorApp {
             ladder: ladder::LadderPlc::new(),
             grafcet: grafcet::Grafcet::new(),
             files: files::Files::new(),
+            hmi: hmi::HmiApp::new(),
+            copilot: copilot::CopilotApp::new(),
             toasts: Vec::new(),
             snap_preview: None,
             tile_drag: None,
@@ -286,6 +292,24 @@ fn app_window_rule(kind: AppKind) -> WindowRule {
             pin_on_top: false,
         },
         AppKind::Settings => WindowRule::floating_centered(320, 240, 700, 500),
+        AppKind::Hmi => WindowRule {
+            min_w: 280,
+            min_h: 200,
+            preferred_w: 840,
+            preferred_h: 540,
+            open_floating: false,
+            centered: false,
+            pin_on_top: false,
+        },
+        AppKind::Copilot => WindowRule {
+            min_w: 300,
+            min_h: 220,
+            preferred_w: 820,
+            preferred_h: 520,
+            open_floating: false,
+            centered: false,
+            pin_on_top: false,
+        },
     }
 }
 
@@ -404,6 +428,8 @@ impl eframe::App for DendriEditorApp {
         self.sync_ladder();
         self.sync_grafcet();
         self.sync_files();
+        self.sync_hmi();
+        self.sync_copilot();
         self.prune_toasts(ui.ctx());
         if let Some(toast) = self.files.take_toast() {
             self.push_toast(&toast);
@@ -562,6 +588,8 @@ impl DendriEditorApp {
             Action::OpenGrafcet => self.open_kind(AppKind::Grafcet),
             Action::OpenFiles => self.open_kind(AppKind::Files),
             Action::OpenSettings => self.open_kind(AppKind::Settings),
+            Action::OpenHmi => self.open_kind(AppKind::Hmi),
+            Action::OpenCopilot => self.open_kind(AppKind::Copilot),
             Action::FocusNext => self.focus_visible(true),
             Action::FocusPrev => self.focus_visible(false),
             Action::CloseWindow => self.close_focused(),
@@ -905,6 +933,7 @@ impl DendriEditorApp {
             if had_prior {
                 self.simulation.clear_snapshot();
                 self.console.clear_live();
+                self.hmi.clear_live();
             }
             match self.session.project().cloned() {
                 Some(project) => {
@@ -934,6 +963,8 @@ impl DendriEditorApp {
             self.live.pause();
         }
         if let Some(telemetry) = poll.telemetry {
+            self.hmi
+                .publish_telemetry(std::sync::Arc::clone(&telemetry));
             let new_fault = self.simulation.publish_telemetry(telemetry);
             if let Some(msg) = new_fault {
                 self.push_toast(&msg);
@@ -1479,6 +1510,8 @@ mod tests {
             "Open GRAFCET",
             "Open Files",
             "Open Settings",
+            "Open HMI",
+            "Open Copilot",
             "App menu",
             "Desktop Simulation",
         ] {
@@ -1549,7 +1582,7 @@ mod tests {
     #[test]
     fn each_app_keeps_its_focus_order_in_both_layout_modes() {
         use egui_kittest::kittest::Queryable;
-        let orders: [(Action, &[&str]); 7] = [
+        let orders: [(Action, &[&str]); 9] = [
             (
                 Action::OpenSimulation,
                 &["Desktop Simulation", "Outline next", "Outline previous"],
@@ -1559,6 +1592,8 @@ mod tests {
                 &[
                     "C++",
                     "IEC ST",
+                    "MicroPython",
+                    "Rust",
                     "ASL",
                     "Ladder projection",
                     "GRAFCET projection",
@@ -1602,6 +1637,19 @@ mod tests {
                     "Shortcuts",
                     "Startup and workspace",
                     "System and assets",
+                ],
+            ),
+            (
+                Action::OpenHmi,
+                &["Runtime", "Builder", "Auto-bind project", "Acknowledge all"],
+            ),
+            (
+                Action::OpenCopilot,
+                &[
+                    "Local (Offline)",
+                    "Diagnose project",
+                    "Propose",
+                    "Validate draft",
                 ],
             ),
         ];

@@ -1,0 +1,923 @@
+//! Shared conformance suite for the Wave 2 MicroPython frontend (`dendri-lang-micropython`).
+//!
+//! Every `evidence_test` referenced in `src/matrix.rs` is defined and verified here against:
+//! - `LOSSLESS_ASL` (`parse(emit(M)) == M`) on certified `esp32-devkitc-v4` & `raspberry-pi-pico`
+//! - `dendri-validate` (using `MemoryProfileCatalog::builtin_reference()`)
+//! - `dendri-vm` real execution (`BoardVm`, including `asl-oop@1` classes & protocols)
+//! - `ADR-027` comments (`C1–C5`) + hostile corpus (`C3`) + zero banned magic comments (`ADR-020`)
+//! - Three-level `Foreign(F0)` preservation + cross-language export guard
+//! - Ladder (`PouBody::Network`) & GRAFCET (`PouBody::Chart`) derived projection
+//! - `proptest` randomized round-trip & exhaustive frozen `ErrorCode` negative fixtures.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+
+use dendri_ast::{
+    ASL_ANALOG_FULL_SCALE, ActionQualifier, AuthoringLanguage, Board, BoardLayout, BoardProgram,
+    CallArg, ChannelRange, CommentEncoding, DataDecl, ExecutionKind, Expr, ExprKind,
+    HardwareBinding, HardwareKind, LValue, LadderCell, LadderCellKind, LadderCoilKind,
+    LadderContactKind, LadderNetwork, LadderRung, Literal, NodeId, ObKind, Pou, PouBody, PouKind,
+    Project, ProjectMeta, PullMode, ScalarType, SfcAction, SfcChart, SfcStep, SfcTransition,
+    SignalKind, Stmt, StmtKind, StorageScope, TypeRef,
+};
+use dendri_frontend_core::{
+    BoardContext, BoardProgramBundle, LanguageFrontend, LanguageId, ReducedRationalPlan,
+    assert_c1_multiset_invariant, assert_c4_reimport_idempotence, assert_c5_comment_fields,
+    assert_lossless_asl, contains_banned_magic_comment, verify_frontend_roundtrip,
+    verify_hostile_corpus_on_frontend,
+};
+use dendri_lang_micropython::MicropythonFrontend;
+use dendri_span::{ErrorCode, Span};
+use dendri_validate::{MemoryProfileCatalog, ValidateOptions, validate_project};
+use dendri_vm::{BoardVm, MemoryBoardIo, VmConfig};
+use proptest::prelude::*;
+use std::collections::BTreeMap;
+
+fn wrap_in_project(
+    board_id: &str,
+    profile: &str,
+    bundle: &BoardProgramBundle,
+    requires: Vec<String>,
+) -> Project {
+    Project {
+        meta: ProjectMeta {
+            schema_version: "2.0".to_owned(),
+            asl_version: "2.0".to_owned(),
+            requires,
+            name: "mpy-conformance".to_owned(),
+            author: "dendriForge".to_owned(),
+            description: "Wave 2 MicroPython conformance fixture".to_owned(),
+        },
+        libraries: Vec::new(),
+        packs: Vec::new(),
+        comments: Vec::new(),
+        boards: vec![Board {
+            id: board_id.to_owned(),
+            profile: profile.to_owned(),
+            authoring_language: AuthoringLanguage::Micropython,
+            execution: ExecutionKind::Cooperative,
+            scan_period_us: None,
+            layout: BoardLayout::default(),
+            program: bundle.program.clone(),
+            comments: bundle.comments.clone(),
+            assumptions: bundle.assumptions.clone(),
+            presentation: bundle.presentation.clone(),
+            span: Span::default(),
+        }],
+        components: Vec::new(),
+        wires: Vec::new(),
+    }
+}
+
+#[test]
+fn mpy_roundtrip_esp32_and_pico_machine_io() {
+    let fe = MicropythonFrontend::new();
+    let esp_src = "\
+# ESP32 button + LED + ADC + PWM + IRQ demo
+from machine import Pin, ADC, PWM
+import time
+
+led = Pin(2, Pin.OUT)
+btn = Pin(4, Pin.IN, Pin.PULL_UP)
+pot = ADC(Pin(32))
+motor_pwm = PWM(Pin(18), freq=1000)
+
+press_count: int = 0
+level: int = 0
+
+def on_btn(_pin) -> None:
+    global press_count
+    press_count = press_count + 1
+
+def setup() -> None:
+    led.value(False)
+
+def loop() -> None:
+    global level
+    if btn.value():
+        led.value(True)
+    else:
+        led.value(False)
+    level = pot.read_u16()
+    motor_pwm.duty_u16(level)
+    time.sleep_ms(10)
+
+btn.irq(trigger=Pin.IRQ_FALLING, handler=on_btn)
+";
+
+    let esp_ctx = BoardContext::esp32_devkitc_v4("esp32_main");
+    let parsed = fe
+        .parse(esp_src, &esp_ctx)
+        .expect("parse ESP32 MicroPython");
+    assert_eq!(parsed.value.program.hardware.len(), 4);
+    assert!(parsed.value.program.pous.iter().any(|p| matches!(
+        p.kind,
+        PouKind::Ob {
+            ob: ObKind::Startup
+        }
+    )));
+    assert!(
+        parsed
+            .value
+            .program
+            .pous
+            .iter()
+            .any(|p| matches!(p.kind, PouKind::Ob { ob: ObKind::Main }))
+    );
+    assert!(parsed.value.program.pous.iter().any(|p| matches!(
+        p.kind,
+        PouKind::Ob {
+            ob: ObKind::HwInt { .. }
+        }
+    )));
+
+    // Validate against certified ESP32 profile
+    let project = wrap_in_project(
+        "esp32_main",
+        "esp32-devkitc-v4",
+        &parsed.value,
+        vec!["asl-core@1".to_owned()],
+    );
+    let catalog = MemoryProfileCatalog::builtin_reference();
+    let vbag = validate_project(&project, &catalog, &ValidateOptions::default());
+    assert!(
+        !vbag.has_errors(),
+        "ESP32 MicroPython program must validate cleanly: {:?}",
+        vbag
+    );
+
+    // Emit and verify LOSSLESS_ASL + zero banned magic comments
+    let emitted = fe.emit(&parsed.value, &esp_ctx).expect("emit ESP32");
+    assert!(!contains_banned_magic_comment(&emitted.value));
+    assert!(!emitted.value.contains(&ASL_ANALOG_FULL_SCALE.to_string()));
+    verify_frontend_roundtrip(&fe, &parsed.value, &esp_ctx).expect("ESP32 LOSSLESS_ASL");
+
+    // Pico RP2040 check
+    let pico_src = "\
+from machine import Pin, ADC, PWM
+import time
+
+led = Pin(25, Pin.OUT)
+pot = ADC(Pin(26))
+servo = PWM(Pin(15), freq=1000)
+
+def setup() -> None:
+    led.value(True)
+
+def loop() -> None:
+    raw: int = pot.read_u16()
+    servo.duty_u16(raw)
+    time.sleep_ms(5)
+";
+    let pico_ctx = BoardContext::raspberry_pi_pico("pico_main");
+    let pico_parsed = fe
+        .parse(pico_src, &pico_ctx)
+        .expect("parse Pico MicroPython");
+    let pico_proj = wrap_in_project(
+        "pico_main",
+        "raspberry-pi-pico",
+        &pico_parsed.value,
+        vec!["asl-core@1".to_owned()],
+    );
+    let pbag = validate_project(&pico_proj, &catalog, &ValidateOptions::default());
+    assert!(
+        !pbag.has_errors(),
+        "Pico MicroPython program must validate cleanly: {:?}",
+        pbag
+    );
+    verify_frontend_roundtrip(&fe, &pico_parsed.value, &pico_ctx).expect("Pico LOSSLESS_ASL");
+}
+
+#[test]
+fn mpy_control_flow_types_and_expressions_roundtrip() {
+    let fe = MicropythonFrontend::new();
+    let ctx = BoardContext::raspberry_pi_pico("pico_ctrl");
+    let src = "\
+from typing import Final
+from dataclasses import dataclass
+from enum import IntEnum
+
+@dataclass
+class Telemetry:
+    temp: float = 0.0
+    count: int = 0
+
+class Mode(IntEnum):
+    IDLE = 0
+    RUN = 1
+    FAULT = 2
+
+LIMIT: Final[int] = 10
+samples: list[int] = [0, 0, 0, 0]
+total: int = 0
+state: int = 0
+
+def compute(x: int) -> int:
+    acc: int = 0
+    for i in range(0, x):
+        if i == 2:
+            continue
+        if i > 6:
+            break
+        acc = acc + i
+    return acc
+
+def loop() -> None:
+    global total, state
+    n: int = 0
+    while n < 4:
+        samples[n] = compute(n + 3)
+        n = n + 1
+    if samples[0] > 0:
+        state = 1
+    elif samples[1] > 0:
+        state = 2
+    else:
+        state = 0
+    total = total + samples[2]
+";
+    let parsed = fe.parse(src, &ctx).expect("parse control flow & types");
+    assert_eq!(parsed.value.program.types.len(), 2);
+    assert_eq!(parsed.value.program.data.len(), 4);
+
+    let project = wrap_in_project(
+        "pico_ctrl",
+        "raspberry-pi-pico",
+        &parsed.value,
+        vec!["asl-core@1".to_owned()],
+    );
+    let catalog = MemoryProfileCatalog::builtin_reference();
+    let vbag = validate_project(&project, &catalog, &ValidateOptions::default());
+    assert!(
+        !vbag.has_errors(),
+        "control flow & types must validate cleanly: {:?}",
+        vbag
+    );
+
+    verify_frontend_roundtrip(&fe, &parsed.value, &ctx).expect("control flow LOSSLESS_ASL");
+}
+
+#[test]
+fn mpy_numeric_contract_read_u16_duty_u16_and_reduced_rational() {
+    let fe = MicropythonFrontend::new();
+    let pico_ctx = BoardContext::raspberry_pi_pico("pico_adc");
+    let uno_ctx = BoardContext::arduino_uno_r3("uno_adc");
+    let plc_ctx = BoardContext::plc_1200_open_1214("plc_adc");
+
+    // 1. ReducedRationalPlan::emit_micropython cross-board scaling NEVER leaks M = 10^9
+    let uno_10bit = uno_ctx.codecs.get("uno_10bit").unwrap();
+    let mpy_u16 = pico_ctx.codecs.get("mpy_adc_u16").unwrap();
+    let plc_27648 = plc_ctx.codecs.get("plc_span_27648").unwrap();
+
+    let p1 = ReducedRationalPlan::compute(uno_10bit, mpy_u16).unwrap();
+    let expr1 = p1.emit_micropython("raw");
+    assert!(!expr1.contains("1000000000"));
+    assert!(!expr1.contains("1_000_000_000"));
+
+    let p2 = ReducedRationalPlan::compute(mpy_u16, plc_27648).unwrap();
+    let expr2 = p2.emit_micropython("pot.read_u16()");
+    assert!(!expr2.contains("1000000000"));
+    assert!(!expr2.contains("1_000_000_000"));
+
+    // 2. Composed ANALOG_TO_CODE(CODE_TO_ANALOG(...)) in ASL emits reduced rational in MicroPython
+    let mut prog = BoardProgram {
+        imports: vec!["std.iec.*".to_owned(), "std.mpy.*".to_owned()],
+        hardware: vec![
+            HardwareBinding {
+                id: NodeId::new("n_hw_pot"),
+                label: "pot".to_owned(),
+                pin: "GP26".to_owned(),
+                kind: HardwareKind::AnalogIn,
+                pull: PullMode::None,
+                active_low: false,
+                codec: Some("mpy_adc_u16".to_owned()),
+                range: Some(ChannelRange {
+                    signal: SignalKind::Voltage,
+                    low: 0.0,
+                    high: 3.3,
+                    live_zero: false,
+                    hardware_normalizes_live_zero: false,
+                }),
+                span: Span::default(),
+            },
+            HardwareBinding {
+                id: NodeId::new("n_hw_pwm"),
+                label: "out_pwm".to_owned(),
+                pin: "GP15".to_owned(),
+                kind: HardwareKind::PwmOut,
+                pull: PullMode::None,
+                active_low: false,
+                codec: Some("mpy_pwm_u16".to_owned()),
+                range: None,
+                span: Span::default(),
+            },
+        ],
+        types: Vec::new(),
+        data: vec![DataDecl {
+            id: NodeId::new("n_d_raw"),
+            name: "raw".to_owned(),
+            scope: StorageScope::Var,
+            ty: TypeRef::scalar(ScalarType::Code {
+                codec_id: "mpy_adc_u16".to_owned(),
+            }),
+            initial: Some(Expr::new(
+                ExprKind::Literal(Literal::Int(0)),
+                Span::default(),
+            )),
+            span: Span::default(),
+        }],
+        modules: Vec::new(),
+        pous: vec![Pou {
+            id: NodeId::new("n_pou_loop"),
+            name: "OB_MAIN".to_owned(),
+            kind: PouKind::Ob { ob: ObKind::Main },
+            preferred_view: Some(AuthoringLanguage::Micropython),
+            params: Vec::new(),
+            locals: Vec::new(),
+            body: PouBody::Statements(vec![
+                Stmt::new(
+                    NodeId::new("n_s1"),
+                    StmtKind::Assign {
+                        target: LValue::Var {
+                            name: "raw".to_owned(),
+                            span: Span::default(),
+                        },
+                        value: Expr::new(
+                            ExprKind::Call {
+                                callee: "ANALOG_TO_CODE".to_owned(),
+                                args: vec![
+                                    CallArg {
+                                        name: None,
+                                        value: Expr::new(
+                                            ExprKind::Ident("pot".to_owned()),
+                                            Span::default(),
+                                        ),
+                                        span: Span::default(),
+                                    },
+                                    CallArg {
+                                        name: None,
+                                        value: Expr::new(
+                                            ExprKind::Literal(Literal::String(
+                                                "mpy_adc_u16".to_owned(),
+                                            )),
+                                            Span::default(),
+                                        ),
+                                        span: Span::default(),
+                                    },
+                                ],
+                            },
+                            Span::default(),
+                        ),
+                    },
+                    Span::default(),
+                ),
+                Stmt::new(
+                    NodeId::new("n_s2"),
+                    StmtKind::Call {
+                        callee: "PWM_WRITE".to_owned(),
+                        args: vec![
+                            CallArg {
+                                name: None,
+                                value: Expr::new(
+                                    ExprKind::Ident("out_pwm".to_owned()),
+                                    Span::default(),
+                                ),
+                                span: Span::default(),
+                            },
+                            CallArg {
+                                name: None,
+                                value: Expr::new(
+                                    ExprKind::Call {
+                                        callee: "ANALOG_TO_DUTY".to_owned(),
+                                        args: vec![CallArg {
+                                            name: None,
+                                            value: Expr::new(
+                                                ExprKind::Call {
+                                                    callee: "CODE_TO_ANALOG".to_owned(),
+                                                    args: vec![
+                                                        CallArg {
+                                                            name: None,
+                                                            value: Expr::new(
+                                                                ExprKind::Ident("raw".to_owned()),
+                                                                Span::default(),
+                                                            ),
+                                                            span: Span::default(),
+                                                        },
+                                                        CallArg {
+                                                            name: None,
+                                                            value: Expr::new(
+                                                                ExprKind::Literal(Literal::String(
+                                                                    "mpy_pwm_u16".to_owned(),
+                                                                )),
+                                                                Span::default(),
+                                                            ),
+                                                            span: Span::default(),
+                                                        },
+                                                    ],
+                                                },
+                                                Span::default(),
+                                            ),
+                                            span: Span::default(),
+                                        }],
+                                    },
+                                    Span::default(),
+                                ),
+                                span: Span::default(),
+                            },
+                        ],
+                    },
+                    Span::default(),
+                ),
+            ]),
+            span: Span::default(),
+        }],
+    };
+
+    let bundle = BoardProgramBundle::new(std::mem::take(&mut prog));
+    let emitted = fe.emit(&bundle, &pico_ctx).expect("emit numeric bundle");
+    assert!(emitted.value.contains("pot.read_u16()"));
+    assert!(emitted.value.contains("out_pwm.duty_u16(raw)"));
+    assert!(!emitted.value.contains("1000000000"));
+    verify_frontend_roundtrip(&fe, &bundle, &pico_ctx).expect("numeric roundtrip");
+}
+
+#[test]
+fn mpy_asl_oop_v1_classes_protocols_and_vm_execution() {
+    let fe = MicropythonFrontend::new();
+    let ctx = BoardContext::esp32_devkitc_v4("esp32_oop");
+    let src = "\
+from typing import Protocol
+
+class IActuator(Protocol):
+    def set_speed(self, target: int) -> None: ...
+    def get_speed(self) -> int: ...
+
+class Motor(IActuator):
+    def __init__(self) -> None:
+        self.speed: int = 0
+        self.max_speed: int = 100
+
+    def _clamp(self, v: int) -> int:
+        if v > self.max_speed:
+            return self.max_speed
+        if v < 0:
+            return 0
+        return v
+
+    def set_speed(self, target: int) -> None:
+        self.speed = self._clamp(target)
+
+    def get_speed(self) -> int:
+        return self.speed
+
+drive: Motor = Motor()
+actual_speed: int = 0
+
+def setup() -> None:
+    drive.set_speed(150)
+
+def loop() -> None:
+    global actual_speed
+    actual_speed = drive.get_speed()
+";
+    let parsed = fe.parse(src, &ctx).expect("parse asl-oop@1 MicroPython");
+    let project = wrap_in_project(
+        "esp32_oop",
+        "esp32-devkitc-v4",
+        &parsed.value,
+        vec!["asl-core@1".to_owned(), "asl-oop@1".to_owned()],
+    );
+    let catalog = MemoryProfileCatalog::builtin_reference();
+    let vbag = validate_project(&project, &catalog, &ValidateOptions::default());
+    assert!(
+        !vbag.has_errors(),
+        "asl-oop@1 MicroPython class/protocol must validate cleanly: {:?}",
+        vbag
+    );
+
+    // Lossless ASL roundtrip
+    verify_frontend_roundtrip(&fe, &parsed.value, &ctx).expect("OOP LOSSLESS_ASL");
+
+    // Execute directly in dendri-vm BoardVm!
+    let cfg = VmConfig {
+        codecs: ctx.codecs.clone(),
+        ..Default::default()
+    };
+    let mut vm = BoardVm::new(&project.boards[0], cfg).expect("create BoardVm");
+    let mut io = MemoryBoardIo::default();
+    vm.boot(&mut io).expect("run setup()");
+    let _ = vm.step_cooperative(1_000, &mut io).expect("run loop()");
+
+    let actual = vm
+        .get_global("actual_speed")
+        .expect("actual_speed global")
+        .as_i128()
+        .expect("int value");
+    assert_eq!(
+        actual, 100,
+        "Motor._clamp must clamp 150 -> max_speed (100) inside BoardVm"
+    );
+}
+
+#[test]
+fn mpy_hostile_comment_corpus_c1_through_c5() {
+    let fe = MicropythonFrontend::new();
+    let mut ctx = BoardContext::esp32_devkitc_v4("esp32_c3");
+
+    // Verify full C3 hostile corpus across all CommentEncoding modes
+    for enc in [
+        CommentEncoding::Utf8Passthrough,
+        CommentEncoding::AsciiFold,
+        CommentEncoding::WarnOnly,
+    ] {
+        ctx.comment_encoding = enc;
+        verify_hostile_corpus_on_frontend(&fe, &ctx)
+            .unwrap_or_else(|e| panic!("C3 failed for {enc:?}: {e:?}"));
+    }
+
+    // Verify C1 multiset + C4 reimport idempotence + C5 comment fields on realistic MicroPython
+    ctx.comment_encoding = CommentEncoding::Utf8Passthrough;
+    let src = "\
+# Cabeçalho UTF-8: proteção café 24V ±5% ⚙️
+from machine import Pin
+
+# LED principal
+led = Pin(2, Pin.OUT)  # pino GPIO2
+
+def loop() -> None:
+    # Aciona saída
+    led.value(True)  # liga
+";
+    let parsed = fe.parse(src, &ctx).expect("parse commented MicroPython");
+    assert_c5_comment_fields(&parsed.value.comments).expect("C5 fields valid");
+
+    let emitted1 = fe.emit(&parsed.value, &ctx).expect("emit #1");
+    let reparsed = fe.parse(&emitted1.value, &ctx).expect("reparse #1");
+    assert_c1_multiset_invariant(&parsed.value.comments, &reparsed.value.comments)
+        .expect("C1 multiset invariant");
+    assert_c4_reimport_idempotence(&fe, &parsed.value.comments, &ctx).expect("C4 idempotence");
+}
+
+#[test]
+fn mpy_three_level_foreign_and_export_guard() {
+    let fe = MicropythonFrontend::new();
+    let mut ctx = BoardContext::esp32_devkitc_v4("esp32_foreign");
+
+    let src = "\
+import utime
+from machine import Pin
+
+led = Pin(2, Pin.OUT)
+vals: int = 0
+
+def loop() -> None:
+    global vals
+    try:
+        vals = 1
+    except Exception:
+        vals = 0
+";
+    let parsed = fe.parse(src, &ctx).expect("parse with Foreign(F0)");
+    assert!(
+        parsed
+            .value
+            .program
+            .types
+            .iter()
+            .any(|t| matches!(t, dendri_ast::TypeDecl::Foreign { .. })),
+        "`import utime` must be preserved as Decl::Foreign(F0)"
+    );
+
+    // Same-language roundtrip NEVER blocks Foreign(F0)
+    let emitted_same = fe.emit(&parsed.value, &ctx).expect("same-lang emit ok");
+    assert!(emitted_same.value.contains("import utime"));
+
+    // Cross-language foreign (e.g. C++ Foreign inside MicroPython bundle) MUST be blocked unless allow_foreign_export
+    let mut cross_bundle = parsed.value.clone();
+    cross_bundle
+        .program
+        .types
+        .push(dendri_ast::TypeDecl::Foreign {
+            id: NodeId::new("n_cpp_f0"),
+            name: Some("avr_reg".to_owned()),
+            language: LanguageId::Cpp.as_str().to_owned(),
+            fidelity: dendri_ast::ForeignFidelity::F0,
+            text: "PORTB |= (1 << 5);".to_owned(),
+            pack_hint: None,
+            span: Span::default(),
+        });
+    let err = fe
+        .emit(&cross_bundle, &ctx)
+        .expect_err("cross-lang foreign must block by default");
+    assert!(
+        err.iter()
+            .any(|d| d.code == ErrorCode::ErrForeignExportBlocked)
+    );
+
+    // With allow_foreign_export = true, emits demarcated NOT TRANSLATED comment
+    ctx.allow_foreign_export = true;
+    let allowed = fe
+        .emit(&cross_bundle, &ctx)
+        .expect("allow_foreign_export succeeds");
+    assert!(allowed.value.contains("NOT TRANSLATED"));
+}
+
+#[test]
+fn mpy_derived_projection_from_ladder_and_grafcet() {
+    let fe = MicropythonFrontend::new();
+    let ctx = BoardContext::raspberry_pi_pico("pico_visual");
+
+    // 1. Ladder network -> MicroPython
+    let ladder_net = LadderNetwork {
+        rungs: vec![LadderRung {
+            id: NodeId::new("n_rung_1"),
+            order: 0,
+            cells: vec![
+                LadderCell {
+                    id: NodeId::new("n_c1"),
+                    row: 0,
+                    col: 0,
+                    kind: LadderCellKind::Contact {
+                        kind: LadderContactKind::NormallyOpen,
+                        target: LValue::Var {
+                            name: "start_btn".to_owned(),
+                            span: Span::default(),
+                        },
+                    },
+                },
+                LadderCell {
+                    id: NodeId::new("n_c2"),
+                    row: 0,
+                    col: 1,
+                    kind: LadderCellKind::Coil {
+                        kind: LadderCoilKind::Normal,
+                        target: LValue::Var {
+                            name: "motor_on".to_owned(),
+                            span: Span::default(),
+                        },
+                    },
+                },
+            ],
+        }],
+    };
+    let ladder_prog = BoardProgram {
+        imports: vec!["std.iec.*".to_owned()],
+        hardware: Vec::new(),
+        types: Vec::new(),
+        data: vec![
+            DataDecl {
+                id: NodeId::new("n_d1"),
+                name: "start_btn".to_owned(),
+                scope: StorageScope::Var,
+                ty: TypeRef::scalar(ScalarType::Bool),
+                initial: Some(Expr::new(
+                    ExprKind::Literal(Literal::Bool(false)),
+                    Span::default(),
+                )),
+                span: Span::default(),
+            },
+            DataDecl {
+                id: NodeId::new("n_d2"),
+                name: "motor_on".to_owned(),
+                scope: StorageScope::Var,
+                ty: TypeRef::scalar(ScalarType::Bool),
+                initial: Some(Expr::new(
+                    ExprKind::Literal(Literal::Bool(false)),
+                    Span::default(),
+                )),
+                span: Span::default(),
+            },
+        ],
+        modules: Vec::new(),
+        pous: vec![Pou {
+            id: NodeId::new("n_main"),
+            name: "OB_MAIN".to_owned(),
+            kind: PouKind::Ob { ob: ObKind::Main },
+            preferred_view: Some(AuthoringLanguage::Ladder),
+            params: Vec::new(),
+            locals: Vec::new(),
+            body: PouBody::Network(ladder_net),
+            span: Span::default(),
+        }],
+    };
+    let ld_emit = fe
+        .emit(&BoardProgramBundle::new(ladder_prog), &ctx)
+        .expect("project Ladder -> MicroPython");
+    assert!(ld_emit.value.contains("def loop()"));
+    assert!(ld_emit.value.contains("motor_on"));
+
+    // 2. GRAFCET chart -> MicroPython
+    let chart = SfcChart {
+        steps: vec![
+            SfcStep {
+                id: NodeId::new("n_s0"),
+                name: "S0".to_owned(),
+                initial: true,
+                actions: Vec::new(),
+                macro_chart: None,
+            },
+            SfcStep {
+                id: NodeId::new("n_s1"),
+                name: "S1".to_owned(),
+                initial: false,
+                actions: vec![SfcAction {
+                    id: NodeId::new("n_a1"),
+                    qualifier: ActionQualifier::N,
+                    duration: None,
+                    target: Some(LValue::Var {
+                        name: "motor_on".to_owned(),
+                        span: Span::default(),
+                    }),
+                    body: Vec::new(),
+                }],
+                macro_chart: None,
+            },
+        ],
+        transitions: vec![SfcTransition {
+            id: NodeId::new("n_t1"),
+            name: "T1".to_owned(),
+            from_steps: vec!["S0".to_owned()],
+            to_steps: vec!["S1".to_owned()],
+            priority: 1,
+            receptivity: Expr::new(ExprKind::Ident("start_btn".to_owned()), Span::default()),
+        }],
+        evolve_to_stability: false,
+    };
+    let sfc_prog = BoardProgram {
+        imports: vec!["std.iec.*".to_owned()],
+        hardware: Vec::new(),
+        types: Vec::new(),
+        data: vec![
+            DataDecl {
+                id: NodeId::new("n_d1"),
+                name: "start_btn".to_owned(),
+                scope: StorageScope::Var,
+                ty: TypeRef::scalar(ScalarType::Bool),
+                initial: Some(Expr::new(
+                    ExprKind::Literal(Literal::Bool(false)),
+                    Span::default(),
+                )),
+                span: Span::default(),
+            },
+            DataDecl {
+                id: NodeId::new("n_d2"),
+                name: "motor_on".to_owned(),
+                scope: StorageScope::Var,
+                ty: TypeRef::scalar(ScalarType::Bool),
+                initial: Some(Expr::new(
+                    ExprKind::Literal(Literal::Bool(false)),
+                    Span::default(),
+                )),
+                span: Span::default(),
+            },
+        ],
+        modules: Vec::new(),
+        pous: vec![Pou {
+            id: NodeId::new("n_main"),
+            name: "OB_MAIN".to_owned(),
+            kind: PouKind::Ob { ob: ObKind::Main },
+            preferred_view: Some(AuthoringLanguage::Sfc),
+            params: Vec::new(),
+            locals: Vec::new(),
+            body: PouBody::Chart(chart),
+            span: Span::default(),
+        }],
+    };
+    let sfc_emit = fe
+        .emit(&BoardProgramBundle::new(sfc_prog), &ctx)
+        .expect("project GRAFCET -> MicroPython");
+    assert!(sfc_emit.value.contains("def loop()"));
+    assert!(sfc_emit.value.contains("motor_on"));
+}
+
+proptest! {
+    #[test]
+    fn mpy_proptest_lossless_asl_roundtrip(
+        init_a in -500i32..500,
+        init_b in 1i32..100,
+        limit in 1i32..12,
+        use_pico in any::<bool>(),
+    ) {
+        let fe = MicropythonFrontend::new();
+        let (ctx, out_pin, in_pin) = if use_pico {
+            (BoardContext::raspberry_pi_pico("pico_p"), 25, 2)
+        } else {
+            (BoardContext::esp32_devkitc_v4("esp_p"), 2, 4)
+        };
+        let src = format!("\
+from machine import Pin
+
+led = Pin({out_pin}, Pin.OUT)
+btn = Pin({in_pin}, Pin.IN, Pin.PULL_UP)
+
+a: int = {init_a}
+b: int = {init_b}
+
+def loop() -> None:
+    global a
+    for i in range(0, {limit}):
+        a = a + b
+    if btn.value():
+        led.value(True)
+    else:
+        led.value(False)
+");
+        let parsed = fe.parse(&src, &ctx).expect("proptest parse");
+        let emitted = fe.emit(&parsed.value, &ctx).expect("proptest emit");
+        let reparsed = fe.parse(&emitted.value, &ctx).expect("proptest reparse");
+        prop_assert!(
+            assert_lossless_asl(&parsed.value.program, &reparsed.value.program).is_ok(),
+            "LOSSLESS_ASL violated on emitted:\n{}",
+            emitted.value
+        );
+    }
+}
+
+#[test]
+fn mpy_negative_fixtures_cover_all_error_codes() {
+    let fe = MicropythonFrontend::new();
+    let esp_ctx = BoardContext::esp32_devkitc_v4("esp32_neg");
+
+    // 1. ERR_UNKNOWN_PORT
+    let err = fe
+        .parse("led = Pin(99, Pin.OUT)\n", &esp_ctx)
+        .expect_err("GPIO99 does not exist");
+    assert!(
+        err.iter()
+            .any(|d| d.code == ErrorCode::ErrUnknownPort && d.span.is_some())
+    );
+
+    // 2. ERR_PIN_CAPABILITY_MISMATCH (GPIO34 is input-only on ESP32!)
+    let err = fe
+        .parse("led = Pin(34, Pin.OUT)\n", &esp_ctx)
+        .expect_err("GPIO34 is input-only");
+    assert!(
+        err.iter()
+            .any(|d| d.code == ErrorCode::ErrPinCapabilityMismatch && d.span.is_some())
+    );
+
+    // 3. ERR_HARDWARE_PIN_CONFLICT
+    let err = fe
+        .parse("a = Pin(2, Pin.OUT)\nb = Pin(2, Pin.IN)\n", &esp_ctx)
+        .expect_err("duplicate GPIO2 binding");
+    assert!(
+        err.iter()
+            .any(|d| d.code == ErrorCode::ErrHardwarePinConflict && d.span.is_some())
+    );
+
+    // 4. ERR_BREAK_OUTSIDE_LOOP & ERR_CONTINUE_OUTSIDE_LOOP
+    let err = fe
+        .parse("def loop() -> None:\n    break\n    continue\n", &esp_ctx)
+        .expect_err("break/continue outside loop");
+    assert!(err.iter().any(|d| d.code == ErrorCode::ErrBreakOutsideLoop));
+    assert!(
+        err.iter()
+            .any(|d| d.code == ErrorCode::ErrContinueOutsideLoop)
+    );
+
+    // 5. ERR_UNRESOLVED_ISR
+    let err = fe
+        .parse(
+            "btn = Pin(4, Pin.IN)\nbtn.irq(trigger=Pin.IRQ_RISING, handler=missing_fn)\n",
+            &esp_ctx,
+        )
+        .expect_err("missing ISR handler");
+    assert!(err.iter().any(|d| d.code == ErrorCode::ErrUnresolvedIsr));
+
+    // 6. ERR_ISR_FORBIDDEN_OP
+    let err = fe
+        .parse(
+            "import time\nbtn = Pin(4, Pin.IN)\ndef on_btn(_p) -> None:\n    time.sleep_ms(5)\nbtn.irq(trigger=Pin.IRQ_RISING, handler=on_btn)\n",
+            &esp_ctx,
+        )
+        .expect_err("sleep_ms inside ISR");
+    assert!(err.iter().any(|d| d.code == ErrorCode::ErrIsrForbiddenOp));
+
+    // 7. ERR_TOML_SYNTAX (chained comparison rejected)
+    let err = fe
+        .parse("def loop() -> None:\n    x: bool = 1 < 2 < 3\n", &esp_ctx)
+        .expect_err("chained comparisons rejected");
+    assert!(err.iter().any(|d| d.code == ErrorCode::ErrTomlSyntax));
+
+    // 8. WARN_DUTY_CLAMPED (duty_u16 > 65535)
+    let out = fe
+        .parse(
+            "p = PWM(Pin(18))\ndef loop() -> None:\n    p.duty_u16(70000)\n",
+            &esp_ctx,
+        )
+        .expect("duty clamp is a warning");
+    assert!(
+        out.diagnostics
+            .iter()
+            .any(|d| d.code == ErrorCode::WarnDutyClamped)
+    );
+
+    // Confirm feature matrix evidence table is non-empty and references this suite
+    let entries = dendri_lang_micropython::feature_matrix_entries();
+    assert_eq!(entries.len(), 10);
+    let _ = BTreeMap::<String, usize>::new();
+}

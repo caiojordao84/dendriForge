@@ -169,6 +169,40 @@ fn is_keyword(word: &str) -> bool {
             | "XOR"
             | "NOT"
             | "MOD"
+            // MicroPython keywords
+            | "from"
+            | "import"
+            | "def"
+            | "class"
+            | "elif"
+            | "pass"
+            | "global"
+            | "and"
+            | "or"
+            | "not"
+            | "in"
+            | "break"
+            | "continue"
+            | "True"
+            | "False"
+            | "None"
+            // Rust keywords
+            | "use"
+            | "pub"
+            | "crate"
+            | "struct"
+            | "enum"
+            | "trait"
+            | "impl"
+            | "fn"
+            | "let"
+            | "mut"
+            | "static"
+            | "match"
+            | "loop"
+            | "as"
+            | "self"
+            | "Self"
     )
 }
 
@@ -206,6 +240,35 @@ fn is_type(word: &str) -> bool {
             | "F_TRIG"
             | "SR"
             | "RS"
+            // MicroPython types & HAL classes
+            | "Pin"
+            | "ADC"
+            | "PWM"
+            | "Final"
+            | "Protocol"
+            | "IntEnum"
+            | "dataclass"
+            | "float"
+            | "str"
+            | "list"
+            // Rust primitive & dendri_hal types
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "f32"
+            | "f64"
+            | "usize"
+            | "isize"
+            | "PinOut"
+            | "PinIn"
+            | "AdcPin"
+            | "PwmPin"
+            | "Program"
     )
 }
 
@@ -329,5 +392,24 @@ mod tests {
                 .iter()
                 .any(|sec| sec.format.color == light_type)
         );
+    }
+
+    #[test]
+    fn highlight_supports_micropython_and_rust_tokens() {
+        let mpy = "from machine import Pin\n# comment\ndef loop():\n    led = Pin(2, Pin.OUT)\n";
+        let mpy_job = highlight_with_palette(mpy, 400.0, &ThemePalette::DARK);
+        assert_eq!(mpy_job.text, mpy);
+        let kw = theme::to_color32(ThemePalette::DARK.prism_keyword);
+        let ty = theme::to_color32(ThemePalette::DARK.prism_type);
+        let cm = theme::to_color32(ThemePalette::DARK.prism_comment);
+        assert!(mpy_job.sections.iter().any(|s| s.format.color == kw));
+        assert!(mpy_job.sections.iter().any(|s| s.format.color == ty));
+        assert!(mpy_job.sections.iter().any(|s| s.format.color == cm));
+
+        let rs = "use dendri_hal::prelude::*;\npub struct Program { pub led: PinOut }\n";
+        let rs_job = highlight_with_palette(rs, 400.0, &ThemePalette::DARK);
+        assert_eq!(rs_job.text, rs);
+        assert!(rs_job.sections.iter().any(|s| s.format.color == kw));
+        assert!(rs_job.sections.iter().any(|s| s.format.color == ty));
     }
 }

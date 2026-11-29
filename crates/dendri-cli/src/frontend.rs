@@ -9,19 +9,25 @@ use dendri_frontend_core::{
 };
 use dendri_lang_cpp::CppFrontend;
 use dendri_lang_ladder::LadderFrontend;
+use dendri_lang_micropython::MicropythonFrontend;
+use dendri_lang_rust::RustFrontend;
 use dendri_lang_sfc::SfcFrontend;
 use dendri_lang_st::StFrontend;
 use dendri_span::Diagnostic;
 use std::path::Path;
 use thiserror::Error;
 
-/// Wave 1 language selector for CLI translation and round-trip checks.
+/// Waves 1–3 language selector for CLI translation and round-trip checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum CliLanguage {
     Cpp,
     St,
     Ladder,
     Sfc,
+    #[value(name = "micropython", alias = "mpy", alias = "py")]
+    Micropython,
+    #[value(name = "rust", alias = "rs")]
+    Rust,
 }
 
 impl CliLanguage {
@@ -33,6 +39,8 @@ impl CliLanguage {
             Self::St => LanguageId::St,
             Self::Ladder => LanguageId::Ladder,
             Self::Sfc => LanguageId::Sfc,
+            Self::Micropython => LanguageId::Micropython,
+            Self::Rust => LanguageId::Rust,
         }
     }
 
@@ -42,6 +50,7 @@ impl CliLanguage {
         match self {
             Self::Cpp => CliBoardProfile::ArduinoUnoR3,
             Self::St | Self::Ladder | Self::Sfc => CliBoardProfile::Plc1200Open1214,
+            Self::Micropython | Self::Rust => CliBoardProfile::Esp32DevkitcV4,
         }
     }
 }
@@ -147,6 +156,8 @@ fn frontend_for(lang: CliLanguage) -> Box<dyn LanguageFrontend> {
         CliLanguage::St => Box::new(StFrontend::new()),
         CliLanguage::Ladder => Box::new(LadderFrontend::new()),
         CliLanguage::Sfc => Box::new(SfcFrontend::new()),
+        CliLanguage::Micropython => Box::new(MicropythonFrontend::new()),
+        CliLanguage::Rust => Box::new(RustFrontend::new()),
     }
 }
 

@@ -75,6 +75,11 @@ enum SimCmd {
         instance: String,
         port: String,
     },
+    SetExternalAnalog {
+        instance: String,
+        port: String,
+        normalized: f64,
+    },
     SetPotentiometer {
         instance: String,
         wiper: f64,
@@ -790,6 +795,14 @@ impl LiveSim {
         });
     }
 
+    pub(super) fn set_external_analog(&self, instance: &str, port: &str, normalized: f64) {
+        self.send(SimCmd::SetExternalAnalog {
+            instance: instance.to_owned(),
+            port: port.to_owned(),
+            normalized: normalized.clamp(0.0, 1.0),
+        });
+    }
+
     pub(super) fn set_potentiometer(&self, instance: &str, wiper: f64) {
         self.send(SimCmd::SetPotentiometer {
             instance: instance.to_owned(),
@@ -942,6 +955,26 @@ fn worker(rx: Receiver<SimCmd>, slot: Arc<Mutex<Slot>>, ctx: Arc<Mutex<Option<eg
                             instance,
                             port,
                             kind: StimulusKind::ReleaseDigital,
+                        });
+                    }
+                }
+                SimCmd::SetExternalAnalog {
+                    instance,
+                    port,
+                    normalized,
+                } => {
+                    if let Some(rk) = active.as_mut() {
+                        let analog = (normalized.clamp(0.0, 1.0)
+                            * (dendri_ast::ASL_ANALOG_FULL_SCALE as f64))
+                            .round() as i32;
+                        rk.kernel.schedule_stimulus(StimulusEvent {
+                            time_us: rk.kernel.time_us(),
+                            instance,
+                            port,
+                            kind: StimulusKind::Analog(AnalogReading {
+                                analog,
+                                status: AnalogStatus::Ok,
+                            }),
                         });
                     }
                 }
