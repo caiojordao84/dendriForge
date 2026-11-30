@@ -23,9 +23,21 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Parses Wave 3 Rust Dendri HAL source text into a validated [`BoardProgramBundle`].
 pub(crate) fn parse_rust(src: &str, ctx: &BoardContext) -> FrontendResult<BoardProgramBundle> {
+    parse_rust_with_externals(src, ctx, &BTreeSet::new(), &BTreeSet::new())
+}
+
+/// Parses Wave 3 Rust Dendri HAL source text with external FB and trait names from sibling modules.
+pub(crate) fn parse_rust_with_externals(
+    src: &str,
+    ctx: &BoardContext,
+    external_fbs: &BTreeSet<String>,
+    external_ifaces: &BTreeSet<String>,
+) -> FrontendResult<BoardProgramBundle> {
     let eol_style = detect_eol_style(src);
     let lexed = lex_rust(src)?;
     let mut parser = RustParser::new(src, lexed.tokens, lexed.comments, ctx);
+    parser.fb_names.extend(external_fbs.iter().cloned());
+    parser.iface_names.extend(external_ifaces.iter().cloned());
     let mut bundle = parser.parse_program();
     bundle.presentation.eol_style = eol_style;
 
@@ -37,6 +49,66 @@ pub(crate) fn parse_rust(src: &str, ctx: &BoardContext) -> FrontendResult<BoardP
         Err(parser.diagnostics)
     } else {
         Ok(FrontendOutput::with_diagnostics(bundle, parser.diagnostics))
+    }
+}
+
+/// Pre-scans a Rust source file to collect `trait` names and FB `struct` names (those with `impl`).
+pub(crate) fn prescan_external_symbols(
+    src: &str,
+    out_fbs: &mut BTreeSet<String>,
+    out_ifaces: &mut BTreeSet<String>,
+) {
+    let Ok(lexed) = lex_rust(src) else {
+        return;
+    };
+    let tokens = &lexed.tokens;
+    let mut structs = BTreeSet::new();
+    let mut has_methods = BTreeSet::new();
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let kind = tokens.get(idx).map(|t| &t.kind);
+        if matches!(kind, Some(TokenKind::KwTrait))
+            && let Some(Token {
+                kind: TokenKind::Ident(n),
+                ..
+            }) = tokens.get(idx.saturating_add(1))
+        {
+            out_ifaces.insert(n.clone());
+        } else if matches!(kind, Some(TokenKind::KwStruct))
+            && let Some(Token {
+                kind: TokenKind::Ident(n),
+                ..
+            }) = tokens.get(idx.saturating_add(1))
+            && n != "Program"
+        {
+            structs.insert(n.clone());
+        } else if matches!(kind, Some(TokenKind::KwImpl))
+            && let Some(Token {
+                kind: TokenKind::Ident(first),
+                ..
+            }) = tokens.get(idx.saturating_add(1))
+        {
+            if matches!(
+                tokens.get(idx.saturating_add(2)).map(|t| &t.kind),
+                Some(TokenKind::KwFor)
+            ) && let Some(Token {
+                kind: TokenKind::Ident(target),
+                ..
+            }) = tokens.get(idx.saturating_add(3))
+            {
+                if target != "Program" && first != "Default" {
+                    has_methods.insert(target.clone());
+                }
+            } else if first != "Program" {
+                has_methods.insert(first.clone());
+            }
+        }
+        idx = idx.saturating_add(1);
+    }
+    for s in structs {
+        if has_methods.contains(&s) {
+            out_fbs.insert(s);
+        }
     }
 }
 
@@ -321,6 +393,10 @@ impl<'a> RustParser<'a> {
             let tok = self.peek().clone();
             if matches!(tok.kind, TokenKind::KwUse) {
                 self.parse_use_decl(item_start);
+            } else if matches!(tok.kind, TokenKind::KwMod) {
+                let _ = self.bump(); // `mod`
+                let _ = self.expect_ident("module");
+                let _ = self.eat(&TokenKind::Semi);
             } else if matches!(tok.kind, TokenKind::KwConst) {
                 self.parse_const_decl(item_start);
             } else if matches!(tok.kind, TokenKind::KwTrait) {
@@ -511,7 +587,38 @@ impl<'a> RustParser<'a> {
     fn parse_use_decl(&mut self, start_span: Span) {
         let _ = self.bump(); // `use`
         let line = self.peek().line;
-        let path_start = self.peek().span.start;
+        if matches!(self.peek().kind, TokenKind::KwCrate) {
+            let _ = self.bump(); // `crate`
+            let mut mod_segs: Vec<String> = Vec::new();
+            while self.eat(&TokenKind::ColonColon) {
+                if matches!(self.peek().kind, TokenKind::Star | TokenKind::LBrace) {
+                    break;
+                }
+                if let TokenKind::Ident(seg) = self.peek().kind.clone() {
+                    let looks_like_item = !mod_segs.is_empty()
+                        && (seg.chars().next().is_some_and(char::is_uppercase)
+                            || (seg.len() > 1
+                                && seg.chars().all(|c| !c.is_alphabetic() || c.is_uppercase())));
+                    if looks_like_item && !matches!(self.peek_n(1).kind, TokenKind::ColonColon) {
+                        let _ = self.bump();
+                        break;
+                    }
+                    let _ = self.bump();
+                    mod_segs.push(seg);
+                } else {
+                    break;
+                }
+            }
+            while !self.is_eof() && !matches!(self.peek().kind, TokenKind::Semi) {
+                let _ = self.bump();
+            }
+            let _ = self.expect(&TokenKind::Semi, "`;`");
+            if !mod_segs.is_empty() {
+                self.imports
+                    .insert(format!("project.{}", mod_segs.join(".")));
+            }
+            return;
+        }
         let mut root_seg = String::new();
         while !self.is_eof() && !matches!(self.peek().kind, TokenKind::Semi) {
             if root_seg.is_empty()
@@ -526,7 +633,6 @@ impl<'a> RustParser<'a> {
         if root_seg == "dendri_hal" {
             self.imports.insert("std.rust.*".to_owned());
         } else {
-            let _ = path_start;
             let raw = self
                 .src
                 .get(
@@ -2269,6 +2375,42 @@ impl<'a> RustParser<'a> {
             let _ = self.bump();
             let _ = self.eat(&TokenKind::KwMut);
             self.parse_expr_bp(90, depth.saturating_add(1))
+        } else if matches!(tok.kind, TokenKind::KwIf) {
+            // Conditional expression `if cond { then_expr } else { else_expr }` -> `SEL(cond, else_expr, then_expr)`
+            let _ = self.bump(); // `if`
+            let cond = self.parse_expr_bp(0, depth.saturating_add(1));
+            let _ = self.expect(&TokenKind::LBrace, "`{`");
+            let then_expr = self.parse_expr_bp(0, depth.saturating_add(1));
+            let _ = self.expect(&TokenKind::RBrace, "`}`");
+            let _ = self.expect(&TokenKind::KwElse, "`else`");
+            let _ = self.expect(&TokenKind::LBrace, "`{`");
+            let else_expr = self.parse_expr_bp(0, depth.saturating_add(1));
+            let end_sp = self.expect(&TokenKind::RBrace, "`}`");
+            let sp = tok.span.merge(end_sp);
+            self.imports.insert("std.iec.math".to_owned());
+            Expr::new(
+                ExprKind::Call {
+                    callee: "SEL".to_owned(),
+                    args: vec![
+                        CallArg {
+                            name: None,
+                            span: cond.span,
+                            value: cond,
+                        },
+                        CallArg {
+                            name: None,
+                            span: else_expr.span,
+                            value: else_expr,
+                        },
+                        CallArg {
+                            name: None,
+                            span: then_expr.span,
+                            value: then_expr,
+                        },
+                    ],
+                },
+                sp,
+            )
         } else if matches!(tok.kind, TokenKind::LParen) {
             let _ = self.bump();
             let inner = self.parse_expr_bp(0, depth.saturating_add(1));
@@ -2482,6 +2624,21 @@ impl<'a> RustParser<'a> {
                         value: receiver,
                         span,
                     }],
+                },
+                span,
+            );
+        }
+        if method == "clamp" && args.len() == 2 {
+            let mut full = vec![CallArg {
+                name: None,
+                value: receiver,
+                span,
+            }];
+            full.extend(args);
+            return Expr::new(
+                ExprKind::Call {
+                    callee: "CLAMP".to_owned(),
+                    args: full,
                 },
                 span,
             );

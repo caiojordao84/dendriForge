@@ -392,7 +392,7 @@ fn std_type_to_opt_typeref(ty: StdTypeRef) -> Option<TypeRef> {
         StdTypeRef::Code => Some(TypeRef::scalar(ScalarType::Code {
             codec_id: "*".to_owned(),
         })),
-        StdTypeRef::AnyNum | StdTypeRef::PinRef => None,
+        StdTypeRef::AnyNum | StdTypeRef::Any | StdTypeRef::PinRef => None,
     }
 }
 
@@ -808,6 +808,9 @@ impl<'a> Emitter<'a> {
             if let Some(iec_addr) = self.ctx.iec_for_port(&hw.pin) {
                 self.out.push_str(" AT ");
                 self.out.push_str(iec_addr);
+            } else if !hw.pin.is_empty() {
+                self.out.push_str(" AT ");
+                self.out.push_str(&hw.pin);
             }
             self.out.push_str(" : ");
             self.out.push_str(hardware_emit_st_type(hw.kind));
@@ -1807,9 +1810,12 @@ impl<'a> Emitter<'a> {
                     .std_catalog
                     .resolve_symbol(&import_refs, &upper)
                 {
-                    if sig.return_type == StdTypeRef::AnyNum {
-                        for arg in args {
-                            if let Some(t) = self.infer_emit_expr_type(&arg.value) {
+                    if matches!(sig.return_type, StdTypeRef::AnyNum | StdTypeRef::Any) {
+                        for (i, arg) in args.iter().enumerate() {
+                            if sig.params.get(i).is_some_and(|p| {
+                                matches!(p.ty, StdTypeRef::AnyNum | StdTypeRef::Any)
+                            }) && let Some(t) = self.infer_emit_expr_type(&arg.value)
+                            {
                                 return Some(t);
                             }
                         }
@@ -1901,12 +1907,11 @@ impl<'a> Emitter<'a> {
                     let is_any = sig
                         .params
                         .get(i)
-                        .is_some_and(|p| p.ty == StdTypeRef::AnyNum)
+                        .is_some_and(|p| matches!(p.ty, StdTypeRef::AnyNum | StdTypeRef::Any))
                         || (sig.params.len() == 1
-                            && sig
-                                .params
-                                .first()
-                                .is_some_and(|p| p.ty == StdTypeRef::AnyNum));
+                            && sig.params.first().is_some_and(|p| {
+                                matches!(p.ty, StdTypeRef::AnyNum | StdTypeRef::Any)
+                            }));
                     if is_any {
                         self.infer_emit_expr_type(&arg.value)
                     } else {
@@ -1926,7 +1931,7 @@ impl<'a> Emitter<'a> {
                         sig.params.get(i)
                     };
                     match p.map(|p| p.ty) {
-                        Some(StdTypeRef::AnyNum) => any_num_ty.clone(),
+                        Some(StdTypeRef::AnyNum | StdTypeRef::Any) => any_num_ty.clone(),
                         Some(other) => std_type_to_opt_typeref(other),
                         None => None,
                     }

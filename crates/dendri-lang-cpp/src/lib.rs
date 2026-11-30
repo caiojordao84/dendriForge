@@ -20,15 +20,15 @@ pub use matrix::feature_matrix_entries;
 pub use tabs::merge_arduino_tabs;
 
 use dendri_ast::{
-    CommentAnchor, CommentEncoding, CommentStyle, ModuleDecl, NodeId, PouBody, Stmt, StmtKind,
-    TypeDecl,
+    BoardPresentation, BoardProgram, Comment, CommentAnchor, CommentEncoding, CommentStyle,
+    ModuleDecl, NodeId, PouBody, Stmt, StmtKind, TypeDecl,
 };
 use dendri_frontend_core::comments::{matches_comment_with_caps, render_comment_for_language};
 use dendri_frontend_core::{
     BoardContext, BoardProgramBundle, CommentPlacement, FrontendOutput, FrontendResult,
     LanguageCapabilities, LanguageFrontend, LanguageId, Paradigm, RenderedComment,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Wave 1 pure-Rust Arduino C++ subset frontend plugin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -97,8 +97,6 @@ pub fn parse_multi_file_sketch(
     tabs: &[(&str, &str)],
     ctx: &BoardContext,
 ) -> FrontendResult<BoardProgramBundle> {
-    let frontend = CppFrontend::new();
-
     let mut ino_tabs: Vec<(&str, &str)> = Vec::new();
     let mut header_tabs: BTreeMap<String, (&str, &str)> = BTreeMap::new();
     let mut cpp_tabs: BTreeMap<String, (&str, &str)> = BTreeMap::new();
@@ -109,33 +107,64 @@ pub fn parse_multi_file_sketch(
         } else if tabs::has_extension_ignore_ascii_case(name, ".h")
             || tabs::has_extension_ignore_ascii_case(name, ".hpp")
         {
-            let stem = file_stem_ascii(name);
-            header_tabs.insert(stem, (name, content));
+            let mod_name = module_name_from_path(name);
+            header_tabs.insert(mod_name, (name, content));
         } else if tabs::has_extension_ignore_ascii_case(name, ".cpp") {
-            let stem = file_stem_ascii(name);
-            cpp_tabs.insert(stem, (name, content));
+            let mod_name = module_name_from_path(name);
+            cpp_tabs.insert(mod_name, (name, content));
         } else {
             ino_tabs.push((name, content));
         }
     }
 
-    let merged_ino = merge_arduino_tabs(&ino_tabs);
-    let mut main_out = frontend.parse(&merged_ino, ctx)?;
-
-    // Parse each `.h` / `.cpp` module unit pair
+    // Parse each `.h` / `.cpp` module unit pair first so exported structs, enums, constants,
+    // and function signatures are visible to sibling modules and the `.ino` entry point!
     let mut mod_stems: Vec<String> = header_tabs.keys().chain(cpp_tabs.keys()).cloned().collect();
     mod_stems.sort();
     mod_stems.dedup();
 
-    for (idx, stem) in mod_stems.into_iter().enumerate() {
+    // Pre-scan all headers/sources for top-level struct & enum names so parser recognizes types
+    // declared in sibling headers.
+    let mut known_types: BTreeSet<String> = BTreeSet::new();
+    for (_, (_, src)) in header_tabs.iter().chain(cpp_tabs.iter()) {
+        if let Ok(lexed) = lexer::lex_cpp(src, &ctx.board_id)
+            && let Ok(unit) = parser::parse_cpp_tokens(src, &lexed.tokens, &ctx.board_id)
+        {
+            for item in &unit.items {
+                match item {
+                    cpp_ast::CppTopItem::Struct { name, .. }
+                    | cpp_ast::CppTopItem::Enum { name, .. } => {
+                        known_types.insert(name.clone());
+                    }
+                    cpp_ast::CppTopItem::Include { .. }
+                    | cpp_ast::CppTopItem::DefineConst { .. }
+                    | cpp_ast::CppTopItem::GlobalVar { .. }
+                    | cpp_ast::CppTopItem::FunctionProto { .. }
+                    | cpp_ast::CppTopItem::Function { .. }
+                    | cpp_ast::CppTopItem::ForeignDecl { .. } => {}
+                }
+            }
+        }
+    }
+
+    let mut parsed_modules: Vec<(String, String, Vec<String>, BoardProgramBundle)> = Vec::new();
+    let mut mod_diags: Vec<dendri_span::Diagnostic> = Vec::new();
+    let mut externals = sema::ExternalCppDecls::default();
+
+    for stem in &mod_stems {
         let mut exports = Vec::new();
         let mut combined_mod_src = String::new();
-        let mut origin_file = format!("{stem}.cpp");
+        let mut origin_file = format!("{}.cpp", stem.replace('.', "/"));
 
-        if let Some(&(h_name, h_src)) = header_tabs.get(&stem) {
+        if let Some(&(h_name, h_src)) = header_tabs.get(stem) {
             origin_file = h_name.to_owned();
             if let Ok(h_lexed) = lexer::lex_cpp(h_src, &ctx.board_id)
-                && let Ok(h_unit) = parser::parse_cpp_tokens(h_src, &h_lexed.tokens, &ctx.board_id)
+                && let Ok(h_unit) = parser::parse_cpp_tokens_with_known_types(
+                    h_src,
+                    &h_lexed.tokens,
+                    &ctx.board_id,
+                    &known_types,
+                )
             {
                 for item in &h_unit.items {
                     match item {
@@ -157,17 +186,65 @@ pub fn parse_multi_file_sketch(
             combined_mod_src.push_str(h_src);
             combined_mod_src.push('\n');
         }
-        if let Some(&(c_name, c_src)) = cpp_tabs.get(&stem) {
+        if let Some(&(c_name, c_src)) = cpp_tabs.get(stem) {
             origin_file = c_name.to_owned();
             combined_mod_src.push_str(c_src);
         }
 
-        let mut mod_out = frontend.parse(&combined_mod_src, ctx)?;
-        main_out.diagnostics.extend(mod_out.diagnostics);
+        let lexed = lexer::lex_cpp(&combined_mod_src, &ctx.board_id)?;
+        let unit = parser::parse_cpp_tokens_with_known_types(
+            &combined_mod_src,
+            &lexed.tokens,
+            &ctx.board_id,
+            &known_types,
+        )?;
+        let mod_out = sema::lower_and_check_with_externals(
+            &combined_mod_src,
+            &unit,
+            &lexed,
+            ctx,
+            &externals,
+        )?;
+        mod_diags.extend(mod_out.diagnostics);
+        externals.absorb_program(&mod_out.value.program);
+        for d in &mod_out.value.program.data {
+            if !exports.contains(&d.name) {
+                exports.push(d.name.clone());
+            }
+        }
+        for pou in &mod_out.value.program.pous {
+            if !matches!(pou.kind, dendri_ast::PouKind::Method { .. })
+                && !exports.contains(&pou.name)
+            {
+                exports.push(pou.name.clone());
+            }
+        }
+        parsed_modules.push((stem.clone(), origin_file, exports, mod_out.value));
+    }
 
+    let merged_ino = merge_arduino_tabs(&ino_tabs);
+    let main_lexed = lexer::lex_cpp(&merged_ino, &ctx.board_id)?;
+    let main_unit = parser::parse_cpp_tokens_with_known_types(
+        &merged_ino,
+        &main_lexed.tokens,
+        &ctx.board_id,
+        &known_types,
+    )?;
+    let mut main_out = sema::lower_and_check_with_externals(
+        &merged_ino,
+        &main_unit,
+        &main_lexed,
+        ctx,
+        &externals,
+    )?;
+    main_out.diagnostics.extend(mod_diags);
+
+    for (idx, (stem, origin_file, exports, mut mod_bundle)) in
+        parsed_modules.into_iter().enumerate()
+    {
         let mod_num = idx.saturating_add(1);
         let prefix = format!("m{mod_num}_");
-        prefix_bundle_ids(&mut mod_out.value, &prefix);
+        prefix_bundle_ids(&mut mod_bundle, &prefix);
 
         let mod_id = NodeId::new(format!("n_mod_{mod_num:04}"));
         main_out
@@ -175,31 +252,215 @@ pub fn parse_multi_file_sketch(
             .presentation
             .origin_files
             .insert(mod_id.clone(), origin_file.clone());
-        for pou in &mod_out.value.program.pous {
+        for pou in &mod_bundle.program.pous {
             main_out
                 .value
                 .presentation
                 .origin_files
                 .insert(pou.id.clone(), origin_file.clone());
         }
+        for c in &mut mod_bundle.comments {
+            if matches!(c.anchor, CommentAnchor::Board { .. }) {
+                c.anchor = CommentAnchor::Node { id: mod_id.clone() };
+            }
+        }
+
+        let imports: Vec<String> = mod_bundle
+            .program
+            .imports
+            .into_iter()
+            .filter(|imp| imp != &format!("project.{stem}"))
+            .collect();
 
         main_out.value.program.modules.push(ModuleDecl {
             id: mod_id,
             name: stem,
-            imports: mod_out.value.program.imports,
+            imports,
             exports,
-            types: mod_out.value.program.types,
-            data: mod_out.value.program.data,
-            pous: mod_out.value.program.pous,
+            types: mod_bundle.program.types,
+            data: mod_bundle.program.data,
+            pous: mod_bundle.program.pous,
             span: dendri_span::Span::default(),
         });
-        main_out.value.comments.extend(mod_out.value.comments);
+        main_out.value.comments.extend(mod_bundle.comments);
     }
 
     Ok(FrontendOutput::with_diagnostics(
         main_out.value,
         main_out.diagnostics,
     ))
+}
+
+/// Emits a modular [`BoardProgramBundle`] back into a map of relative `.ino` + `.h` files.
+pub fn emit_multi_file_sketch(
+    bundle: &BoardProgramBundle,
+    ctx: &BoardContext,
+) -> FrontendResult<BTreeMap<String, String>> {
+    let fe = CppFrontend::new();
+    let mut files: BTreeMap<String, String> = BTreeMap::new();
+    let mut diagnostics = Vec::new();
+
+    let mut all_mod_nodes: BTreeSet<NodeId> = BTreeSet::new();
+    for m in &bundle.program.modules {
+        collect_module_node_ids(m, &mut all_mod_nodes);
+    }
+
+    let root_comments: Vec<Comment> = bundle
+        .comments
+        .iter()
+        .filter(|c| match &c.anchor {
+            CommentAnchor::Node { id } => !all_mod_nodes.contains(id),
+            CommentAnchor::Project
+            | CommentAnchor::Board { .. }
+            | CommentAnchor::Component { .. }
+            | CommentAnchor::Wire { .. } => true,
+        })
+        .cloned()
+        .collect();
+
+    let root_program = BoardProgram {
+        imports: bundle.program.imports.clone(),
+        hardware: bundle.program.hardware.clone(),
+        types: bundle.program.types.clone(),
+        data: bundle.program.data.clone(),
+        modules: Vec::new(),
+        pous: bundle.program.pous.clone(),
+    };
+    let root_bundle = BoardProgramBundle {
+        program: root_program,
+        comments: root_comments,
+        assumptions: bundle.assumptions.clone(),
+        presentation: bundle.presentation.clone(),
+    };
+    let root_out = fe.emit(&root_bundle, ctx)?;
+    diagnostics.extend(root_out.diagnostics);
+    let ino_name = format!("{}.ino", ctx.board_id);
+    files.insert(ino_name, root_out.value);
+
+    for m in &bundle.program.modules {
+        let mut mod_nodes: BTreeSet<NodeId> = BTreeSet::new();
+        collect_module_node_ids(m, &mut mod_nodes);
+        let mod_comments: Vec<Comment> = bundle
+            .comments
+            .iter()
+            .filter(|c| match &c.anchor {
+                CommentAnchor::Node { id } => mod_nodes.contains(id),
+                CommentAnchor::Project
+                | CommentAnchor::Board { .. }
+                | CommentAnchor::Component { .. }
+                | CommentAnchor::Wire { .. } => false,
+            })
+            .cloned()
+            .map(|mut c| {
+                if matches!(&c.anchor, CommentAnchor::Node { id } if *id == m.id) {
+                    c.anchor = CommentAnchor::Board {
+                        id: ctx.board_id.clone(),
+                    };
+                }
+                c
+            })
+            .collect();
+        let mod_bundle = BoardProgramBundle {
+            program: BoardProgram {
+                imports: m.imports.clone(),
+                hardware: Vec::new(),
+                types: m.types.clone(),
+                data: m.data.clone(),
+                modules: Vec::new(),
+                pous: m.pous.clone(),
+            },
+            comments: mod_comments,
+            assumptions: Vec::new(),
+            presentation: BoardPresentation {
+                eol_style: bundle.presentation.eol_style,
+                ..BoardPresentation::default()
+            },
+        };
+        let mod_out = fe.emit(&mod_bundle, ctx)?;
+        diagnostics.extend(mod_out.diagnostics);
+
+        let rel = bundle
+            .presentation
+            .origin_files
+            .get(&m.id)
+            .filter(|p| {
+                tabs::has_extension_ignore_ascii_case(p, ".h")
+                    || tabs::has_extension_ignore_ascii_case(p, ".hpp")
+                    || tabs::has_extension_ignore_ascii_case(p, ".cpp")
+            })
+            .cloned()
+            .unwrap_or_else(|| format!("{}.h", m.name.replace('.', "/")));
+        files.insert(rel, mod_out.value);
+    }
+
+    Ok(FrontendOutput::with_diagnostics(files, diagnostics))
+}
+
+fn collect_module_node_ids(module: &ModuleDecl, out: &mut BTreeSet<NodeId>) {
+    out.insert(module.id.clone());
+    for td in &module.types {
+        match td {
+            TypeDecl::Struct { id, .. }
+            | TypeDecl::Enum { id, .. }
+            | TypeDecl::Interface { id, .. }
+            | TypeDecl::Implements { id, .. }
+            | TypeDecl::Foreign { id, .. } => {
+                out.insert(id.clone());
+            }
+        }
+    }
+    for d in &module.data {
+        out.insert(d.id.clone());
+    }
+    for pou in &module.pous {
+        out.insert(pou.id.clone());
+        for l in &pou.locals {
+            out.insert(l.id.clone());
+        }
+        if let PouBody::Statements(stmts) = &pou.body {
+            collect_stmt_node_ids(stmts, out);
+        }
+    }
+}
+
+fn collect_stmt_node_ids(stmts: &[Stmt], out: &mut BTreeSet<NodeId>) {
+    for stmt in stmts {
+        out.insert(stmt.id.clone());
+        match &stmt.kind {
+            StmtKind::If {
+                then_body,
+                elif_arms,
+                else_body,
+                ..
+            } => {
+                collect_stmt_node_ids(then_body, out);
+                for arm in elif_arms {
+                    collect_stmt_node_ids(&arm.body, out);
+                }
+                collect_stmt_node_ids(else_body, out);
+            }
+            StmtKind::Switch { cases, default, .. } => {
+                for c in cases {
+                    collect_stmt_node_ids(&c.body, out);
+                }
+                if let Some(d) = default {
+                    collect_stmt_node_ids(d, out);
+                }
+            }
+            StmtKind::For { body, .. } | StmtKind::While { body, .. } => {
+                collect_stmt_node_ids(body, out);
+            }
+            StmtKind::Assign { .. }
+            | StmtKind::Call { .. }
+            | StmtKind::MethodCall { .. }
+            | StmtKind::FbInvoke { .. }
+            | StmtKind::Break
+            | StmtKind::Continue
+            | StmtKind::Return { .. }
+            | StmtKind::Wait { .. }
+            | StmtKind::Foreign { .. } => {}
+        }
+    }
 }
 
 fn prefix_node_id(id: &mut NodeId, prefix: &str) {
@@ -299,8 +560,13 @@ fn prefix_bundle_ids(bundle: &mut BoardProgramBundle, prefix: &str) {
     }
 }
 
-fn file_stem_ascii(path: &str) -> String {
-    let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
-    base.rsplit_once('.')
-        .map_or_else(|| base.to_owned(), |(stem, _)| stem.to_owned())
+fn module_name_from_path(path: &str) -> String {
+    let norm = path.replace('\\', "/");
+    let trimmed = norm.trim_start_matches("./").trim_start_matches('/');
+    let without_ext = trimmed.rsplit_once('.').map_or(trimmed, |(stem, _)| stem);
+    without_ext
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(".")
 }

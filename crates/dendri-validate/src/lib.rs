@@ -956,15 +956,28 @@ fn validate_board(
     // 5b. Validate `asl-oop@1` interfaces, extends acyclicity, method owners, and `IMPLEMENTS` contracts
     validate_oop_contracts(&mut env, &pending_methods, &pending_implements, bag);
 
-    // 6. Validate data declarations & every POU body
+    // 6. Validate data declarations & every POU body (honoring per-module stdlib imports)
     let empty_locals = BTreeMap::new();
+    let root_imports = board.program.imports.clone();
+    env.imports = root_imports.clone();
     env.validate_data_decls(&board.program.data, &empty_locals, bag);
-    for m in &board.program.modules {
-        env.validate_data_decls(&m.data, &empty_locals, bag);
-    }
-    for pou in &all_pous {
+    for pou in &board.program.pous {
         env.validate_pou(pou, bag);
     }
+    for m in &board.program.modules {
+        let mut combined = root_imports.clone();
+        for imp in &m.imports {
+            if !combined.contains(imp) {
+                combined.push(imp.clone());
+            }
+        }
+        env.imports = combined;
+        env.validate_data_decls(&m.data, &empty_locals, bag);
+        for pou in &m.pous {
+            env.validate_pou(pou, bag);
+        }
+    }
+    env.imports = root_imports;
 
     // 7. Static call-graph recursion & depth check (`ERR_RECURSION_DEPTH`)
     check_call_graph_recursion(&all_pous, options.max_call_depth, bid, options.file_id, bag);

@@ -813,12 +813,12 @@ pub(crate) fn fits_scalar_int_range(ty: &ScalarType, val: i128) -> bool {
         ScalarType::Ulint | ScalarType::Lword => (0..=i128::from(u64::MAX)).contains(&val),
         ScalarType::Analog => (i128::from(i32::MIN)..=i128::from(i32::MAX)).contains(&val),
         ScalarType::Duty => (0..=i128::from(u32::MAX)).contains(&val),
+        ScalarType::Code { .. } => (i128::from(i64::MIN)..=i128::from(i64::MAX)).contains(&val),
         ScalarType::Bool
         | ScalarType::Real
         | ScalarType::Lreal
         | ScalarType::Time
-        | ScalarType::String { .. }
-        | ScalarType::Code { .. } => false,
+        | ScalarType::String { .. } => false,
     }
 }
 

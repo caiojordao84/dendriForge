@@ -666,8 +666,16 @@ fn run_import_dir(
     let mut py_files = Vec::new();
     let mut cpp_files = Vec::new();
     let mut rs_files = Vec::new();
-    if let Err(err) = collect_dir_sources(dir, dir, 0, &mut py_files, &mut cpp_files, &mut rs_files)
-    {
+    let mut st_files = Vec::new();
+    if let Err(err) = collect_dir_sources(
+        dir,
+        dir,
+        0,
+        &mut py_files,
+        &mut cpp_files,
+        &mut rs_files,
+        &mut st_files,
+    ) {
         eprintln!("import-dir ERROR: {err}");
         return ExitCode::FAILURE;
     }
@@ -695,7 +703,8 @@ fn run_import_dir(
                 CliBoardProfile::Esp32DevkitcV4
             }
         });
-        let ctx = build_board_context(chosen, CliStDialect::IecEd3, false, Some(assets_dir));
+        let mut ctx = build_board_context(chosen, CliStDialect::IecEd3, false, Some(assets_dir));
+        ctx.board_id = "board".to_owned();
         let parsed = match dendri_lang_micropython::parse_multi_file_project(&refs, &ctx) {
             Ok(p) => p,
             Err(diags) => {
@@ -716,7 +725,8 @@ fn run_import_dir(
             .map(|(p, c)| (p.as_str(), c.as_str()))
             .collect();
         let chosen = board_override.unwrap_or(CliBoardProfile::ArduinoUnoR3);
-        let ctx = build_board_context(chosen, CliStDialect::IecEd3, false, Some(assets_dir));
+        let mut ctx = build_board_context(chosen, CliStDialect::IecEd3, false, Some(assets_dir));
+        ctx.board_id = "board".to_owned();
         let parsed = match dendri_lang_cpp::parse_multi_file_sketch(&refs, &ctx) {
             Ok(p) => p,
             Err(diags) => {
@@ -737,7 +747,8 @@ fn run_import_dir(
             .map(|(p, c)| (p.as_str(), c.as_str()))
             .collect();
         let chosen = board_override.unwrap_or(CliBoardProfile::RaspberryPiPico);
-        let ctx = build_board_context(chosen, CliStDialect::IecEd3, false, Some(assets_dir));
+        let mut ctx = build_board_context(chosen, CliStDialect::IecEd3, false, Some(assets_dir));
+        ctx.board_id = "board".to_owned();
         let parsed = match dendri_lang_rust::parse_multi_file_project(&refs, &ctx) {
             Ok(p) => p,
             Err(diags) => {
@@ -752,9 +763,33 @@ fn run_import_dir(
             dendri_ast::AuthoringLanguage::Rust,
             parsed.value,
         )
+    } else if !st_files.is_empty() {
+        use dendri_frontend_core::LanguageFrontend as _;
+        let combined = st_files
+            .iter()
+            .map(|(_, content)| content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let chosen = board_override.unwrap_or(CliBoardProfile::Plc1200Open1214);
+        let mut ctx = build_board_context(chosen, CliStDialect::IecEd3, false, Some(assets_dir));
+        ctx.board_id = "board".to_owned();
+        let parsed = match dendri_lang_st::StFrontend::new().parse(&combined, &ctx) {
+            Ok(p) => p,
+            Err(diags) => {
+                for d in &diags {
+                    eprintln!("{}", d.render(None));
+                }
+                return ExitCode::FAILURE;
+            }
+        };
+        (
+            ctx.profile_id,
+            dendri_ast::AuthoringLanguage::St,
+            parsed.value,
+        )
     } else {
         eprintln!(
-            "import-dir ERROR: `{}` contains no `.py`, `.ino`/`.cpp`/`.h`, or `.rs` files",
+            "import-dir ERROR: `{}` contains no `.py`, `.ino`/`.cpp`/`.h`, `.rs`, or `.st` files",
             dir.display()
         );
         return ExitCode::FAILURE;
@@ -782,6 +817,11 @@ fn run_import_dir(
         requires.push("asl-oop@1".to_owned());
     }
 
+    let (execution, scan_period_us) = if profile_id == "plc-1200-open-1214" {
+        (dendri_ast::ExecutionKind::PlcScan, Some(10_000))
+    } else {
+        (dendri_ast::ExecutionKind::Cooperative, None)
+    };
     let mod_count = bundle.program.modules.len();
     let project = dendri_ast::Project {
         meta: dendri_ast::ProjectMeta {
@@ -799,8 +839,8 @@ fn run_import_dir(
             id: "board".to_owned(),
             profile: profile_id.clone(),
             authoring_language: lang,
-            execution: dendri_ast::ExecutionKind::Cooperative,
-            scan_period_us: None,
+            execution,
+            scan_period_us,
             layout: dendri_ast::BoardLayout::default(),
             program: bundle.program,
             comments: bundle.comments,
@@ -847,6 +887,7 @@ fn collect_dir_sources(
     py_files: &mut Vec<(String, String)>,
     cpp_files: &mut Vec<(String, String)>,
     rs_files: &mut Vec<(String, String)>,
+    st_files: &mut Vec<(String, String)>,
 ) -> Result<(), String> {
     if depth > 16 {
         return Ok(());
@@ -875,6 +916,7 @@ fn collect_dir_sources(
                 py_files,
                 cpp_files,
                 rs_files,
+                st_files,
             )?;
         } else if path.is_file() {
             let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
@@ -898,6 +940,11 @@ fn collect_dir_sources(
                 ));
             } else if ext.eq_ignore_ascii_case("rs") {
                 rs_files.push((
+                    rel,
+                    std::fs::read_to_string(&path).map_err(|err| err.to_string())?,
+                ));
+            } else if ext.eq_ignore_ascii_case("st") {
+                st_files.push((
                     rel,
                     std::fs::read_to_string(&path).map_err(|err| err.to_string())?,
                 ));

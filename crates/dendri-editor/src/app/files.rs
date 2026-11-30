@@ -1238,7 +1238,8 @@ impl DendriEditorApp {
                     &bundle, &ctx,
                 )),
                 ExportLang::Rust => Some(dendri_lang_rust::emit_multi_file_project(&bundle, &ctx)),
-                ExportLang::Cpp | ExportLang::St => None,
+                ExportLang::Cpp => Some(dendri_lang_cpp::emit_multi_file_sketch(&bundle, &ctx)),
+                ExportLang::St => None,
             };
             if let Some(emitted_files) = emitted_files {
                 let files = match emitted_files {

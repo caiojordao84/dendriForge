@@ -1184,7 +1184,9 @@ fn std_type_to_ast(st: StdTypeRef) -> Option<TypeRef> {
         StdTypeRef::String => ScalarType::String { max_len: 255 },
         StdTypeRef::Analog => ScalarType::Analog,
         StdTypeRef::Duty => ScalarType::Duty,
-        StdTypeRef::Code | StdTypeRef::AnyNum | StdTypeRef::PinRef => return None,
+        StdTypeRef::Code | StdTypeRef::AnyNum | StdTypeRef::Any | StdTypeRef::PinRef => {
+            return None;
+        }
     };
     Some(TypeRef::scalar(ty))
 }

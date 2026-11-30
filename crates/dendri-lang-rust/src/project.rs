@@ -48,9 +48,17 @@ pub fn parse_multi_file_project(
         ]
     })?;
 
-    let fe = RustFrontend::new();
+    // Pre-scan all `.rs` files for `trait` and FB `struct` names so cross-module FB fields
+    // (e.g. `pub ctrl: LevelController` in `src/main.rs`) resolve as `TypeRef::Fb`.
+    let mut external_fbs = BTreeSet::new();
+    let mut external_ifaces = BTreeSet::new();
+    for &src in normalized.values() {
+        crate::parser::prescan_external_symbols(src, &mut external_fbs, &mut external_ifaces);
+    }
+
     let entry_src = normalized.get(&entry_path).copied().unwrap_or("");
-    let mut main_out = fe.parse(entry_src, ctx)?;
+    let mut main_out =
+        crate::parser::parse_rust_with_externals(entry_src, ctx, &external_fbs, &external_ifaces)?;
     for p in &main_out.value.program.pous {
         main_out
             .value
@@ -71,7 +79,12 @@ pub fn parse_multi_file_project(
     }
 
     for (idx, (rel_path, mod_name, mod_src)) in non_entry.iter().enumerate() {
-        let mut mod_out = fe.parse(mod_src, ctx)?;
+        let mut mod_out = crate::parser::parse_rust_with_externals(
+            mod_src,
+            ctx,
+            &external_fbs,
+            &external_ifaces,
+        )?;
         main_out.diagnostics.extend(mod_out.diagnostics);
 
         let mod_num = idx.saturating_add(1);
@@ -156,7 +169,14 @@ pub fn emit_multi_file_project(
         .cloned()
         .collect();
     let root_bundle = BoardProgramBundle {
-        program: bundle.program.clone(),
+        program: BoardProgram {
+            imports: bundle.program.imports.clone(),
+            hardware: bundle.program.hardware.clone(),
+            types: bundle.program.types.clone(),
+            data: bundle.program.data.clone(),
+            modules: Vec::new(),
+            pous: bundle.program.pous.clone(),
+        },
         comments: root_comments,
         assumptions: bundle.assumptions.clone(),
         presentation: bundle.presentation.clone(),
@@ -210,6 +230,7 @@ pub fn emit_multi_file_project(
             .presentation
             .origin_files
             .get(&m.id)
+            .filter(|p| has_rs_extension(p))
             .cloned()
             .unwrap_or_else(|| format!("src/{}.rs", m.name.replace('.', "/")));
         files.insert(normalize_rel_path(&rel), mod_out.value);

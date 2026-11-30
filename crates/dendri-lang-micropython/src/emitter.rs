@@ -60,6 +60,7 @@ struct MpyEmitter<'a> {
     board_footers: Vec<Comment>,
     global_names: BTreeSet<String>,
     hw_labels: BTreeSet<String>,
+    hw_kinds: BTreeMap<String, HardwareKind>,
     in_method_owner: Option<String>,
 }
 
@@ -96,6 +97,12 @@ impl<'a> MpyEmitter<'a> {
             .iter()
             .map(|h| h.label.clone())
             .collect();
+        let hw_kinds: BTreeMap<String, HardwareKind> = bundle
+            .program
+            .hardware
+            .iter()
+            .map(|h| (h.label.clone(), h.kind))
+            .collect();
 
         Self {
             bundle,
@@ -107,6 +114,7 @@ impl<'a> MpyEmitter<'a> {
             board_footers,
             global_names,
             hw_labels,
+            hw_kinds,
             in_method_owner: None,
         }
     }
@@ -708,11 +716,12 @@ impl<'a> MpyEmitter<'a> {
             .map(|l| l.name.clone())
             .chain(pou.params.iter().map(|p| p.name.clone()))
             .collect();
-        let mut written_globals = BTreeSet::new();
-        collect_written_vars(&stmts, &mut written_globals);
-        let needed_globals: Vec<String> = written_globals
-            .into_iter()
-            .filter(|v| self.global_names.contains(v) && !local_names.contains(v))
+        let mut written_vars = BTreeSet::new();
+        collect_written_vars(&stmts, &mut written_vars);
+        let needed_globals: Vec<String> = written_vars
+            .iter()
+            .filter(|v| self.global_names.contains(*v) && !local_names.contains(*v))
+            .cloned()
             .collect();
         if !needed_globals.is_empty() {
             out.push_str(&format!("    global {}\n", needed_globals.join(", ")));
@@ -729,6 +738,19 @@ impl<'a> MpyEmitter<'a> {
             }
             self.emit_data_decl(loc, "    ", out)?;
             body_emitted = true;
+        }
+        // Declare synthesized temporary booleans for derived Ladder network projections (`ld_rail_*`)
+        if matches!(pou.body, PouBody::Network(_)) {
+            for tmp in &written_vars {
+                if !local_names.contains(tmp)
+                    && !self.global_names.contains(tmp)
+                    && !self.hw_labels.contains(tmp)
+                    && !for_counters.contains(tmp)
+                {
+                    out.push_str(&format!("    {tmp}: bool = False\n"));
+                    body_emitted = true;
+                }
+            }
         }
         if !stmts.is_empty() {
             self.emit_stmt_block(&stmts, "    ", out)?;
@@ -774,10 +796,21 @@ impl<'a> MpyEmitter<'a> {
         self.emit_leading(&st.id, indent, out);
         match &st.kind {
             StmtKind::Assign { target, value } => {
-                let lhs = self.format_lvalue(target)?;
-                let rhs = self.format_expr(value)?;
-                let trail = self.format_trailing(&st.id);
-                out.push_str(&format!("{indent}{lhs} = {rhs}{trail}\n"));
+                if let LValue::Var { name, .. } = target
+                    && matches!(
+                        self.hw_kinds.get(name),
+                        Some(HardwareKind::DigitalOut | HardwareKind::DigitalBidirectional)
+                    )
+                {
+                    let rhs = self.format_expr(value)?;
+                    let trail = self.format_trailing(&st.id);
+                    out.push_str(&format!("{indent}{name}.value({rhs}){trail}\n"));
+                } else {
+                    let lhs = self.format_lvalue(target)?;
+                    let rhs = self.format_expr(value)?;
+                    let trail = self.format_trailing(&st.id);
+                    out.push_str(&format!("{indent}{lhs} = {rhs}{trail}\n"));
+                }
             }
             StmtKind::Call { callee, args } => {
                 let line = self.format_call_stmt(callee, args)?;
@@ -951,6 +984,15 @@ impl<'a> MpyEmitter<'a> {
         Ok(())
     }
 
+    fn format_pin_arg(&mut self, expr: &Expr) -> Result<String, Vec<Diagnostic>> {
+        if let ExprKind::Ident(label) = &expr.kind
+            && self.hw_labels.contains(label.as_str())
+        {
+            return Ok(label.clone());
+        }
+        self.format_expr(expr)
+    }
+
     fn format_call_stmt(
         &mut self,
         callee: &str,
@@ -958,7 +1000,7 @@ impl<'a> MpyEmitter<'a> {
     ) -> Result<String, Vec<Diagnostic>> {
         match callee {
             "DIGITAL_WRITE" if args.len() == 2 => {
-                let pin = self.format_expr(
+                let pin = self.format_pin_arg(
                     &args
                         .first()
                         .map(|a| a.value.clone())
@@ -972,7 +1014,7 @@ impl<'a> MpyEmitter<'a> {
                 Ok(format!("{pin}.value({val})"))
             }
             "PWM_WRITE" if args.len() == 2 => {
-                let pin = self.format_expr(
+                let pin = self.format_pin_arg(
                     &args
                         .first()
                         .map(|a| a.value.clone())
@@ -1068,6 +1110,15 @@ impl<'a> MpyEmitter<'a> {
             ExprKind::Ident(name) => {
                 if name == "THIS" && self.in_method_owner.is_some() {
                     Ok("self".to_owned())
+                } else if matches!(
+                    self.hw_kinds.get(name),
+                    Some(
+                        HardwareKind::DigitalIn
+                            | HardwareKind::DigitalOut
+                            | HardwareKind::DigitalBidirectional
+                    )
+                ) {
+                    Ok(format!("{name}.value()"))
                 } else {
                     Ok(name.clone())
                 }
@@ -1153,7 +1204,7 @@ impl<'a> MpyEmitter<'a> {
     ) -> Result<String, Vec<Diagnostic>> {
         match callee {
             "DIGITAL_READ" if args.len() == 1 => {
-                let p = self.format_expr(
+                let p = self.format_pin_arg(
                     &args
                         .first()
                         .map(|a| a.value.clone())
@@ -1218,7 +1269,7 @@ impl<'a> MpyEmitter<'a> {
                 Ok(s)
             }
             "ADC_CODE" if args.len() == 1 => {
-                let p = self.format_expr(
+                let p = self.format_pin_arg(
                     &args
                         .first()
                         .map(|a| a.value.clone())
@@ -1260,6 +1311,27 @@ impl<'a> MpyEmitter<'a> {
                         .unwrap_or_else(dummy_expr),
                 )?;
                 Ok(format!("time.ticks_diff({a}, {b})"))
+            }
+            "SEL" if args.len() == 3 => {
+                let cond = self.format_expr(
+                    &args
+                        .first()
+                        .map(|x| x.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                let in0 = self.format_expr(
+                    &args
+                        .get(1)
+                        .map(|x| x.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                let in1 = self.format_expr(
+                    &args
+                        .get(2)
+                        .map(|x| x.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                Ok(format!("({in1} if {cond} else {in0})"))
             }
             "ABS" => Ok(format!("abs({})", self.format_call_args(args)?)),
             "MIN" => Ok(format!("min({})", self.format_call_args(args)?)),

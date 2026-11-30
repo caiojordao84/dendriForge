@@ -33,6 +33,58 @@ use dendri_span::{Diagnostic, ErrorCode, Span};
 use dendri_stdlib::{ParamDir, StdCatalog, StdSymbol, StdTypeRef};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Exported symbols from sibling `.h`/`.cpp` modules made visible when lowering a multi-file sketch.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ExternalCppDecls {
+    pub structs: BTreeMap<String, BTreeMap<String, TypeRef>>,
+    pub enums: BTreeMap<String, ScalarType>,
+    pub enum_variants: BTreeMap<String, (String, i64)>,
+    pub user_fcs: BTreeMap<String, (Vec<ParamDecl>, TypeRef)>,
+    pub globals: BTreeMap<String, (TypeRef, StorageScope)>,
+}
+
+impl ExternalCppDecls {
+    pub(crate) fn absorb_program(&mut self, program: &BoardProgram) {
+        for td in &program.types {
+            match td {
+                TypeDecl::Struct { name, fields, .. } => {
+                    let f = fields
+                        .iter()
+                        .map(|sf| (sf.name.clone(), sf.ty.clone()))
+                        .collect();
+                    self.structs.insert(name.clone(), f);
+                }
+                TypeDecl::Enum {
+                    name,
+                    backing,
+                    variants,
+                    ..
+                } => {
+                    self.enums.insert(name.clone(), backing.clone());
+                    for v in variants {
+                        self.enum_variants
+                            .insert(v.name.clone(), (name.clone(), v.value));
+                        self.enum_variants
+                            .insert(format!("{name}::{}", v.name), (name.clone(), v.value));
+                    }
+                }
+                TypeDecl::Interface { .. }
+                | TypeDecl::Implements { .. }
+                | TypeDecl::Foreign { .. } => {}
+            }
+        }
+        for d in &program.data {
+            self.globals.insert(d.name.clone(), (d.ty.clone(), d.scope));
+        }
+        for pou in &program.pous {
+            if let PouKind::Fc { return_type } = &pou.kind {
+                self.user_fcs
+                    .insert(pou.name.clone(), (pou.params.clone(), return_type.clone()));
+            }
+        }
+    }
+}
+
 /// Lowers a parsed [`CppUnit`] into a validated [`BoardProgramBundle`] with reconciled hardware
 /// bindings, static diagnostics, and verbatim ADR-027 comments.
 pub(crate) fn lower_and_check(
@@ -41,7 +93,39 @@ pub(crate) fn lower_and_check(
     lexed: &LexedFile,
     ctx: &BoardContext,
 ) -> FrontendResult<BoardProgramBundle> {
+    lower_and_check_with_externals(src, unit, lexed, ctx, &ExternalCppDecls::default())
+}
+
+/// Lowers a parsed [`CppUnit`] with sibling module declarations visible during type-checking.
+pub(crate) fn lower_and_check_with_externals(
+    src: &str,
+    unit: &CppUnit,
+    lexed: &LexedFile,
+    ctx: &BoardContext,
+    externals: &ExternalCppDecls,
+) -> FrontendResult<BoardProgramBundle> {
     let mut lowerer = Lowerer::new(src, ctx);
+    for (k, v) in &externals.structs {
+        lowerer.structs.insert(k.clone(), v.clone());
+    }
+    for (k, v) in &externals.enums {
+        lowerer.enums.insert(k.clone(), v.clone());
+    }
+    for (k, v) in &externals.enum_variants {
+        lowerer.enum_variants.insert(k.clone(), v.clone());
+    }
+    for (k, v) in &externals.user_fcs {
+        lowerer.user_fcs.insert(k.clone(), v.clone());
+    }
+    for (k, (ty, scope)) in &externals.globals {
+        lowerer.globals.insert(
+            k.clone(),
+            SymbolInfo::Data {
+                ty: ty.clone(),
+                scope: *scope,
+            },
+        );
+    }
     let program = lowerer.run(unit);
 
     if !lowerer.errors.is_empty() {
@@ -117,6 +201,7 @@ struct Lowerer<'a> {
     port_to_label: BTreeMap<String, String>,
     isr_bindings: BTreeMap<String, (String, InterruptEdge, u8)>,
     globals: BTreeMap<String, SymbolInfo>,
+    used_iec_math: bool,
 
     // Comment anchoring records
     anchors: Vec<AnchorRecord>,
@@ -149,6 +234,7 @@ impl<'a> Lowerer<'a> {
             port_to_label: BTreeMap::new(),
             isr_bindings: BTreeMap::new(),
             globals: BTreeMap::new(),
+            used_iec_math: false,
             anchors: Vec::new(),
         }
     }
@@ -672,6 +758,13 @@ impl<'a> Lowerer<'a> {
                 let pou = self.lower_function(name, body, *body_span, *span);
                 pous.push(pou);
             }
+        }
+
+        if self.used_iec_math
+            && !seen_imports.contains("std.iec.*")
+            && seen_imports.insert("std.iec.math".to_owned())
+        {
+            imports.push("std.iec.math".to_owned());
         }
 
         BoardProgram {
@@ -3699,6 +3792,7 @@ impl<'a> Lowerer<'a> {
                     );
                 }
                 // IEC 61131-3 `SEL(G, IN0, IN1)` -> returns IN1 when G is true, IN0 when false
+                self.used_iec_math = true;
                 (
                     Expr::new(
                         ExprKind::Call {
@@ -4087,6 +4181,22 @@ impl<'a> Lowerer<'a> {
             "atan2" => "ATAN2",
             other => other,
         };
+        if matches!(
+            mapped_name,
+            "ABS"
+                | "MIN"
+                | "MAX"
+                | "CLAMP"
+                | "MAP_RANGE"
+                | "SQRT"
+                | "SIN"
+                | "COS"
+                | "TAN"
+                | "ATAN2"
+                | "SEL"
+        ) {
+            self.used_iec_math = true;
+        }
 
         // 3. Explicit cast callee (`TO_UDINT`, `INT_TO_DINT`, etc.)
         if let Some(target_ty) = cast_target_type_from_callee(mapped_name) {
@@ -4181,7 +4291,7 @@ impl<'a> Lowerer<'a> {
             for (idx, arg) in args.iter().enumerate() {
                 let param = sig.params.get(idx);
                 let expected = param.and_then(|p| match p.ty {
-                    StdTypeRef::AnyNum => any_num_ty.clone(),
+                    StdTypeRef::AnyNum | StdTypeRef::Any => any_num_ty.clone(),
                     StdTypeRef::PinRef => None,
                     StdTypeRef::Void
                     | StdTypeRef::Bool
@@ -4207,7 +4317,7 @@ impl<'a> Lowerer<'a> {
                 });
                 let (v, actual) = self.lower_expr(arg, expected.as_ref(), scopes);
                 if let Some(p) = param {
-                    if p.ty == StdTypeRef::AnyNum {
+                    if matches!(p.ty, StdTypeRef::AnyNum | StdTypeRef::Any) {
                         if any_num_ty.is_none() {
                             any_num_ty = actual.clone();
                         }
@@ -4231,7 +4341,7 @@ impl<'a> Lowerer<'a> {
                     span: arg.span,
                 });
             }
-            let ret_ty = if sig.return_type == StdTypeRef::AnyNum {
+            let ret_ty = if matches!(sig.return_type, StdTypeRef::AnyNum | StdTypeRef::Any) {
                 any_num_ty.unwrap_or_else(|| TypeRef::scalar(self.ctx.c_int_asl_type()))
             } else {
                 std_type_ref_to_asl(sig.return_type)
@@ -4660,14 +4770,21 @@ struct FnLowerCtx<'a> {
 
 fn map_include_to_asl_import(header: &str, is_angle: bool) -> Option<String> {
     if !is_angle {
-        let stem = header
+        let norm = header.replace('\\', "/");
+        let stem = norm
             .strip_suffix(".hpp")
-            .or_else(|| header.strip_suffix(".h"))
-            .unwrap_or(header);
+            .or_else(|| norm.strip_suffix(".h"))
+            .unwrap_or(&norm);
         if stem.eq_ignore_ascii_case("Arduino") {
             return Some("std.arduino.*".to_owned());
         }
-        return Some(format!("project.{stem}"));
+        let dotted = stem
+            .trim_start_matches("./")
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(".");
+        return Some(format!("project.{dotted}"));
     }
     match header {
         "Arduino.h" => Some("std.arduino.*".to_owned()),
@@ -4861,7 +4978,7 @@ fn std_type_ref_to_asl(ty: StdTypeRef) -> TypeRef {
         StdTypeRef::Bool => TypeRef::scalar(ScalarType::Bool),
         StdTypeRef::Sint => TypeRef::scalar(ScalarType::Sint),
         StdTypeRef::Int => TypeRef::scalar(ScalarType::Int),
-        StdTypeRef::Dint | StdTypeRef::AnyNum | StdTypeRef::PinRef => {
+        StdTypeRef::Dint | StdTypeRef::AnyNum | StdTypeRef::Any | StdTypeRef::PinRef => {
             TypeRef::scalar(ScalarType::Dint)
         }
         StdTypeRef::Lint => TypeRef::scalar(ScalarType::Lint),

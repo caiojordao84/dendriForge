@@ -7,7 +7,7 @@
 
 use crate::emitter;
 use crate::lexer::{TokenKind, lex_micropython};
-use crate::parser::parse_micropython_with_context;
+use crate::parser::{ExternalMpyTypes, parse_micropython_with_context};
 use dendri_ast::{
     BoardPresentation, BoardProgram, Comment, CommentAnchor, ModuleDecl, NodeId, PouBody, Stmt,
     StmtKind, TypeDecl,
@@ -96,21 +96,53 @@ pub fn parse_multi_file_project(
         }
     }
 
-    // Pre-scan all files for `class IFace(Protocol):` declarations so cross-module
-    // `asl-oop@1` interface implementations resolve cleanly.
-    let mut all_ifaces: BTreeSet<String> = BTreeSet::new();
+    // Pre-scan all files for `Protocol` interfaces and dataclasses/enums so cross-module
+    // references resolve cleanly.
+    let mut external_types = ExternalMpyTypes::default();
     for &src in normalized.values() {
-        collect_protocol_names(src, &mut all_ifaces);
+        collect_protocol_names(src, &mut external_types.ifaces);
     }
 
-    // 1. Parse the entry file (`main.py`) as the root `BoardProgram`.
+    // 1. Parse each non-entry `.py` module FIRST so its declared FBs, interfaces, structs,
+    //    and enums are known when parsing sibling modules and `main.py`!
+    let mut parsed_non_entry: Vec<(String, String, FrontendOutput<BoardProgramBundle>)> =
+        Vec::with_capacity(non_entry_modules.len());
+    for (rel_path, mod_name, mod_src) in &non_entry_modules {
+        let mod_local_mods =
+            local_modules_for_dir(rel_path, &base_local_modules, &non_entry_modules);
+        let mod_out =
+            parse_micropython_with_context(mod_src, ctx, &mod_local_mods, &external_types)?;
+        for td in &mod_out.value.program.types {
+            match td {
+                TypeDecl::Interface { name, .. } => {
+                    external_types.ifaces.insert(name.clone());
+                }
+                TypeDecl::Struct { name, .. } => {
+                    external_types.structs.insert(name.clone());
+                }
+                TypeDecl::Enum { name, .. } => {
+                    external_types.enums.insert(name.clone());
+                }
+                TypeDecl::Implements { .. } | TypeDecl::Foreign { .. } => {}
+            }
+        }
+        for pou in &mod_out.value.program.pous {
+            if matches!(pou.kind, dendri_ast::PouKind::Fb) {
+                external_types.fbs.insert(pou.name.clone());
+            }
+        }
+        parsed_non_entry.push((rel_path.clone(), mod_name.clone(), mod_out));
+    }
+
+    // 2. Parse the entry file (`main.py`) with full awareness of sibling module FBs/interfaces/types.
     let entry_src = normalized.get(&entry_path).copied().unwrap_or("");
     let entry_mods = local_modules_for_dir(&entry_path, &base_local_modules, &non_entry_modules);
-    let mut main_out = parse_micropython_with_context(entry_src, ctx, &entry_mods, &all_ifaces)?;
+    let mut main_out =
+        parse_micropython_with_context(entry_src, ctx, &entry_mods, &external_types)?;
 
     record_bundle_origin_files(&mut main_out.value, &entry_path);
 
-    // 2. Parse each non-entry `.py` module into `[[boards.program.modules]]`.
+    // 3. Attach each parsed non-entry `.py` module into `[[boards.program.modules]]`.
     let mut existing_hw_pins: BTreeSet<String> = main_out
         .value
         .program
@@ -119,11 +151,7 @@ pub fn parse_multi_file_project(
         .map(|h| h.pin.clone())
         .collect();
 
-    for (idx, (rel_path, mod_name, mod_src)) in non_entry_modules.iter().enumerate() {
-        let mod_local_mods =
-            local_modules_for_dir(rel_path, &base_local_modules, &non_entry_modules);
-        let mut mod_out =
-            parse_micropython_with_context(mod_src, ctx, &mod_local_mods, &all_ifaces)?;
+    for (idx, (rel_path, mod_name, mut mod_out)) in parsed_non_entry.into_iter().enumerate() {
         main_out.diagnostics.extend(mod_out.diagnostics);
 
         let mod_num = idx.saturating_add(1);
@@ -190,7 +218,7 @@ pub fn parse_multi_file_project(
 
         main_out.value.program.modules.push(ModuleDecl {
             id: mod_id,
-            name: mod_name.clone(),
+            name: mod_name,
             imports,
             exports,
             types: mod_out.value.program.types,
@@ -238,8 +266,30 @@ pub fn emit_multi_file_project(
         .cloned()
         .collect();
 
+    let module_stubs: Vec<ModuleDecl> = bundle
+        .program
+        .modules
+        .iter()
+        .map(|m| ModuleDecl {
+            id: m.id.clone(),
+            name: m.name.clone(),
+            imports: Vec::new(),
+            exports: m.exports.clone(),
+            types: Vec::new(),
+            data: Vec::new(),
+            pous: Vec::new(),
+            span: m.span,
+        })
+        .collect();
     let root_bundle = BoardProgramBundle {
-        program: bundle.program.clone(),
+        program: BoardProgram {
+            imports: bundle.program.imports.clone(),
+            hardware: bundle.program.hardware.clone(),
+            types: bundle.program.types.clone(),
+            data: bundle.program.data.clone(),
+            modules: module_stubs,
+            pous: bundle.program.pous.clone(),
+        },
         comments: root_comments,
         assumptions: bundle.assumptions.clone(),
         presentation: bundle.presentation.clone(),
@@ -320,6 +370,7 @@ pub fn emit_multi_file_project(
 pub fn rel_path_for_module(module: &ModuleDecl, origin_files: &BTreeMap<NodeId, String>) -> String {
     if let Some(path) = origin_files.get(&module.id)
         && !path.is_empty()
+        && has_py_extension(path)
     {
         return normalize_rel_path(path);
     }
@@ -472,6 +523,7 @@ fn infer_root_entry_path(bundle: &BoardProgramBundle) -> String {
     for pou in &bundle.program.pous {
         if let Some(p) = bundle.presentation.origin_files.get(&pou.id)
             && !p.is_empty()
+            && has_py_extension(p)
         {
             return normalize_rel_path(p);
         }
@@ -479,6 +531,7 @@ fn infer_root_entry_path(bundle: &BoardProgramBundle) -> String {
     for td in &bundle.program.types {
         if let Some(p) = bundle.presentation.origin_files.get(type_decl_id(td))
             && !p.is_empty()
+            && has_py_extension(p)
         {
             return normalize_rel_path(p);
         }

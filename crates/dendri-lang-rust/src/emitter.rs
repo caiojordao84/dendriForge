@@ -55,6 +55,7 @@ struct RustEmitter<'a> {
     board_footers: Vec<Comment>,
     program_fields: BTreeSet<String>,
     hw_labels: BTreeSet<String>,
+    hw_kinds: BTreeMap<String, HardwareKind>,
     /// `Some(fb_name)` when emitting inside an FB `impl`; `None` when emitting inside `impl Program` or top-level FC.
     in_fb_owner: Option<String>,
     /// `true` when emitting inside `impl Program` (globals/hardware prefixed with `self.`).
@@ -98,6 +99,12 @@ impl<'a> RustEmitter<'a> {
             .iter()
             .map(|h| h.label.clone())
             .collect();
+        let hw_kinds: BTreeMap<String, HardwareKind> = bundle
+            .program
+            .hardware
+            .iter()
+            .map(|h| (h.label.clone(), h.kind))
+            .collect();
 
         Self {
             bundle,
@@ -109,6 +116,7 @@ impl<'a> RustEmitter<'a> {
             board_footers,
             program_fields,
             hw_labels,
+            hw_kinds,
             in_fb_owner: None,
             in_program_impl: false,
             active_locals: BTreeSet::new(),
@@ -181,8 +189,36 @@ impl<'a> RustEmitter<'a> {
             self.render_comment_lines(c, "", &mut out);
         }
 
-        // 2. Canonical Dendri HAL prelude import
-        out.push_str("use dendri_hal::prelude::*;\n\n");
+        let non_const_data: Vec<&DataDecl> = prog
+            .data
+            .iter()
+            .filter(|d| d.scope != StorageScope::Const)
+            .collect();
+        let has_obs = prog
+            .pous
+            .iter()
+            .any(|p| matches!(p.kind, PouKind::Ob { .. }));
+        let needs_program_struct = !prog.hardware.is_empty()
+            || !non_const_data.is_empty()
+            || has_obs
+            || (prog.types.is_empty() && prog.data.is_empty() && prog.pous.is_empty());
+
+        // 2. Canonical Dendri HAL prelude + local crate module imports
+        let mut emitted_use = false;
+        if needs_program_struct || prog.imports.iter().any(|i| i == "std.rust.*") {
+            out.push_str("use dendri_hal::prelude::*;\n");
+            emitted_use = true;
+        }
+        for imp in &prog.imports {
+            if let Some(local_mod) = imp.strip_prefix("project.") {
+                let rust_path = local_mod.replace('.', "::");
+                out.push_str(&format!("use crate::{rust_path}::*;\n"));
+                emitted_use = true;
+            }
+        }
+        if emitted_use {
+            out.push('\n');
+        }
 
         // 3. Top-level constants (`const LIMIT: i32 = 10;`)
         let mut emitted_consts = false;
@@ -245,54 +281,51 @@ impl<'a> RustEmitter<'a> {
             }
         }
 
-        // 7. `pub struct Program` holding all hardware handles and mutable board globals (zero `unsafe`)
-        let non_const_data: Vec<&DataDecl> = prog
-            .data
-            .iter()
-            .filter(|d| d.scope != StorageScope::Const)
-            .collect();
-        out.push_str("pub struct Program {\n");
-        for hw in &prog.hardware {
-            self.emit_leading(&hw.id, "    ", &mut out);
-            let ty = hardware_rust_type(hw.kind);
-            let trail = self.format_trailing(&hw.id);
-            out.push_str(&format!("    pub {}: {ty},{trail}\n", hw.label));
-        }
-        for decl in &non_const_data {
-            self.emit_leading(&decl.id, "    ", &mut out);
-            let ty = format_type_ref(&decl.ty);
-            let trail = self.format_trailing(&decl.id);
-            out.push_str(&format!("    pub {}: {ty},{trail}\n", decl.name));
-        }
-        out.push_str("}\n\n");
-
-        // 8. `impl Program` (`new()`, `setup()`, `loop_tick()`, `#[irq(...)]` handlers)
-        out.push_str("impl Program {\n");
-        out.push_str("    pub fn new() -> Self {\n");
-        out.push_str("        Self {\n");
-        for hw in &prog.hardware {
-            let ctor = format_hardware_ctor(hw);
-            out.push_str(&format!("            {}: {ctor},\n", hw.label));
-        }
-        for decl in &non_const_data {
-            let val = if let Some(init) = &decl.initial {
-                self.format_expr(init)?
-            } else {
-                default_value_for_type(&decl.ty)
-            };
-            out.push_str(&format!("            {}: {val},\n", decl.name));
-        }
-        out.push_str("        }\n");
-        out.push_str("    }\n");
-
-        for pou in &prog.pous {
-            if let PouKind::Ob { ob } = &pou.kind {
-                out.push('\n');
-                self.emit_ob_method(pou, ob, &mut out)?;
+        // 7 & 8. `pub struct Program` + `impl Program` (emitted for entry / stateful boards,
+        // omitted on pure library modules containing only consts/traits/FBs/FCs)
+        if needs_program_struct {
+            out.push_str("pub struct Program {\n");
+            for hw in &prog.hardware {
+                self.emit_leading(&hw.id, "    ", &mut out);
+                let ty = hardware_rust_type(hw.kind);
+                let trail = self.format_trailing(&hw.id);
+                out.push_str(&format!("    pub {}: {ty},{trail}\n", hw.label));
             }
-        }
+            for decl in &non_const_data {
+                self.emit_leading(&decl.id, "    ", &mut out);
+                let ty = format_type_ref(&decl.ty);
+                let trail = self.format_trailing(&decl.id);
+                out.push_str(&format!("    pub {}: {ty},{trail}\n", decl.name));
+            }
+            out.push_str("}\n\n");
 
-        out.push_str("}\n");
+            out.push_str("impl Program {\n");
+            out.push_str("    pub fn new() -> Self {\n");
+            out.push_str("        Self {\n");
+            for hw in &prog.hardware {
+                let ctor = format_hardware_ctor(hw);
+                out.push_str(&format!("            {}: {ctor},\n", hw.label));
+            }
+            for decl in &non_const_data {
+                let val = if let Some(init) = &decl.initial {
+                    self.format_expr(init)?
+                } else {
+                    default_value_for_type(&decl.ty)
+                };
+                out.push_str(&format!("            {}: {val},\n", decl.name));
+            }
+            out.push_str("        }\n");
+            out.push_str("    }\n");
+
+            for pou in &prog.pous {
+                if let PouKind::Ob { ob } = &pou.kind {
+                    out.push('\n');
+                    self.emit_ob_method(pou, ob, &mut out)?;
+                }
+            }
+
+            out.push_str("}\n");
+        }
 
         // 9. Remaining comments (footers / orphaned)
         let footers = std::mem::take(&mut self.board_footers);
@@ -652,12 +685,27 @@ impl<'a> RustEmitter<'a> {
         let prev_in_prog = std::mem::replace(&mut self.in_program_impl, true);
         let stmts = self.extract_pou_stmts(pou);
         let for_counters = collect_for_counter_names(&stmts);
-        let locals_set: BTreeSet<String> = pou
+        let mut locals_set: BTreeSet<String> = pou
             .params
             .iter()
             .map(|p| p.name.clone())
             .chain(pou.locals.iter().map(|l| l.name.clone()))
             .collect();
+        let mut synth_rails: Vec<String> = Vec::new();
+        if matches!(pou.body, PouBody::Network(_)) {
+            let mut written = BTreeSet::new();
+            collect_written_var_names(&stmts, &mut written);
+            for tmp in written {
+                if !locals_set.contains(&tmp)
+                    && !self.program_fields.contains(&tmp)
+                    && !self.hw_labels.contains(&tmp)
+                    && !for_counters.contains(&tmp)
+                {
+                    locals_set.insert(tmp.clone());
+                    synth_rails.push(tmp);
+                }
+            }
+        }
         let prev_locals = std::mem::replace(&mut self.active_locals, locals_set);
 
         for loc in &pou.locals {
@@ -668,6 +716,9 @@ impl<'a> RustEmitter<'a> {
                 continue;
             }
             self.emit_local_decl(loc, "        ", out)?;
+        }
+        for rail in &synth_rails {
+            out.push_str(&format!("        let mut {rail}: bool = false;\n"));
         }
         self.emit_stmts(&stmts, "        ", out)?;
 
@@ -732,10 +783,22 @@ impl<'a> RustEmitter<'a> {
         self.emit_leading(&st.id, indent, out);
         match &st.kind {
             StmtKind::Assign { target, value } => {
-                let lhs = self.format_lvalue(target)?;
-                let rhs = self.format_expr(value)?;
-                let trail = self.format_trailing(&st.id);
-                out.push_str(&format!("{indent}{lhs} = {rhs};{trail}\n"));
+                if let LValue::Var { name, .. } = target
+                    && matches!(
+                        self.hw_kinds.get(name),
+                        Some(HardwareKind::DigitalOut | HardwareKind::DigitalBidirectional)
+                    )
+                {
+                    let pin_ref = self.format_var_name(name);
+                    let rhs = self.format_expr(value)?;
+                    let trail = self.format_trailing(&st.id);
+                    out.push_str(&format!("{indent}{pin_ref}.write({rhs});{trail}\n"));
+                } else {
+                    let lhs = self.format_lvalue(target)?;
+                    let rhs = self.format_expr(value)?;
+                    let trail = self.format_trailing(&st.id);
+                    out.push_str(&format!("{indent}{lhs} = {rhs};{trail}\n"));
+                }
             }
             StmtKind::Call { callee, args } => {
                 let line = self.format_call_stmt(callee, args)?;
@@ -920,6 +983,15 @@ impl<'a> RustEmitter<'a> {
         Ok(())
     }
 
+    fn format_pin_arg(&mut self, expr: &Expr) -> Result<String, Vec<Diagnostic>> {
+        if let ExprKind::Ident(label) = &expr.kind
+            && self.hw_labels.contains(label.as_str())
+        {
+            return Ok(self.format_var_name(label));
+        }
+        self.format_expr(expr)
+    }
+
     fn format_call_stmt(
         &mut self,
         callee: &str,
@@ -927,7 +999,7 @@ impl<'a> RustEmitter<'a> {
     ) -> Result<String, Vec<Diagnostic>> {
         match callee {
             "DIGITAL_WRITE" if args.len() == 2 => {
-                let pin = self.format_expr(
+                let pin = self.format_pin_arg(
                     &args
                         .first()
                         .map(|a| a.value.clone())
@@ -942,7 +1014,7 @@ impl<'a> RustEmitter<'a> {
                 Ok(format!("{pin}.write({val})"))
             }
             "PWM_WRITE" if args.len() == 2 => {
-                let pin = self.format_expr(
+                let pin = self.format_pin_arg(
                     &args
                         .first()
                         .map(|a| a.value.clone())
@@ -1040,7 +1112,22 @@ impl<'a> RustEmitter<'a> {
     fn format_expr(&mut self, expr: &Expr) -> Result<String, Vec<Diagnostic>> {
         match &expr.kind {
             ExprKind::Literal(lit) => Ok(format_literal(lit)),
-            ExprKind::Ident(name) => Ok(self.format_var_name(name)),
+            ExprKind::Ident(name) => {
+                if !self.active_locals.contains(name)
+                    && matches!(
+                        self.hw_kinds.get(name),
+                        Some(
+                            HardwareKind::DigitalIn
+                                | HardwareKind::DigitalOut
+                                | HardwareKind::DigitalBidirectional
+                        )
+                    )
+                {
+                    Ok(format!("{}.read()", self.format_var_name(name)))
+                } else {
+                    Ok(self.format_var_name(name))
+                }
+            }
             ExprKind::Field { base, field } => Ok(format!("{}.{field}", self.format_expr(base)?)),
             ExprKind::Index { base, index } => Ok(format!(
                 "{}[({} as usize)]",
@@ -1122,7 +1209,7 @@ impl<'a> RustEmitter<'a> {
     ) -> Result<String, Vec<Diagnostic>> {
         match callee {
             "DIGITAL_READ" if args.len() == 1 => {
-                let p = self.format_expr(
+                let p = self.format_pin_arg(
                     &args
                         .first()
                         .map(|a| a.value.clone())
@@ -1185,7 +1272,7 @@ impl<'a> RustEmitter<'a> {
                 self.format_expr(src_expr)
             }
             "ADC_CODE" if args.len() == 1 => {
-                let p = self.format_expr(
+                let p = self.format_pin_arg(
                     &args
                         .first()
                         .map(|a| a.value.clone())
@@ -1251,6 +1338,48 @@ impl<'a> RustEmitter<'a> {
                         .unwrap_or_else(dummy_expr),
                 )?;
                 Ok(format!("({a}).max({b})"))
+            }
+            "SEL" if args.len() == 3 => {
+                let cond = self.format_expr(
+                    &args
+                        .first()
+                        .map(|x| x.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                let in0 = self.format_expr(
+                    &args
+                        .get(1)
+                        .map(|x| x.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                let in1 = self.format_expr(
+                    &args
+                        .get(2)
+                        .map(|x| x.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                Ok(format!("if {cond} {{ {in1} }} else {{ {in0} }}"))
+            }
+            "CLAMP" if args.len() == 3 => {
+                let v = self.format_expr(
+                    &args
+                        .first()
+                        .map(|x| x.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                let lo = self.format_expr(
+                    &args
+                        .get(1)
+                        .map(|x| x.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                let hi = self.format_expr(
+                    &args
+                        .get(2)
+                        .map(|x| x.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                Ok(format!("({v}).clamp({lo}, {hi})"))
             }
             _ => Ok(format!("{callee}({})", self.format_call_args(args)?)),
         }
@@ -1471,6 +1600,49 @@ fn unwrap_pwm_code_chain(expr: &Expr) -> Option<(&Expr, &str)> {
 
 fn dummy_expr() -> Expr {
     Expr::new(ExprKind::Literal(Literal::Int(0)), Span::default())
+}
+
+fn collect_written_var_names(stmts: &[Stmt], out: &mut BTreeSet<String>) {
+    for st in stmts {
+        match &st.kind {
+            StmtKind::Assign { target, .. } => {
+                if let LValue::Var { name, .. } = target {
+                    out.insert(name.clone());
+                }
+            }
+            StmtKind::If {
+                then_body,
+                elif_arms,
+                else_body,
+                ..
+            } => {
+                collect_written_var_names(then_body, out);
+                for arm in elif_arms {
+                    collect_written_var_names(&arm.body, out);
+                }
+                collect_written_var_names(else_body, out);
+            }
+            StmtKind::While { body, .. } | StmtKind::For { body, .. } => {
+                collect_written_var_names(body, out);
+            }
+            StmtKind::Switch { cases, default, .. } => {
+                for c in cases {
+                    collect_written_var_names(&c.body, out);
+                }
+                if let Some(d) = default {
+                    collect_written_var_names(d, out);
+                }
+            }
+            StmtKind::Call { .. }
+            | StmtKind::MethodCall { .. }
+            | StmtKind::FbInvoke { .. }
+            | StmtKind::Break
+            | StmtKind::Continue
+            | StmtKind::Return { .. }
+            | StmtKind::Wait { .. }
+            | StmtKind::Foreign { .. } => {}
+        }
+    }
 }
 
 fn collect_for_counter_names(stmts: &[Stmt]) -> BTreeSet<String> {

@@ -20,6 +20,7 @@ pub(crate) enum TokenKind {
 
     // Keywords
     KwUse,
+    KwMod,
     KwPub,
     KwCrate,
     KwStruct,
@@ -191,6 +192,7 @@ pub(crate) fn lex_rust(src: &str) -> Result<LexOutput, Vec<Diagnostic>> {
             let ident = cur.eat_while(is_ident_continue);
             let kind = match ident {
                 "use" => TokenKind::KwUse,
+                "mod" => TokenKind::KwMod,
                 "pub" => TokenKind::KwPub,
                 "crate" => TokenKind::KwCrate,
                 "struct" => TokenKind::KwStruct,

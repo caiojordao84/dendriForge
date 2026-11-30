@@ -1388,8 +1388,33 @@ fn build_export_bundle(
                 .filter(|a| !module_nodes.contains(&a.node))
                 .cloned()
                 .collect();
+            // Keep lightweight module header stubs (name + exports only, empty bodies) so emitters
+            // can format `from <mod> import <exports>` without letting Foreign nodes inside
+            // unrelated sibling modules poison cross-language export of the root entry file.
+            let module_stubs: Vec<ModuleDecl> = board
+                .program
+                .modules
+                .iter()
+                .map(|m| ModuleDecl {
+                    id: m.id.clone(),
+                    name: m.name.clone(),
+                    imports: Vec::new(),
+                    exports: m.exports.clone(),
+                    types: Vec::new(),
+                    data: Vec::new(),
+                    pous: Vec::new(),
+                    span: m.span,
+                })
+                .collect();
             Ok(BoardProgramBundle {
-                program: board.program.clone(),
+                program: BoardProgram {
+                    imports: board.program.imports.clone(),
+                    hardware: board.program.hardware.clone(),
+                    types: board.program.types.clone(),
+                    data: board.program.data.clone(),
+                    modules: module_stubs,
+                    pous: board.program.pous.clone(),
+                },
                 comments: root_comments,
                 assumptions: root_assumptions,
                 presentation: board.presentation.clone(),

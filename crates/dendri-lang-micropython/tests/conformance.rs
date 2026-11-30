@@ -1167,11 +1167,44 @@ while True:
         pico_lcd.imports
     );
 
+    // Pure-logic `control/level_controller.py` MUST lower natively to `asl-oop@1` (`Fb` + `Method`s)
+    // with ZERO `Foreign` nodes so it translates across C++, IEC ST, and Rust!
+    let ctrl_mod = parsed_dyn
+        .value
+        .program
+        .modules
+        .iter()
+        .find(|m| m.name == "control.level_controller")
+        .expect("control.level_controller module");
+    assert!(
+        ctrl_mod
+            .types
+            .iter()
+            .all(|t| !matches!(t, dendri_ast::TypeDecl::Foreign { .. })),
+        "control.level_controller must have zero Foreign decls, got: {:?}",
+        ctrl_mod.types
+    );
+    assert!(
+        ctrl_mod
+            .pous
+            .iter()
+            .any(|p| p.name == "LevelController" && matches!(p.kind, dendri_ast::PouKind::Fb)),
+        "LevelController must lower natively to PouKind::Fb"
+    );
+    assert!(
+        ctrl_mod
+            .pous
+            .iter()
+            .any(|p| p.name == "valve_command"
+                && matches!(p.kind, dendri_ast::PouKind::Method { .. })),
+        "valve_command must lower natively to PouKind::Method"
+    );
+
     let dyn_project = wrap_in_project(
         "pico_mod",
         "raspberry-pi-pico",
         &parsed_dyn.value,
-        vec!["asl-core@1".to_owned()],
+        vec!["asl-core@1".to_owned(), "asl-oop@1".to_owned()],
     );
     let dyn_vdiag = validate_project(&dyn_project, &catalog, &ValidateOptions::default());
     assert!(

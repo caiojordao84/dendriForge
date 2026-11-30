@@ -326,8 +326,8 @@ Hardware bindings flow strictly through `[[boards.program.hardware]]` paired wit
 | `PressRaw AT %IW64 : INT;` | `%IW64` | `IW64` | `AnalogIn` | `plc_span_27648` (`0..10 V`) |
 | `BipolarRaw AT %IW66 : INT;` | `%IW66` | `IW66` | `AnalogIn` | `plc_bipolar_27648` (`±10 V`) |
 
-- **Parse Rule:** Every `VarDecl` with an `AT %...` clause looks up `BoardContext.iec_to_port`. Missing entries raise `ERR_UNKNOWN_PORT`; incompatible pin capabilities raise `ERR_PIN_CAPABILITY_MISMATCH`; duplicate bindings on the same port raise `ERR_HARDWARE_PIN_CONFLICT`.
-- **Emit Rule:** Every `HardwareBinding` whose port has a mapping in `BoardContext.port_to_iec` emits as `<label> AT <iec_address> : <ST_TYPE>;` inside `VAR_GLOBAL`. On MCU boards without `iec_address` entries (e.g., `arduino-uno-r3`), tags emit as `VAR_GLOBAL` symbols reconciled deterministically against the Board I/O Tag Table.
+- **Parse Rule:** Every `VarDecl` with an `AT %...` clause looks up `BoardContext.iec_to_port`, and on MCU boards without `iec_address` entries an `AT <PORT_ID>` symbolic port clause (e.g., `AT D13`, `AT GP15`, `AT GPIO2`) binds directly against `BoardContext.ports`. Missing entries raise `ERR_UNKNOWN_PORT`; incompatible pin capabilities raise `ERR_PIN_CAPABILITY_MISMATCH`; duplicate bindings on the same port raise `ERR_HARDWARE_PIN_CONFLICT`.
+- **Emit Rule:** Every `HardwareBinding` whose port has a mapping in `BoardContext.port_to_iec` emits as `<label> AT <iec_address> : <ST_TYPE>;` inside `VAR_GLOBAL`. On MCU boards without `iec_address` entries (e.g., `arduino-uno-r3`, `raspberry-pi-pico`, `esp32-devkit-v1`), tags emit as symbolic `<label> AT <PORT_ID> : <ST_TYPE>;` declarations with zero magic comments so MCU hardware bindings round-trip losslessly across all languages.
 
 ---
 

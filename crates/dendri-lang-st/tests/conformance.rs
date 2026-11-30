@@ -326,8 +326,18 @@ END_PROGRAM
         ..BoardProgram::default()
     });
     let uno_st = frontend.emit(&uno_bundle, &uno_ctx).unwrap().value;
-    assert!(uno_st.contains("LedOut : BOOL;"));
+    assert!(uno_st.contains("LedOut AT D13 : BOOL;"));
     assert!(!contains_banned_magic_comment(&uno_st));
+    let uno_reparsed = frontend
+        .parse(&uno_st, &uno_ctx)
+        .expect("reparse symbolic MCU AT binding");
+    assert_eq!(uno_reparsed.value.program.hardware.len(), 1);
+    assert_eq!(uno_reparsed.value.program.hardware[0].label, "LedOut");
+    assert_eq!(uno_reparsed.value.program.hardware[0].pin, "D13");
+    assert_eq!(
+        uno_reparsed.value.program.hardware[0].kind,
+        HardwareKind::DigitalOut
+    );
 }
 
 // ---------------------------------------------------------------------------

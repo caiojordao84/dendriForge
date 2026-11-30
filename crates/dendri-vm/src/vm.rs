@@ -214,6 +214,16 @@ impl BoardVm {
         self.globals.get(name)
     }
 
+    /// Updates an existing global variable value by name (for deterministic test & HMI injection).
+    pub fn set_global(&mut self, name: &str, value: Value) -> bool {
+        if let Some(slot) = self.globals.get_mut(name) {
+            *slot = value;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Returns the bounded deterministic trace ring.
     #[must_use]
     pub const fn trace(&self) -> &TraceRing {

@@ -365,6 +365,7 @@ impl<'a> Parser<'a> {
                 let _ = self.bump();
             }
         }
+        reconcile_symbolic_hardware_directions(&mut program);
         program
     }
 
@@ -411,7 +412,14 @@ impl<'a> Parser<'a> {
     fn parse_namespace(&mut self) -> Result<(ModuleDecl, Vec<HardwareBinding>), Diagnostic> {
         let first_idx = self.pos;
         let _ = self.bump(); // NAMESPACE
-        let (name, _) = self.expect_ident("namespace")?;
+        let (first_seg, _) = self.expect_ident("namespace")?;
+        let mut name = first_seg;
+        while matches!(self.peek_kind(), TokenKind::Dot) {
+            let _ = self.bump();
+            let (seg, _) = self.expect_ident("namespace segment")?;
+            name.push('.');
+            name.push_str(&seg);
+        }
         let id = self.alloc_id();
         let mut imports = Vec::new();
         let mut types = Vec::new();
@@ -733,19 +741,22 @@ impl<'a> Parser<'a> {
         let first_idx = self.pos;
         let (name, _name_span) = self.expect_ident("variable")?;
 
-        // Optional direct hardware addressing: `AT %IX0.0`
+        // Optional direct hardware addressing (`AT %IX0.0`) or symbolic board port (`AT GP15`, `AT D13`, `AT GPIO2`)
         let direct_addr = if matches!(self.peek_kind(), TokenKind::At) {
             let _ = self.bump();
             let tok = self.peek().clone();
             if let TokenKind::DirectAddress(addr) = tok.kind {
                 let _ = self.bump();
-                Some((addr, tok.span))
+                Some((addr, false, tok.span))
+            } else if let TokenKind::Ident(port_ident) = tok.kind {
+                let _ = self.bump();
+                Some((port_ident, true, tok.span))
             } else {
                 return Err(self.make_error(
                     ErrorCode::ErrTomlSyntax,
                     tok.span,
                     format!(
-                        "expected IEC direct address (`%IX...`, `%QX...`, `%IW...`) after `AT`, found `{:?}`",
+                        "expected IEC direct address (`%IX...`, `%QX...`, `%IW...`) or board port identifier after `AT`, found `{:?}`",
                         tok.kind
                     ),
                 ));
@@ -775,8 +786,12 @@ impl<'a> Parser<'a> {
         let id = self.alloc_id();
         let span = self.record_anchor(&id, first_idx, self.last_tok_idx(), false);
 
-        if let Some((addr, addr_span)) = direct_addr {
-            let hw = self.build_hardware_binding(&id, name, &addr, addr_span, &ty, span)?;
+        if let Some((addr, is_symbolic, addr_span)) = direct_addr {
+            let hw = if is_symbolic {
+                self.build_symbolic_hardware_binding(&id, name, &addr, addr_span, &ty, span)?
+            } else {
+                self.build_hardware_binding(&id, name, &addr, addr_span, &ty, span)?
+            };
             Ok(VarItem::Hardware(hw))
         } else {
             Ok(VarItem::Data(DataDecl {
@@ -788,6 +803,93 @@ impl<'a> Parser<'a> {
                 span,
             }))
         }
+    }
+
+    fn build_symbolic_hardware_binding(
+        &self,
+        id: &NodeId,
+        label: String,
+        port_name: &str,
+        addr_span: Span,
+        ty: &TypeRef,
+        decl_span: Span,
+    ) -> Result<HardwareBinding, Diagnostic> {
+        let valid_port = is_known_symbolic_port(port_name, self.ctx);
+        if !valid_port {
+            return Err(self.make_error(
+                ErrorCode::ErrUnknownPort,
+                addr_span,
+                format!(
+                    "port `{port_name}` is not mapped on board profile `{}`",
+                    self.ctx.profile_id
+                ),
+            ));
+        }
+        let kind = match ty {
+            TypeRef::Scalar {
+                ty: ScalarType::Bool,
+            } => HardwareKind::DigitalBidirectional,
+            TypeRef::Scalar {
+                ty: ScalarType::Duty,
+            } => HardwareKind::PwmOut,
+            TypeRef::Scalar {
+                ty:
+                    ScalarType::Analog | ScalarType::Code { .. } | ScalarType::Int | ScalarType::Dint,
+            } => HardwareKind::AnalogIn,
+            TypeRef::Scalar {
+                ty: ScalarType::Byte,
+            } => HardwareKind::BusPin,
+            TypeRef::Void
+            | TypeRef::Scalar { .. }
+            | TypeRef::Array { .. }
+            | TypeRef::Named { .. }
+            | TypeRef::Fb { .. } => {
+                return Err(self.make_error(
+                    ErrorCode::ErrPinCapabilityMismatch,
+                    decl_span,
+                    format!("incompatible ST type `{ty}` for board port `{port_name}`"),
+                ));
+            }
+        };
+        let (codec, range) = match kind {
+            HardwareKind::AnalogIn => {
+                let vmax = if self.ctx.profile_id == "arduino-uno-r3" {
+                    5.0
+                } else {
+                    3.3
+                };
+                (
+                    self.ctx.default_adc_codec.as_ref().map(|c| c.id.clone()),
+                    Some(ChannelRange {
+                        signal: SignalKind::Voltage,
+                        low: 0.0,
+                        high: vmax,
+                        live_zero: false,
+                        hardware_normalizes_live_zero: false,
+                    }),
+                )
+            }
+            HardwareKind::PwmOut => (
+                self.ctx.codecs.keys().find(|k| k.contains("pwm")).cloned(),
+                None,
+            ),
+            HardwareKind::DigitalIn
+            | HardwareKind::DigitalOut
+            | HardwareKind::DigitalBidirectional
+            | HardwareKind::AnalogOut
+            | HardwareKind::BusPin => (None, None),
+        };
+        Ok(HardwareBinding {
+            id: id.clone(),
+            label,
+            pin: port_name.to_owned(),
+            kind,
+            pull: PullMode::None,
+            active_low: false,
+            codec,
+            range,
+            span: decl_span,
+        })
     }
 
     fn build_hardware_binding(
@@ -2937,11 +3039,12 @@ fn resolve_program_ast(program: &mut BoardProgram, ctx: &BoardContext) {
     // Rewrite TypeRef::Named -> TypeRef::Fb for user/pack FBs
     rewrite_types_in_program(program, &fb_names);
 
-    // 2. Collect AnalogIn hardware tag labels and global FB variable names (case-insensitive)
+    // 2. Collect direct-addressed IEC AnalogIn hardware tag labels (`%IW...`) and global FB variable names (case-insensitive).
+    // Symbolic MCU pins (`AT GP26`, `AT A0`) mirror `emitter.rs`: bare reads yield `ANALOG` directly unless wrapped in `ADC_CODE(...)`.
     let analog_in_tags: BTreeSet<String> = program
         .hardware
         .iter()
-        .filter(|h| h.kind == HardwareKind::AnalogIn)
+        .filter(|h| h.kind == HardwareKind::AnalogIn && ctx.iec_for_port(&h.pin).is_some())
         .map(|h| h.label.to_ascii_uppercase())
         .collect();
 
@@ -4284,6 +4387,183 @@ fn rewrite_fn_slot_in_expr(expr: &mut Expr, fn_name: &str, slot_name: &str) {
         ExprKind::Binary { left, right, .. } => {
             rewrite_fn_slot_in_expr(left, fn_name, slot_name);
             rewrite_fn_slot_in_expr(right, fn_name, slot_name);
+        }
+        ExprKind::Literal(_) | ExprKind::Foreign { .. } => {}
+    }
+}
+
+fn is_known_symbolic_port(port: &str, ctx: &BoardContext) -> bool {
+    const PICO_GPIO_PINS: &[&str] = &[
+        "GP0", "GP1", "GP2", "GP3", "GP4", "GP5", "GP6", "GP7", "GP8", "GP9", "GP10", "GP11",
+        "GP12", "GP15", "GP16", "GP17", "GP18", "GP19", "GP22", "GP25", "GP26", "GP27", "GP28",
+    ];
+    const UNO_PINS: &[&str] = &[
+        "D0", "D1", "D2", "D3", "D4", "D5", "D6", "D7", "D8", "D9", "D10", "D11", "D12", "D13",
+        "A0", "A1", "A2", "A3", "A4", "A5",
+    ];
+    const ESP32_PINS: &[&str] = &[
+        "GPIO2", "GPIO4", "GPIO5", "GPIO12", "GPIO13", "GPIO14", "GPIO15", "GPIO16", "GPIO17",
+        "GPIO18", "GPIO19", "GPIO21", "GPIO22", "GPIO23", "GPIO25", "GPIO26", "GPIO27", "GPIO32",
+        "GPIO33", "GPIO34", "GPIO35", "GPIO36", "GPIO39",
+    ];
+    if ctx.port_to_iec.contains_key(port) {
+        return true;
+    }
+    match ctx.profile_id.as_str() {
+        "raspberry-pi-pico" => PICO_GPIO_PINS.contains(&port),
+        "arduino-uno-r3" => UNO_PINS.contains(&port),
+        "esp32-devkitc-v4" => ESP32_PINS.contains(&port),
+        _ => {
+            port.starts_with("GP")
+                || port.starts_with("GPIO")
+                || port.starts_with('D')
+                || port.starts_with('A')
+        }
+    }
+}
+
+fn reconcile_symbolic_hardware_directions(program: &mut BoardProgram) {
+    let mut read_pins: BTreeSet<String> = BTreeSet::new();
+    let mut write_pins: BTreeSet<String> = BTreeSet::new();
+    for pou in program
+        .pous
+        .iter()
+        .chain(program.modules.iter().flat_map(|m| m.pous.iter()))
+    {
+        if let PouBody::Statements(stmts) = &pou.body {
+            scan_hw_rw_stmts(stmts, &mut read_pins, &mut write_pins);
+        }
+    }
+    for hw in &mut program.hardware {
+        if hw.kind == HardwareKind::DigitalBidirectional {
+            let is_r = read_pins.contains(&hw.label);
+            let is_w = write_pins.contains(&hw.label);
+            if is_w && !is_r {
+                hw.kind = HardwareKind::DigitalOut;
+            } else if is_r && !is_w {
+                hw.kind = HardwareKind::DigitalIn;
+            }
+        }
+    }
+}
+
+fn scan_hw_rw_stmts(
+    stmts: &[Stmt],
+    read_pins: &mut BTreeSet<String>,
+    write_pins: &mut BTreeSet<String>,
+) {
+    for st in stmts {
+        match &st.kind {
+            StmtKind::Assign { target, value } => {
+                if let LValue::Var { name, .. } = target {
+                    write_pins.insert(name.clone());
+                }
+                scan_hw_rw_expr(value, read_pins);
+            }
+            StmtKind::Call { callee, args } => {
+                if callee == "DIGITAL_WRITE"
+                    && let Some(arg0) = args.first()
+                    && let ExprKind::Ident(pin) = &arg0.value.kind
+                {
+                    write_pins.insert(pin.clone());
+                    for a in args.iter().skip(1) {
+                        scan_hw_rw_expr(&a.value, read_pins);
+                    }
+                    continue;
+                }
+                for a in args {
+                    scan_hw_rw_expr(&a.value, read_pins);
+                }
+            }
+            StmtKind::MethodCall { args, .. } => {
+                for a in args {
+                    scan_hw_rw_expr(&a.value, read_pins);
+                }
+            }
+            StmtKind::FbInvoke { inputs, .. } => {
+                for (_, v) in inputs {
+                    scan_hw_rw_expr(v, read_pins);
+                }
+            }
+            StmtKind::If {
+                condition,
+                then_body,
+                elif_arms,
+                else_body,
+            } => {
+                scan_hw_rw_expr(condition, read_pins);
+                scan_hw_rw_stmts(then_body, read_pins, write_pins);
+                for arm in elif_arms {
+                    scan_hw_rw_expr(&arm.condition, read_pins);
+                    scan_hw_rw_stmts(&arm.body, read_pins, write_pins);
+                }
+                scan_hw_rw_stmts(else_body, read_pins, write_pins);
+            }
+            StmtKind::While { condition, body } => {
+                scan_hw_rw_expr(condition, read_pins);
+                scan_hw_rw_stmts(body, read_pins, write_pins);
+            }
+            StmtKind::For {
+                from,
+                to,
+                step,
+                body,
+                ..
+            } => {
+                scan_hw_rw_expr(from, read_pins);
+                scan_hw_rw_expr(to, read_pins);
+                scan_hw_rw_expr(step, read_pins);
+                scan_hw_rw_stmts(body, read_pins, write_pins);
+            }
+            StmtKind::Switch {
+                scrutinee,
+                cases,
+                default,
+            } => {
+                scan_hw_rw_expr(scrutinee, read_pins);
+                for c in cases {
+                    scan_hw_rw_stmts(&c.body, read_pins, write_pins);
+                }
+                if let Some(d) = default {
+                    scan_hw_rw_stmts(d, read_pins, write_pins);
+                }
+            }
+            StmtKind::Return { value: Some(v) } | StmtKind::Wait { duration: v } => {
+                scan_hw_rw_expr(v, read_pins);
+            }
+            StmtKind::Return { value: None }
+            | StmtKind::Break
+            | StmtKind::Continue
+            | StmtKind::Foreign { .. } => {}
+        }
+    }
+}
+
+fn scan_hw_rw_expr(expr: &Expr, read_pins: &mut BTreeSet<String>) {
+    match &expr.kind {
+        ExprKind::Ident(name) => {
+            read_pins.insert(name.clone());
+        }
+        ExprKind::Field { base, .. } => scan_hw_rw_expr(base, read_pins),
+        ExprKind::Index { base, index } => {
+            scan_hw_rw_expr(base, read_pins);
+            scan_hw_rw_expr(index, read_pins);
+        }
+        ExprKind::Unary { operand, .. } => scan_hw_rw_expr(operand, read_pins),
+        ExprKind::Binary { left, right, .. } => {
+            scan_hw_rw_expr(left, read_pins);
+            scan_hw_rw_expr(right, read_pins);
+        }
+        ExprKind::Call { args, .. } => {
+            for a in args {
+                scan_hw_rw_expr(&a.value, read_pins);
+            }
+        }
+        ExprKind::MethodCall { receiver, args, .. } => {
+            scan_hw_rw_expr(receiver, read_pins);
+            for a in args {
+                scan_hw_rw_expr(&a.value, read_pins);
+            }
         }
         ExprKind::Literal(_) | ExprKind::Foreign { .. } => {}
     }

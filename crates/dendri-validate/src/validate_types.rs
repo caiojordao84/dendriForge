@@ -1773,21 +1773,46 @@ impl<'a> BoardTypeEnv<'a> {
                     | "CODE_TO_ANALOG"
                     | "ANALOG_TO_DUTY"
             );
+            let mut unified_any_ty: Option<TypeRef> = None;
             for (arg, param) in args.iter().zip(sig.params.iter()) {
                 if param.ty == StdTypeRef::PinRef {
                     let _ = self.infer_expr(&arg.value, None, locals, owner, bag);
                     continue;
                 }
                 if param.ty == StdTypeRef::AnyNum {
-                    if let Some(actual) = self.infer_expr(&arg.value, None, locals, owner, bag)
-                        && !matches!(actual, TypeRef::Scalar { ref ty } if ty.is_plain_numeric())
+                    if let Some(actual) = self.infer_expr(&arg.value, None, locals, owner, bag) {
+                        if !matches!(actual, TypeRef::Scalar { ref ty } if ty.is_plain_numeric()) {
+                            self.push_diag(
+                                bag,
+                                ErrorCode::ErrTypeMismatch,
+                                arg.span,
+                                format!("`{callee}` requires numeric argument, found `{actual}`"),
+                            );
+                        } else if unified_any_ty.is_none() {
+                            unified_any_ty = Some(actual);
+                        }
+                    }
+                    continue;
+                }
+                if param.ty == StdTypeRef::Any {
+                    if let Some(actual) =
+                        self.infer_expr(&arg.value, unified_any_ty.as_ref(), locals, owner, bag)
                     {
-                        self.push_diag(
-                            bag,
-                            ErrorCode::ErrTypeMismatch,
-                            arg.span,
-                            format!("`{callee}` requires numeric argument, found `{actual}`"),
-                        );
+                        if let Some(ref prev) = unified_any_ty {
+                            if !self.types_compatible(prev, &actual) {
+                                self.push_diag(
+                                    bag,
+                                    ErrorCode::ErrTypeMismatch,
+                                    arg.span,
+                                    format!(
+                                        "argument `{}` to `{callee}` has type `{actual}`, expected `{prev}`",
+                                        param.name
+                                    ),
+                                );
+                            }
+                        } else {
+                            unified_any_ty = Some(actual);
+                        }
                     }
                     continue;
                 }
@@ -1826,6 +1851,11 @@ impl<'a> BoardTypeEnv<'a> {
                     codec_arg.span,
                     format!("unknown codec `{codec_id}` in `{callee}`"),
                 );
+            }
+            if matches!(sig.return_type, StdTypeRef::Any | StdTypeRef::AnyNum)
+                && let Some(resolved) = unified_any_ty
+            {
+                return Some(resolved);
             }
             return Some(std_type_to_typeref(sig.return_type));
         }
@@ -1965,7 +1995,7 @@ fn std_type_to_typeref(ty: StdTypeRef) -> TypeRef {
         StdTypeRef::Bool => TypeRef::scalar(ScalarType::Bool),
         StdTypeRef::Sint => TypeRef::scalar(ScalarType::Sint),
         StdTypeRef::Int => TypeRef::scalar(ScalarType::Int),
-        StdTypeRef::Dint | StdTypeRef::AnyNum | StdTypeRef::PinRef => {
+        StdTypeRef::Dint | StdTypeRef::AnyNum | StdTypeRef::Any | StdTypeRef::PinRef => {
             TypeRef::scalar(ScalarType::Dint)
         }
         StdTypeRef::Lint => TypeRef::scalar(ScalarType::Lint),

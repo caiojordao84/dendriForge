@@ -24,12 +24,22 @@ pub(crate) fn parse_cpp_tokens(
     tokens: &[Token],
     board_id: &str,
 ) -> Result<CppUnit, Vec<Diagnostic>> {
+    parse_cpp_tokens_with_known_types(src, tokens, board_id, &BTreeSet::new())
+}
+
+/// Parses a lexed token stream into a [`CppUnit`] with pre-seeded type names from sibling headers.
+pub(crate) fn parse_cpp_tokens_with_known_types(
+    src: &str,
+    tokens: &[Token],
+    board_id: &str,
+    external_types: &BTreeSet<String>,
+) -> Result<CppUnit, Vec<Diagnostic>> {
     let mut parser = Parser {
         src,
         tokens,
         pos: 0,
         board_id,
-        known_type_names: BTreeSet::new(),
+        known_type_names: external_types.clone(),
         known_foreign_classes: BTreeSet::from(["Servo".to_owned(), "String".to_owned()]),
         known_foreign_objects: BTreeSet::from(["Wire".to_owned(), "SPI".to_owned()]),
         expr_depth: 0,

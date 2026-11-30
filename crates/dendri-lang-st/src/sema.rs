@@ -198,7 +198,7 @@ impl<'a> StChecker<'a> {
             {
                 self.analog_in_codecs.insert(key.clone(), cid.clone());
             }
-            let ty = hardware_st_type(hw);
+            let ty = hardware_st_type(hw, self.ctx);
             self.globals.insert(
                 key,
                 SymbolEntry::Hardware {
@@ -2146,6 +2146,26 @@ impl<'a> StChecker<'a> {
                     }
                     continue;
                 }
+                if param.ty == StdTypeRef::Any {
+                    if let Some(actual) =
+                        self.infer_expr(&arg.value, any_num_inferred.as_ref(), locals, sctx)
+                    {
+                        if let Some(prev) = &any_num_inferred {
+                            if !types_compatible(prev, &actual) {
+                                self.push_diag(
+                                    ErrorCode::ErrTypeMismatch,
+                                    arg.span,
+                                    format!(
+                                        "`{callee}` arguments mismatch: `{prev}` vs `{actual}`"
+                                    ),
+                                );
+                            }
+                        } else {
+                            any_num_inferred = Some(actual);
+                        }
+                    }
+                    continue;
+                }
                 let expected_ty = std_type_to_typeref(param.ty);
                 self.check_duty_overflow(&expected_ty, &arg.value, arg.span);
                 if let Some(actual) = self.infer_expr(&arg.value, Some(&expected_ty), locals, sctx)
@@ -2183,7 +2203,7 @@ impl<'a> StChecker<'a> {
                 );
             }
 
-            if sig.return_type == StdTypeRef::AnyNum
+            if matches!(sig.return_type, StdTypeRef::AnyNum | StdTypeRef::Any)
                 && let Some(inferred) = any_num_inferred
             {
                 return Some(inferred);
@@ -2463,13 +2483,15 @@ fn is_known_std_import(imp: &str, catalog: &StdCatalog) -> bool {
     false
 }
 
-fn hardware_st_type(hw: &HardwareBinding) -> TypeRef {
+fn hardware_st_type(hw: &HardwareBinding, ctx: &BoardContext) -> TypeRef {
     match hw.kind {
         HardwareKind::DigitalIn | HardwareKind::DigitalOut | HardwareKind::DigitalBidirectional => {
             TypeRef::scalar(ScalarType::Bool)
         }
         HardwareKind::AnalogIn => {
-            if let Some(cid) = &hw.codec {
+            if ctx.iec_for_port(&hw.pin).is_some()
+                && let Some(cid) = &hw.codec
+            {
                 TypeRef::scalar(ScalarType::Code {
                     codec_id: cid.clone(),
                 })
@@ -2566,6 +2588,7 @@ fn is_int_like_target(ty: &TypeRef) -> bool {
                 | ScalarType::Lword
                 | ScalarType::Duty
                 | ScalarType::Analog
+                | ScalarType::Code { .. }
         }
     )
 }
@@ -2610,7 +2633,7 @@ fn std_type_to_typeref(ty: StdTypeRef) -> TypeRef {
         StdTypeRef::Bool => TypeRef::scalar(ScalarType::Bool),
         StdTypeRef::Sint => TypeRef::scalar(ScalarType::Sint),
         StdTypeRef::Int => TypeRef::scalar(ScalarType::Int),
-        StdTypeRef::Dint | StdTypeRef::AnyNum | StdTypeRef::PinRef => {
+        StdTypeRef::Dint | StdTypeRef::AnyNum | StdTypeRef::Any | StdTypeRef::PinRef => {
             TypeRef::scalar(ScalarType::Dint)
         }
         StdTypeRef::Lint => TypeRef::scalar(ScalarType::Lint),

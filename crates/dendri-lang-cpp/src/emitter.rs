@@ -16,9 +16,9 @@ use crate::types::{
     type_ref_to_cpp_type_name,
 };
 use dendri_ast::{
-    ActionQualifier, BinaryOp, CallArg, CasePattern, Codec, CodecError, CodecKind, Comment,
-    CommentAnchor, CommentPlacement as AstCommentPlacement, CommentStyle, DataDecl, Expr, ExprKind,
-    ForeignFidelity, HardwareBinding, HardwareKind, InterruptEdge, LValue, LadderBoxKind,
+    AccessModifier, ActionQualifier, BinaryOp, CallArg, CasePattern, Codec, CodecError, CodecKind,
+    Comment, CommentAnchor, CommentPlacement as AstCommentPlacement, CommentStyle, DataDecl, Expr,
+    ExprKind, ForeignFidelity, HardwareBinding, HardwareKind, InterruptEdge, LValue, LadderBoxKind,
     LadderCell, LadderCellKind, LadderCoilKind, LadderCompareOp, LadderContactKind, LadderNetwork,
     Literal, NodeId, ObKind, Pou, PouBody, PouKind, PullMode, SfcChart, Stmt, StmtKind,
     StorageScope, SwitchCase, TypeDecl, UnaryOp,
@@ -112,6 +112,7 @@ struct Emitter<'a> {
     node_comments: BTreeMap<NodeId, NodeCommentSlots>,
     ctx: &'a BoardContext,
     hw_pin_map: BTreeMap<String, String>,
+    hw_kind_map: BTreeMap<String, HardwareKind>,
     hw_codec_map: BTreeMap<String, String>,
     out: String,
     diagnostics: Vec<Diagnostic>,
@@ -153,9 +154,11 @@ impl<'a> Emitter<'a> {
         }
 
         let mut hw_pin_map = BTreeMap::new();
+        let mut hw_kind_map = BTreeMap::new();
         let mut hw_codec_map = BTreeMap::new();
         for hw in &bundle.program.hardware {
             hw_pin_map.insert(hw.label.clone(), hw.pin.clone());
+            hw_kind_map.insert(hw.label.clone(), hw.kind);
             if let Some(cid) = &hw.codec {
                 hw_codec_map.insert(hw.label.clone(), cid.clone());
             }
@@ -169,6 +172,7 @@ impl<'a> Emitter<'a> {
             node_comments,
             ctx,
             hw_pin_map,
+            hw_kind_map,
             hw_codec_map,
             out: String::new(),
             diagnostics: initial_diags,
@@ -326,12 +330,11 @@ impl<'a> Emitter<'a> {
 
         // 2. `#include` directives from `program.imports` + foreign `#include` decls
         let mut emitted_any_include = false;
-        let mut emitted_arduino_h = false;
+        let mut emitted_includes: BTreeSet<String> = BTreeSet::new();
         for imp in &prog.imports {
-            if let Some(inc_line) = asl_import_to_cpp_include(imp) {
-                if inc_line == "#include <Arduino.h>" {
-                    emitted_arduino_h = true;
-                }
+            if let Some(inc_line) = asl_import_to_cpp_include(imp)
+                && emitted_includes.insert(inc_line.clone())
+            {
                 self.out.push_str(&inc_line);
                 self.out.push('\n');
                 emitted_any_include = true;
@@ -344,7 +347,7 @@ impl<'a> Emitter<'a> {
                 .pous
                 .iter()
                 .any(|p| matches!(p.body, PouBody::Network(_) | PouBody::Chart(_)));
-        if has_derived_visual_hw && !emitted_arduino_h {
+        if has_derived_visual_hw && emitted_includes.insert("#include <Arduino.h>".to_owned()) {
             self.out.push_str("#include <Arduino.h>\n");
             emitted_any_include = true;
         }
@@ -379,7 +382,52 @@ impl<'a> Emitter<'a> {
             self.out.push('\n');
         }
 
-        // 3. User types (`struct`, `enum`, and non-include `TypeDecl::Foreign`)
+        // Collect ASL OOP metadata (`Implements`, `Interface` method sets, `PouKind::Fb`, `PouKind::Method`)
+        let mut fb_names: BTreeSet<String> = BTreeSet::new();
+        let mut fb_methods: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (idx, pou) in prog.pous.iter().enumerate() {
+            match &pou.kind {
+                PouKind::Fb => {
+                    fb_names.insert(pou.name.clone());
+                }
+                PouKind::Method { owner_fb, .. } => {
+                    fb_methods.entry(owner_fb.clone()).or_default().push(idx);
+                }
+                PouKind::Ob { .. } | PouKind::Fc { .. } => {}
+            }
+        }
+        let mut fb_implements: BTreeMap<String, (NodeId, Vec<String>)> = BTreeMap::new();
+        let mut iface_methods: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for td in &prog.types {
+            match td {
+                TypeDecl::Implements {
+                    id,
+                    fb_name,
+                    interfaces,
+                    ..
+                } => {
+                    fb_implements
+                        .entry(fb_name.clone())
+                        .and_modify(|(_, existing)| {
+                            for iface in interfaces {
+                                if !existing.contains(iface) {
+                                    existing.push(iface.clone());
+                                }
+                            }
+                        })
+                        .or_insert_with(|| (id.clone(), interfaces.clone()));
+                }
+                TypeDecl::Interface { name, methods, .. } => {
+                    let entry = iface_methods.entry(name.clone()).or_default();
+                    for sig in methods {
+                        entry.insert(sig.name.clone());
+                    }
+                }
+                TypeDecl::Struct { .. } | TypeDecl::Enum { .. } | TypeDecl::Foreign { .. } => {}
+            }
+        }
+
+        // 3. User types (`struct`, `enum`, `interface`, and non-include `TypeDecl::Foreign`)
         let mut emitted_any_type = false;
         for td in &prog.types {
             if let TypeDecl::Foreign { text, .. } = td
@@ -387,10 +435,32 @@ impl<'a> Emitter<'a> {
             {
                 continue;
             }
+            if let TypeDecl::Implements { fb_name, .. } = td
+                && fb_names.contains(fb_name)
+            {
+                continue;
+            }
             self.emit_type_decl(td)?;
             emitted_any_type = true;
         }
         if emitted_any_type {
+            self.out.push('\n');
+        }
+
+        // 3b. Function Block classes (`PouKind::Fb` + their `PouKind::Method`s + `Implements`)
+        let mut emitted_any_fb = false;
+        for pou in &prog.pous {
+            if matches!(pou.kind, PouKind::Fb) {
+                if emitted_any_fb {
+                    self.out.push('\n');
+                }
+                let method_indices = fb_methods.get(&pou.name).map(Vec::as_slice).unwrap_or(&[]);
+                let impl_info = fb_implements.get(&pou.name);
+                self.emit_fb_class(pou, impl_info, &iface_methods, method_indices)?;
+                emitted_any_fb = true;
+            }
+        }
+        if emitted_any_fb {
             self.out.push('\n');
         }
 
@@ -447,12 +517,22 @@ impl<'a> Emitter<'a> {
             self.out.push_str("}\n\n");
         }
 
-        // 7. Emit all POUs in order
-        for (idx, pou) in prog.pous.iter().enumerate() {
-            if idx > 0 {
+        // 7. Emit remaining non-FB POUs in order (FBs and their methods were emitted as C++ classes above)
+        let mut emitted_any_pou = false;
+        for pou in &prog.pous {
+            if matches!(pou.kind, PouKind::Fb) {
+                continue;
+            }
+            if let PouKind::Method { owner_fb, .. } = &pou.kind
+                && fb_names.contains(owner_fb)
+            {
+                continue;
+            }
+            if emitted_any_pou {
                 self.out.push('\n');
             }
             self.emit_pou(pou)?;
+            emitted_any_pou = true;
         }
 
         // 8. Emit any remaining unvisited comments (e.g., anchored to implicit hardware pins) + board footers
@@ -692,6 +772,156 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
+    fn emit_fb_class(
+        &mut self,
+        fb: &Pou,
+        impl_info: Option<&(NodeId, Vec<String>)>,
+        iface_methods: &BTreeMap<String, BTreeSet<String>>,
+        method_indices: &[usize],
+    ) -> Result<(), Vec<Diagnostic>> {
+        if let Some((impl_id, _)) = impl_info {
+            self.emit_leading_comments(impl_id, 0);
+        }
+        self.emit_leading_comments(&fb.id, 0);
+
+        self.out.push_str(&format!("class {}", fb.name));
+        let mut override_set: BTreeSet<String> = BTreeSet::new();
+        if let Some((_, interfaces)) = impl_info
+            && !interfaces.is_empty()
+        {
+            self.out.push_str(" : ");
+            for (i, iface) in interfaces.iter().enumerate() {
+                if i > 0 {
+                    self.out.push_str(", ");
+                }
+                self.out.push_str(&format!("public {iface}"));
+                if let Some(mset) = iface_methods.get(iface) {
+                    override_set.extend(mset.iter().cloned());
+                }
+            }
+        }
+        self.out.push_str(" {\n");
+
+        let has_fields = !fb.params.is_empty() || !fb.locals.is_empty();
+        let has_fb_body = match &fb.body {
+            PouBody::Statements(s) => !s.is_empty(),
+            PouBody::Network(_) | PouBody::Chart(_) => true,
+        };
+
+        if has_fields || has_fb_body {
+            self.out.push_str("public:\n");
+            for param in &fb.params {
+                self.push_indent(1);
+                let decl = format_cpp_var_declarator(&param.ty, &param.name, None, self.ctx);
+                self.out.push_str(&decl);
+                self.out.push_str(";\n");
+            }
+            for local in &fb.locals {
+                // Class member fields never carry `static` storage class in C++
+                self.emit_data_decl(local, 1, true)?;
+            }
+            if has_fb_body {
+                self.push_indent(1);
+                self.out.push_str("void operator()() {\n");
+                match &fb.body {
+                    PouBody::Statements(stmts) => {
+                        for stmt in stmts {
+                            self.emit_stmt(stmt, 2)?;
+                        }
+                    }
+                    PouBody::Network(net) => {
+                        let rail_var = self.choose_ladder_rail_name(fb);
+                        self.emit_ladder_projection(net, &rail_var, 2)?;
+                    }
+                    PouBody::Chart(chart) => {
+                        self.emit_chart_projection(chart, 2)?;
+                    }
+                }
+                self.push_indent(1);
+                self.out.push_str("}\n");
+            }
+        }
+
+        let mut current_access = if has_fields || has_fb_body {
+            Some(AccessModifier::Public)
+        } else {
+            None
+        };
+
+        for &m_idx in method_indices {
+            let Some(method_pou) = self.bundle.program.pous.get(m_idx) else {
+                continue;
+            };
+            let PouKind::Method {
+                access,
+                return_type,
+                ..
+            } = &method_pou.kind
+            else {
+                continue;
+            };
+            if current_access != Some(*access) {
+                let label = match access {
+                    AccessModifier::Public => "public:",
+                    AccessModifier::Protected => "protected:",
+                    AccessModifier::Private => "private:",
+                };
+                self.out.push_str(label);
+                self.out.push('\n');
+                current_access = Some(*access);
+            }
+
+            self.emit_leading_comments(&method_pou.id, 1);
+            let ret_str = type_ref_to_cpp_type_name(return_type, self.ctx);
+            let params_str: Vec<String> = method_pou
+                .params
+                .iter()
+                .map(|p| format_cpp_param(p, self.ctx))
+                .collect();
+            let override_kw = if override_set.contains(&method_pou.name) {
+                " override"
+            } else {
+                ""
+            };
+            self.push_indent(1);
+            self.out.push_str(&format!(
+                "{ret_str} {}({}){override_kw} {{\n",
+                method_pou.name,
+                params_str.join(", ")
+            ));
+
+            for local in &method_pou.locals {
+                self.emit_data_decl(local, 2, false)?;
+            }
+            match &method_pou.body {
+                PouBody::Statements(stmts) => {
+                    for stmt in stmts {
+                        self.emit_stmt(stmt, 2)?;
+                    }
+                }
+                PouBody::Network(net) => {
+                    let rail_var = self.choose_ladder_rail_name(method_pou);
+                    self.emit_ladder_projection(net, &rail_var, 2)?;
+                }
+                PouBody::Chart(chart) => {
+                    self.emit_chart_projection(chart, 2)?;
+                }
+            }
+            self.emit_dangling_comments(&method_pou.id, 2);
+            self.push_indent(1);
+            self.out.push('}');
+            self.emit_trailing_comments(&method_pou.id, 1);
+        }
+
+        self.emit_dangling_comments(&fb.id, 1);
+        self.out.push_str("};");
+        self.emit_trailing_comments(&fb.id, 0);
+        if let Some((impl_id, _)) = impl_info {
+            self.emit_trailing_comments(impl_id, 0);
+        }
+        Ok(())
+    }
+
     fn emit_pou(&mut self, pou: &Pou) -> Result<(), Vec<Diagnostic>> {
         self.emit_leading_comments(&pou.id, 0);
 
@@ -771,9 +1001,29 @@ impl<'a> Emitter<'a> {
         match &stmt.kind {
             StmtKind::Assign { target, value } => {
                 self.push_indent(indent);
-                let lhs = self.format_lvalue(target)?;
-                let rhs = self.format_expr(value)?;
-                self.out.push_str(&format!("{lhs} = {rhs}"));
+                if let LValue::Var { name, .. } = target
+                    && matches!(
+                        self.hw_kind_map.get(name),
+                        Some(HardwareKind::DigitalOut | HardwareKind::DigitalBidirectional)
+                    )
+                    && let Some(pin) = self.hw_pin_map.get(name).cloned()
+                {
+                    let pin_s = hardware_label_to_cpp_arg(name, &pin);
+                    let rhs = if let ExprKind::Literal(Literal::Bool(b)) = &value.kind {
+                        if *b {
+                            "HIGH".to_owned()
+                        } else {
+                            "LOW".to_owned()
+                        }
+                    } else {
+                        self.format_expr(value)?
+                    };
+                    self.out.push_str(&format!("digitalWrite({pin_s}, {rhs})"));
+                } else {
+                    let lhs = self.format_lvalue(target)?;
+                    let rhs = self.format_expr(value)?;
+                    self.out.push_str(&format!("{lhs} = {rhs}"));
+                }
                 self.emit_inner_comments_inline(&stmt.id);
                 self.out.push(';');
                 self.emit_trailing_comments(&stmt.id, indent);
@@ -792,13 +1042,18 @@ impl<'a> Emitter<'a> {
                 args,
             } => {
                 self.push_indent(indent);
-                let recv = self.format_lvalue(receiver)?;
                 let mut arg_strs = Vec::with_capacity(args.len());
                 for a in args {
                     arg_strs.push(self.format_expr(&a.value)?);
                 }
-                self.out
-                    .push_str(&format!("{recv}.{method}({})", arg_strs.join(", ")));
+                if matches!(receiver, LValue::Var { name, .. } if name == "THIS") {
+                    self.out
+                        .push_str(&format!("this->{method}({})", arg_strs.join(", ")));
+                } else {
+                    let recv = self.format_lvalue(receiver)?;
+                    self.out
+                        .push_str(&format!("{recv}.{method}({})", arg_strs.join(", ")));
+                }
                 self.emit_inner_comments_inline(&stmt.id);
                 self.out.push(';');
                 self.emit_trailing_comments(&stmt.id, indent);
@@ -1309,15 +1564,25 @@ impl<'a> Emitter<'a> {
 
     fn format_lvalue(&mut self, lval: &LValue) -> Result<String, Vec<Diagnostic>> {
         match lval {
-            LValue::Var { name, .. } => Ok(name.clone()),
+            LValue::Var { name, .. } => {
+                if name == "THIS" {
+                    Ok("(*this)".to_owned())
+                } else {
+                    Ok(name.clone())
+                }
+            }
             LValue::Index { base, index, .. } => {
                 let b = self.format_lvalue(base)?;
                 let i = self.format_expr(index)?;
                 Ok(format!("{b}[{i}]"))
             }
             LValue::Field { base, field, .. } => {
-                let b = self.format_lvalue(base)?;
-                Ok(format!("{b}.{field}"))
+                if matches!(base.as_ref(), LValue::Var { name, .. } if name == "THIS") {
+                    Ok(format!("this->{field}"))
+                } else {
+                    let b = self.format_lvalue(base)?;
+                    Ok(format!("{b}.{field}"))
+                }
             }
         }
     }
@@ -1325,15 +1590,38 @@ impl<'a> Emitter<'a> {
     fn format_expr(&mut self, expr: &Expr) -> Result<String, Vec<Diagnostic>> {
         match &expr.kind {
             ExprKind::Literal(lit) => Ok(format_literal(lit)),
-            ExprKind::Ident(name) => Ok(name.clone()),
+            ExprKind::Ident(name) => {
+                if name == "THIS" {
+                    Ok("(*this)".to_owned())
+                } else if matches!(
+                    self.hw_kind_map.get(name),
+                    Some(
+                        HardwareKind::DigitalIn
+                            | HardwareKind::DigitalOut
+                            | HardwareKind::DigitalBidirectional
+                    )
+                ) && let Some(pin) = self.hw_pin_map.get(name)
+                {
+                    Ok(format!(
+                        "digitalRead({})",
+                        hardware_label_to_cpp_arg(name, pin)
+                    ))
+                } else {
+                    Ok(name.clone())
+                }
+            }
             ExprKind::Index { base, index } => {
                 let b = self.format_expr(base)?;
                 let i = self.format_expr(index)?;
                 Ok(format!("{b}[{i}]"))
             }
             ExprKind::Field { base, field } => {
-                let b = self.format_expr(base)?;
-                Ok(format!("{b}.{field}"))
+                if matches!(&base.kind, ExprKind::Ident(n) if n == "THIS") {
+                    Ok(format!("this->{field}"))
+                } else {
+                    let b = self.format_expr(base)?;
+                    Ok(format!("{b}.{field}"))
+                }
             }
             ExprKind::Call { callee, args } => self.format_expr_call(callee, args),
             ExprKind::MethodCall {
@@ -1341,12 +1629,16 @@ impl<'a> Emitter<'a> {
                 method,
                 args,
             } => {
-                let recv = self.format_expr(receiver)?;
                 let mut arg_strs = Vec::with_capacity(args.len());
                 for a in args {
                     arg_strs.push(self.format_expr(&a.value)?);
                 }
-                Ok(format!("{recv}.{method}({})", arg_strs.join(", ")))
+                if matches!(&receiver.kind, ExprKind::Ident(n) if n == "THIS") {
+                    Ok(format!("this->{method}({})", arg_strs.join(", ")))
+                } else {
+                    let recv = self.format_expr(receiver)?;
+                    Ok(format!("{recv}.{method}({})", arg_strs.join(", ")))
+                }
             }
             ExprKind::Unary { op, operand } => {
                 let inner = self.format_expr(operand)?;
@@ -1914,12 +2206,12 @@ impl<'a> Emitter<'a> {
 
 fn asl_import_to_cpp_include(imp: &str) -> Option<String> {
     match imp {
-        "std.arduino.*" => Some("#include <Arduino.h>".to_owned()),
+        "std.arduino.*" | "std.mpy.*" | "std.rust.*" => Some("#include <Arduino.h>".to_owned()),
         "std.iec.*" => Some("#include <stdint.h>".to_owned()),
         "std.iec.math" => Some("#include <math.h>".to_owned()),
         other => {
             if let Some(local) = other.strip_prefix("project.") {
-                return Some(format!("#include \"{local}.h\""));
+                return Some(format!("#include \"{}.h\"", local.replace('.', "/")));
             }
             if let Some(rest) = other.strip_prefix("std.") {
                 return Some(format!("#include <std/{}.h>", rest.replace('.', "/")));

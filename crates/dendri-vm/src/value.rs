@@ -889,6 +889,19 @@ pub fn eval_stdlib_math(name: &str, args: &[Value]) -> Result<Option<Value>, Run
             }
             Ok(Some(v.clone()))
         }
+        "SEL" => {
+            let g = args
+                .first()
+                .ok_or_else(|| RuntimeError::TypeError("SEL expects 3 args".to_owned()))?
+                .as_bool()?;
+            let in0 = args
+                .get(1)
+                .ok_or_else(|| RuntimeError::TypeError("SEL expects 3 args".to_owned()))?;
+            let in1 = args
+                .get(2)
+                .ok_or_else(|| RuntimeError::TypeError("SEL expects 3 args".to_owned()))?;
+            Ok(Some(if g { in1.clone() } else { in0.clone() }))
+        }
         "NORM_X" => {
             let min = args
                 .first()

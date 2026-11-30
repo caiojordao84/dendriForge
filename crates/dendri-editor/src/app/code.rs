@@ -137,6 +137,10 @@ pub(super) struct CodeStudio {
     /// `Some(name)` edits a specific embedded `[[boards.program.modules]]` entry.
     selected_module: Option<String>,
     new_module_name: String,
+    /// When `true`, cross-language tabs render all translated ASL plus clearly demarcated
+    /// `NOT TRANSLATED` markers for hardware-specific `Foreign` nodes (with warnings in
+    /// Diagnostics); when `false`, enforces strict `ERR_FOREIGN_EXPORT_BLOCKED` export gating.
+    allow_foreign_preview: bool,
     cpp_text: String,
     st_text: String,
     mpy_text: String,
@@ -166,6 +170,7 @@ impl CodeStudio {
             panel: Inspector::Diagnostics,
             selected_module: None,
             new_module_name: String::new(),
+            allow_foreign_preview: true,
             cpp_text: String::new(),
             st_text: String::new(),
             mpy_text: String::new(),
@@ -821,6 +826,14 @@ impl CodeStudio {
         self.asl_loaded = true;
     }
 
+    fn toggle_foreign_preview(&mut self) {
+        self.allow_foreign_preview = !self.allow_foreign_preview;
+        self.cpp_loaded = false;
+        self.st_loaded = false;
+        self.mpy_loaded = false;
+        self.rust_loaded = false;
+    }
+
     fn project_cpp(&self) -> CppLoad {
         let Some(doc) = &self.doc else {
             return CppLoad::Missing;
@@ -829,8 +842,14 @@ impl CodeStudio {
         let frontend = CppFrontend::new();
         let view_key = self.view_key_for(CPP_VIEW);
         let scope = self.scope_for(Tab::Cpp);
-        match SyncEngine::new().project_view_or_dirty(doc, &view_key, scope, &frontend, &ctx, false)
-        {
+        match SyncEngine::new().project_view_or_dirty(
+            doc,
+            &view_key,
+            scope,
+            &frontend,
+            &ctx,
+            self.allow_foreign_preview,
+        ) {
             Ok(ViewProjection::Dirty(buf)) => CppLoad::Ready {
                 text: buf.source,
                 diagnostics: messages(&buf.diagnostics),
@@ -854,8 +873,14 @@ impl CodeStudio {
         let frontend = StFrontend::new();
         let view_key = self.view_key_for(ST_VIEW);
         let scope = self.scope_for(Tab::St);
-        match SyncEngine::new().project_view_or_dirty(doc, &view_key, scope, &frontend, &ctx, false)
-        {
+        match SyncEngine::new().project_view_or_dirty(
+            doc,
+            &view_key,
+            scope,
+            &frontend,
+            &ctx,
+            self.allow_foreign_preview,
+        ) {
             Ok(ViewProjection::Dirty(buf)) => CppLoad::Ready {
                 text: buf.source,
                 diagnostics: messages(&buf.diagnostics),
@@ -879,8 +904,14 @@ impl CodeStudio {
         let frontend = MicropythonFrontend::new();
         let view_key = self.view_key_for(MPY_VIEW);
         let scope = self.scope_for(Tab::Micropython);
-        match SyncEngine::new().project_view_or_dirty(doc, &view_key, scope, &frontend, &ctx, false)
-        {
+        match SyncEngine::new().project_view_or_dirty(
+            doc,
+            &view_key,
+            scope,
+            &frontend,
+            &ctx,
+            self.allow_foreign_preview,
+        ) {
             Ok(ViewProjection::Dirty(buf)) => CppLoad::Ready {
                 text: buf.source,
                 diagnostics: messages(&buf.diagnostics),
@@ -904,8 +935,14 @@ impl CodeStudio {
         let frontend = RustFrontend::new();
         let view_key = self.view_key_for(RUST_VIEW);
         let scope = self.scope_for(Tab::Rust);
-        match SyncEngine::new().project_view_or_dirty(doc, &view_key, scope, &frontend, &ctx, false)
-        {
+        match SyncEngine::new().project_view_or_dirty(
+            doc,
+            &view_key,
+            scope,
+            &frontend,
+            &ctx,
+            self.allow_foreign_preview,
+        ) {
             Ok(ViewProjection::Dirty(buf)) => CppLoad::Ready {
                 text: buf.source,
                 diagnostics: messages(&buf.diagnostics),
@@ -949,6 +986,23 @@ impl CodeStudio {
                     && let Some(project) = &mut self.project
                     && let Some(slot) = project.boards.iter_mut().find(|item| item.id == board.id)
                 {
+                    let uses_oop = board
+                        .program
+                        .types
+                        .iter()
+                        .chain(board.program.modules.iter().flat_map(|m| m.types.iter()))
+                        .any(|td| {
+                            matches!(td, TypeDecl::Interface { .. } | TypeDecl::Implements { .. })
+                        })
+                        || board
+                            .program
+                            .pous
+                            .iter()
+                            .chain(board.program.modules.iter().flat_map(|m| m.pous.iter()))
+                            .any(|p| matches!(p.kind, dendri_ast::PouKind::Method { .. }));
+                    if uses_oop && !project.meta.requires.iter().any(|r| r == "asl-oop@1") {
+                        project.meta.requires.push("asl-oop@1".to_owned());
+                    }
                     *slot = board;
                     self.updated = true;
                 }
@@ -1104,6 +1158,36 @@ impl DendriEditorApp {
                             outline,
                             colors,
                         );
+                        if self.code.tab != Tab::Asl {
+                            let label = if self.code.allow_foreign_preview {
+                                "Foreign preview"
+                            } else {
+                                "Strict foreign"
+                            };
+                            let tint = if self.code.allow_foreign_preview {
+                                colors.accent_cyan
+                            } else {
+                                colors.text_muted
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(label)
+                                            .size(10.5)
+                                            .color(theme::to_color32(tint)),
+                                    )
+                                    .fill(theme::to_color32(colors.bg_panel))
+                                    .stroke(Stroke::new(1.0, theme::to_color32(outline)))
+                                    .corner_radius(3.0),
+                                )
+                                .on_hover_text(
+                                    "Toggle demarcated NOT TRANSLATED cross-language preview vs strict ERR_FOREIGN_EXPORT_BLOCKED export gate",
+                                )
+                                .clicked()
+                            {
+                                self.code.toggle_foreign_preview();
+                            }
+                        }
                     }
                 });
             },
@@ -2515,5 +2599,113 @@ END_NETWORK
             .expect("board");
         assert_eq!(after_add.program.modules.len(), 3);
         assert_eq!(app.code.source_label(), "MicroPython · sensors/temp.py");
+
+        // Verify cross-language tabs (C++, IEC ST, Rust) ALL render valid output for `config.py`
+        app.code.select_module(Some("config".to_owned()));
+        app.code.select_tab(Tab::Cpp);
+        assert!(
+            app.code
+                .editor_text()
+                .contains("const int32_t MIN_LEVEL = 35;"),
+            "C++ view of config.py: {}",
+            app.code.editor_text()
+        );
+        app.code.select_tab(Tab::St);
+        assert!(
+            app.code.editor_text().contains("MIN_LEVEL"),
+            "ST view of config.py: {}",
+            app.code.editor_text()
+        );
+        app.code.select_tab(Tab::Rust);
+        assert!(
+            app.code
+                .editor_text()
+                .contains("pub const MIN_LEVEL: i32 = 35;"),
+            "Rust view of config.py: {}",
+            app.code.editor_text()
+        );
+        assert!(
+            !app.code.editor_text().contains("pub struct Program"),
+            "pure library module config.rs should not emit dummy Program struct"
+        );
+    }
+
+    #[test]
+    fn code_studio_foreign_preview_vs_strict_toggle_on_driver_module() {
+        let ctx = BoardContext::raspberry_pi_pico("pico");
+        let files = [
+            (
+                "driver.py",
+                "from machine import I2C\n\nclass Lcd:\n    def __init__(self, bus):\n        self.bus = bus\n        self.bus.writeto(0x27, bytearray([0]))\n",
+            ),
+            (
+                "main.py",
+                "from machine import Pin\n\nled = Pin(25, Pin.OUT)\n\ndef loop() -> None:\n    led.on()\n",
+            ),
+        ];
+        let parsed = dendri_lang_micropython::parse_multi_file_project(&files, &ctx)
+            .expect("parse mixed project");
+        let project = dendri_ast::Project {
+            meta: dendri_ast::ProjectMeta {
+                schema_version: "2.0".to_owned(),
+                asl_version: "0.1.0".to_owned(),
+                requires: vec!["asl-core@1".to_owned()],
+                name: "MixedDriver".to_owned(),
+                author: String::new(),
+                description: String::new(),
+            },
+            libraries: Vec::new(),
+            packs: Vec::new(),
+            comments: Vec::new(),
+            boards: vec![Board {
+                id: "pico".to_owned(),
+                profile: "raspberry-pi-pico".to_owned(),
+                authoring_language: AuthoringLanguage::Micropython,
+                execution: dendri_ast::ExecutionKind::Cooperative,
+                scan_period_us: None,
+                layout: dendri_ast::BoardLayout::default(),
+                program: parsed.value.program,
+                comments: parsed.value.comments,
+                assumptions: parsed.value.assumptions,
+                presentation: parsed.value.presentation,
+                span: dendri_span::Span::default(),
+            }],
+            components: Vec::new(),
+            wires: Vec::new(),
+        };
+
+        let mut app = DendriEditorApp::with_preferences(Preferences::default(), None, false);
+        app.session.install_project(project);
+        app.sync_code();
+
+        // Root `main.py` has ZERO Foreign nodes -> projects cleanly to C++/ST/Rust even in strict mode!
+        app.code.toggle_foreign_preview(); // strict mode (false)
+        app.code.select_tab(Tab::Cpp);
+        assert!(
+            app.code.editor_text().contains("digitalWrite(led, HIGH);"),
+            "root main.py must not be poisoned by Foreign inside sibling driver.py: {:?}",
+            app.code.diagnostics
+        );
+
+        // Selecting `driver.py` in strict mode blocks with ERR_FOREIGN_EXPORT_BLOCKED
+        app.code.select_module(Some("driver".to_owned()));
+        assert!(app.code.editor_text().is_empty());
+        assert!(
+            app.code
+                .diagnostics
+                .iter()
+                .any(|d| d.to_ascii_lowercase().contains("foreign")),
+            "expected foreign export diagnostic, got: {:?}",
+            app.code.diagnostics
+        );
+
+        // Toggling Foreign preview back on shows demarcated NOT TRANSLATED output!
+        app.code.toggle_foreign_preview(); // preview mode (true)
+        app.code.prepare_visible();
+        assert!(
+            app.code.editor_text().contains("NOT TRANSLATED"),
+            "expected demarcated NOT TRANSLATED preview: {}",
+            app.code.editor_text()
+        );
     }
 }

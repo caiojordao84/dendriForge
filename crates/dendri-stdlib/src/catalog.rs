@@ -63,6 +63,8 @@ pub enum StdTypeRef {
     Code,
     /// Generic numeric parameter constrained by static typechecking (e.g., `ABS`, `MIN`, `MAX`).
     AnyNum,
+    /// Generic value parameter unified across arguments (e.g., IEC 61131-3 `SEL(G, IN0, IN1)`).
+    Any,
     /// Symbolic hardware pin reference (e.g., `DIGITAL_READ(pin)`).
     PinRef,
 }
@@ -285,6 +287,15 @@ static IEC_MATH_FNS: &[StdFnSig] = &[
             p("MX", ParamDir::In, StdTypeRef::AnyNum),
         ],
         return_type: StdTypeRef::AnyNum,
+    },
+    StdFnSig {
+        name: "SEL",
+        params: &[
+            p("G", ParamDir::In, StdTypeRef::Bool),
+            p("IN0", ParamDir::In, StdTypeRef::Any),
+            p("IN1", ParamDir::In, StdTypeRef::Any),
+        ],
+        return_type: StdTypeRef::Any,
     },
     StdFnSig {
         name: "CLAMP",
