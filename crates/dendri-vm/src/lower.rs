@@ -190,6 +190,10 @@ pub(crate) struct CompiledBoard {
     pub ordered_data: Vec<DataDecl>,
     pub pous: Vec<CompiledPou>,
     pub pou_by_name: BTreeMap<String, usize>,
+    /// Single-inheritance map `derived_fb -> base_fb` (`asl-oop@1`).
+    pub fb_extends: BTreeMap<String, String>,
+    /// Owning Function Block name for every compiled `PouKind::Method` (`pou_idx -> owner_fb`).
+    pub pou_owner_fb: BTreeMap<usize, String>,
     /// Function Block methods keyed by `(owner_fb_name, method_name)` (`asl-oop@1`).
     pub fb_methods: BTreeMap<(String, String), usize>,
     pub startup_pou: Option<usize>,
@@ -210,6 +214,7 @@ pub(crate) fn compile_board(board: &Board) -> Result<CompiledBoard, RuntimeError
     }
 
     let mut struct_defs = BTreeMap::new();
+    let mut fb_extends = BTreeMap::new();
     for td in board
         .program
         .types
@@ -222,6 +227,11 @@ pub(crate) fn compile_board(board: &Board) -> Result<CompiledBoard, RuntimeError
                 map.insert(f.name.clone(), f.ty.clone());
             }
             struct_defs.insert(name.clone(), map);
+        } else if let TypeDecl::Extends {
+            fb_name, base_fb, ..
+        } = td
+        {
+            fb_extends.insert(fb_name.clone(), base_fb.clone());
         }
     }
 
@@ -260,6 +270,7 @@ pub(crate) fn compile_board(board: &Board) -> Result<CompiledBoard, RuntimeError
 
     let mut compiled_pous = Vec::with_capacity(all_pous.len());
     let mut pou_by_name = BTreeMap::new();
+    let mut pou_owner_fb = BTreeMap::new();
     let mut fb_methods = BTreeMap::new();
     let mut startup_pou = None;
     let mut main_pou = None;
@@ -311,6 +322,7 @@ pub(crate) fn compile_board(board: &Board) -> Result<CompiledBoard, RuntimeError
                 pou_by_name.insert(pou.name.clone(), pou_idx);
             }
             PouKind::Method { owner_fb, .. } => {
+                pou_owner_fb.insert(pou_idx, owner_fb.clone());
                 fb_methods.insert((owner_fb.clone(), pou.name.clone()), pou_idx);
             }
         }
@@ -340,6 +352,39 @@ pub(crate) fn compile_board(board: &Board) -> Result<CompiledBoard, RuntimeError
         });
     }
 
+    // Propagate inherited fields and non-overridden methods along `fb_extends`
+    let derived_fbs: Vec<String> = fb_extends.keys().cloned().collect();
+    for fb_name in &derived_fbs {
+        let mut ancestors = Vec::new();
+        let mut visited = BTreeSet::new();
+        visited.insert(fb_name.clone());
+        let mut cur = fb_name.as_str();
+        while let Some(base) = fb_extends.get(cur) {
+            if !visited.insert(base.clone()) {
+                break;
+            }
+            ancestors.push(base.clone());
+            cur = base.as_str();
+        }
+        for ancestor in &ancestors {
+            if let Some(anc_fields) = user_fb_fields.get(ancestor).cloned()
+                && let Some(dst_fields) = user_fb_fields.get_mut(fb_name)
+            {
+                for (fname, fty) in anc_fields {
+                    dst_fields.entry(fname).or_insert(fty);
+                }
+            }
+            let anc_methods: Vec<(String, usize)> = fb_methods
+                .iter()
+                .filter(|((owner, _), _)| owner == ancestor)
+                .map(|((_, mname), &idx)| (mname.clone(), idx))
+                .collect();
+            for (mname, idx) in anc_methods {
+                fb_methods.entry((fb_name.clone(), mname)).or_insert(idx);
+            }
+        }
+    }
+
     // Sort HW interrupts deterministically by (priority ascending, pou_idx ascending)
     hw_ints.sort_by_key(|&(idx, _, _, prio)| (prio, idx));
 
@@ -351,6 +396,8 @@ pub(crate) fn compile_board(board: &Board) -> Result<CompiledBoard, RuntimeError
         ordered_data,
         pous: compiled_pous,
         pou_by_name,
+        fb_extends,
+        pou_owner_fb,
         fb_methods,
         startup_pou,
         main_pou,

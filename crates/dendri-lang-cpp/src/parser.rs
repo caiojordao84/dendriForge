@@ -6,12 +6,13 @@
 
 use crate::board_pins::{is_avr_register, is_vendor_intrinsic};
 use crate::cpp_ast::{
-    CompoundOp, CppEnumVariant, CppExpr, CppExprKind, CppFieldDecl, CppForInit, CppForStep,
-    CppParam, CppStmt, CppStmtKind, CppSwitchCase, CppTopItem, CppTypeSpec, CppUnit,
+    CompoundOp, CppClassField, CppClassMethod, CppEnumVariant, CppExpr, CppExprKind, CppFieldDecl,
+    CppForInit, CppForStep, CppParam, CppScopedCall, CppStmt, CppStmtKind, CppSwitchCase,
+    CppTopItem, CppTypeSpec, CppUnit,
 };
 use crate::lexer::{Token, TokenKind, lex_cpp};
 use crate::types::{builtin_fb_kind, is_cpp_primitive_type_keyword};
-use dendri_ast::{BinaryOp, ForeignFidelity, UnaryOp};
+use dendri_ast::{AccessModifier, BinaryOp, ForeignFidelity, UnaryOp};
 use dendri_frontend_core::pratt::{Associativity, InfixSpec, PrattDriver, PrefixSpec, parse_pratt};
 use dendri_span::{Diagnostic, ErrorCode, Span};
 use std::collections::BTreeSet;
@@ -203,13 +204,21 @@ impl<'a> Parser<'a> {
             return None;
         }
 
-        // 3. `class` / `template` / `namespace` / `using` / `typedef` / `extern` -> Decl::Foreign(F0)
-        if self.check_ident("class")
-            || self.check_ident("template")
-            || self.check_ident("namespace")
-            || self.check_ident("using")
-            || self.check_ident("typedef")
-            || self.check_ident("extern")
+        // 3. `namespace` / `using` (portable aliases & namespace blocks)
+        if self.check_ident("namespace") {
+            return Some(self.parse_namespace_top_item());
+        }
+        if self.check_ident("using") {
+            return Some(self.parse_using_top_item());
+        }
+
+        // 3b. `class` -> asl-oop@1 class parser (falls back to Decl::Foreign(F0) for unsupported C++)
+        if self.check_ident("class") {
+            return Some(self.parse_class_or_oop_struct_decl(false));
+        }
+
+        // 3c. `template` / `typedef` / `extern` -> Decl::Foreign(F0)
+        if self.check_ident("template") || self.check_ident("typedef") || self.check_ident("extern")
         {
             return Some(self.parse_foreign_top_decl());
         }
@@ -316,6 +325,87 @@ impl<'a> Parser<'a> {
         Some(expr)
     }
 
+    fn parse_namespace_top_item(&mut self) -> CppTopItem {
+        let saved_pos = self.pos;
+        let _ = self.bump(); // `namespace`
+        if let TokenKind::Ident(name) = self.peek().kind.clone() {
+            let _ = self.bump();
+            // `namespace c = config;` (or `namespace c = a::b;`)
+            if matches!(self.peek().kind, TokenKind::Assign) {
+                let _ = self.bump();
+                let mut target = String::new();
+                while let TokenKind::Ident(seg) = self.peek().kind.clone() {
+                    let _ = self.bump();
+                    if !target.is_empty() {
+                        target.push_str("::");
+                    }
+                    target.push_str(&seg);
+                    if !matches!(self.peek().kind, TokenKind::ColonColon) {
+                        break;
+                    }
+                    let _ = self.bump();
+                }
+                let _ = if matches!(self.peek().kind, TokenKind::Semi) {
+                    self.bump().span
+                } else {
+                    self.peek().span
+                };
+                if !target.is_empty() {
+                    return CppTopItem::NamespaceAlias {
+                        alias: name,
+                        target,
+                    };
+                }
+            } else if matches!(self.peek().kind, TokenKind::LBrace) {
+                let _ = self.bump(); // `{`
+                let mut items = Vec::new();
+                while !self.is_eof() && !matches!(self.peek().kind, TokenKind::RBrace) {
+                    let before = self.pos;
+                    if let Some(item) = self.parse_top_item() {
+                        items.push(item);
+                    }
+                    if self.pos == before && !self.is_eof() {
+                        let _ = self.bump();
+                    }
+                }
+                if matches!(self.peek().kind, TokenKind::RBrace) {
+                    let _ = self.bump();
+                }
+                return CppTopItem::NamespaceBlock { name, items };
+            }
+        }
+        self.pos = saved_pos;
+        self.parse_foreign_top_decl()
+    }
+
+    fn parse_using_top_item(&mut self) -> CppTopItem {
+        let saved_pos = self.pos;
+        let _ = self.bump(); // `using`
+        let is_ns = self.check_ident("namespace");
+        if is_ns {
+            let _ = self.bump();
+        }
+        // `using namespace foo;` or `using foo::bar;` (skip type alias `using T = ...;` -> Foreign)
+        let mut target = String::new();
+        while let TokenKind::Ident(seg) = self.peek().kind.clone() {
+            let _ = self.bump();
+            if !target.is_empty() {
+                target.push_str("::");
+            }
+            target.push_str(&seg);
+            if !matches!(self.peek().kind, TokenKind::ColonColon) {
+                break;
+            }
+            let _ = self.bump();
+        }
+        if !target.is_empty() && matches!(self.peek().kind, TokenKind::Semi) {
+            let _ = self.bump();
+            return CppTopItem::UsingDirective { target };
+        }
+        self.pos = saved_pos;
+        self.parse_foreign_top_decl()
+    }
+
     fn parse_foreign_top_decl(&mut self) -> CppTopItem {
         let start_pos = self.pos;
         let start_span = self.peek().span;
@@ -384,7 +474,7 @@ impl<'a> Parser<'a> {
 
         // Speculatively check if struct is flat (no inheritance `:`, no methods `(`, no `public:`/`private:`/`protected:`/`~`)
         if self.struct_has_oop_features() {
-            return self.parse_foreign_top_decl();
+            return self.parse_class_or_oop_struct_decl(true);
         }
 
         let _ = self.eat_ident("struct");
@@ -406,6 +496,15 @@ impl<'a> Parser<'a> {
                 self.errors.clear();
                 return self.parse_foreign_top_decl();
             };
+            let is_const_char_ptr = ty.is_pointer
+                && ty.is_const
+                && ty.words.len() == 1
+                && ty.words.first().map(String::as_str) == Some("char");
+            if ty.is_pointer && !is_const_char_ptr {
+                self.pos = saved_pos;
+                self.errors.clear();
+                return self.parse_foreign_top_decl();
+            }
             let Some((fname, fname_span)) = self.expect_ident("struct field") else {
                 self.pos = saved_pos;
                 return self.parse_foreign_top_decl();
@@ -442,6 +541,515 @@ impl<'a> Parser<'a> {
             fields,
             span: start_span.merge(semi_span),
         }
+    }
+
+    /// Parses an `asl-oop@1`-compatible C++ `class` or OOP `struct` (pure virtual interface or
+    /// Function Block class with fields, `static constexpr` constants, constructors, `operator()`,
+    /// single FB inheritance, and interface implementations). Rewinds cleanly to `Decl::Foreign(F0)`
+    /// for unsupported C++ features (templates, raw pointers, custom operators, non-trivial destructors).
+    fn parse_class_or_oop_struct_decl(&mut self, is_struct: bool) -> CppTopItem {
+        let saved_pos = self.pos;
+        let saved_errs = self.errors.len();
+        let start_span = self.peek().span;
+        let kw = if is_struct { "struct" } else { "class" };
+
+        let Some(_) = self.eat_ident(kw) else {
+            self.pos = saved_pos;
+            return self.parse_foreign_top_decl();
+        };
+        let TokenKind::Ident(name) = self.peek().kind.clone() else {
+            self.pos = saved_pos;
+            return self.parse_foreign_top_decl();
+        };
+        let _ = self.bump();
+
+        // Optional `final` class specifier
+        let _ = self.eat_ident("final");
+
+        // Optional base list: `: public Base1, public Base2`
+        let mut bases = Vec::new();
+        if matches!(self.peek().kind, TokenKind::Colon) {
+            let _ = self.bump();
+            loop {
+                let _ = self
+                    .eat_ident("public")
+                    .or_else(|| self.eat_ident("protected"))
+                    .or_else(|| self.eat_ident("private"));
+                let _ = self.eat_ident("virtual");
+                let TokenKind::Ident(mut base_name) = self.peek().kind.clone() else {
+                    self.pos = saved_pos;
+                    self.errors.truncate(saved_errs);
+                    return self.parse_foreign_top_decl();
+                };
+                let _ = self.bump();
+                while matches!(self.peek().kind, TokenKind::ColonColon) {
+                    let _ = self.bump();
+                    let TokenKind::Ident(seg) = self.peek().kind.clone() else {
+                        self.pos = saved_pos;
+                        self.errors.truncate(saved_errs);
+                        return self.parse_foreign_top_decl();
+                    };
+                    let _ = self.bump();
+                    base_name = seg;
+                }
+                // Template base `Base<T>` -> Foreign
+                if matches!(self.peek().kind, TokenKind::Lt) {
+                    self.pos = saved_pos;
+                    self.errors.truncate(saved_errs);
+                    return self.parse_foreign_top_decl();
+                }
+                bases.push(base_name);
+                if matches!(self.peek().kind, TokenKind::Comma) {
+                    let _ = self.bump();
+                } else {
+                    break;
+                }
+            }
+        }
+
+        // Forward declaration `class Foo;` or malformed -> Foreign
+        if !matches!(self.peek().kind, TokenKind::LBrace) {
+            self.pos = saved_pos;
+            self.errors.truncate(saved_errs);
+            return self.parse_foreign_top_decl();
+        }
+        let _ = self.bump(); // `{`
+
+        let had_type_name = self.known_type_names.contains(&name);
+        self.known_type_names.insert(name.clone());
+
+        let mut current_access = if is_struct {
+            AccessModifier::Public
+        } else {
+            AccessModifier::Private
+        };
+        let mut fields: Vec<CppClassField> = Vec::new();
+        let mut methods: Vec<CppClassMethod> = Vec::new();
+        let mut supported = true;
+
+        while !self.is_eof() && !matches!(self.peek().kind, TokenKind::RBrace) {
+            if matches!(self.peek().kind, TokenKind::Semi) {
+                let _ = self.bump();
+                continue;
+            }
+            // Access labels `public:`, `protected:`, `private:`
+            if matches!(self.peek_at(1).kind, TokenKind::Colon) {
+                if self.eat_ident("public").is_some() {
+                    let _ = self.bump();
+                    current_access = AccessModifier::Public;
+                    continue;
+                }
+                if self.eat_ident("protected").is_some() {
+                    let _ = self.bump();
+                    current_access = AccessModifier::Protected;
+                    continue;
+                }
+                if self.eat_ident("private").is_some() {
+                    let _ = self.bump();
+                    current_access = AccessModifier::Private;
+                    continue;
+                }
+            }
+
+            // Nested templates / friends / unions / nested types -> Foreign
+            if self.check_ident("template")
+                || self.check_ident("friend")
+                || self.check_ident("using")
+                || self.check_ident("typedef")
+                || self.check_ident("union")
+                || self.check_ident("struct")
+                || self.check_ident("class")
+                || self.check_ident("enum")
+            {
+                supported = false;
+                break;
+            }
+
+            let member_start = self.peek().span;
+            let mut is_const = false;
+            let mut is_constexpr = false;
+            loop {
+                if self.eat_ident("constexpr").is_some() {
+                    is_constexpr = true;
+                    is_const = true;
+                } else if self.eat_ident("const").is_some() {
+                    is_const = true;
+                } else if self.eat_ident("virtual").is_some()
+                    || self.eat_ident("static").is_some()
+                    || self.eat_ident("inline").is_some()
+                    || self.eat_ident("explicit").is_some()
+                    || self.eat_ident("volatile").is_some()
+                {
+                    // accepted qualifier
+                } else {
+                    break;
+                }
+            }
+
+            // Trivial destructor `[virtual] ~ClassName() = default;` or `~ClassName() {}`
+            if matches!(self.peek().kind, TokenKind::Tilde) {
+                let _ = self.bump();
+                if !self.check_ident(&name) {
+                    supported = false;
+                    break;
+                }
+                let _ = self.bump();
+                if !matches!(self.peek().kind, TokenKind::LParen) {
+                    supported = false;
+                    break;
+                }
+                let _ = self.bump();
+                if !matches!(self.peek().kind, TokenKind::RParen) {
+                    supported = false;
+                    break;
+                }
+                let _ = self.bump();
+                let _ = self.eat_ident("noexcept");
+                let _ = self.eat_ident("override");
+                if matches!(self.peek().kind, TokenKind::Assign) {
+                    let _ = self.bump();
+                    if self.eat_ident("default").is_some()
+                        && matches!(self.peek().kind, TokenKind::Semi)
+                    {
+                        let _ = self.bump();
+                        continue;
+                    }
+                    supported = false;
+                    break;
+                } else if matches!(self.peek().kind, TokenKind::LBrace)
+                    && matches!(self.peek_at(1).kind, TokenKind::RBrace)
+                {
+                    let _ = self.bump();
+                    let _ = self.bump();
+                    continue;
+                }
+                supported = false;
+                break;
+            }
+
+            // Constructor `ClassName(params) [: m1(e1), Base(args)] { body }`
+            if self.check_ident(&name) && matches!(self.peek_at(1).kind, TokenKind::LParen) {
+                let _ = self.bump(); // class name
+                let Some((params, _)) = self.parse_cpp_param_list() else {
+                    supported = false;
+                    break;
+                };
+                let mut ctor_inits = Vec::new();
+                if matches!(self.peek().kind, TokenKind::Colon) {
+                    let _ = self.bump();
+                    loop {
+                        let TokenKind::Ident(init_target) = self.peek().kind.clone() else {
+                            supported = false;
+                            break;
+                        };
+                        let init_sp = self.bump().span;
+                        let Ok((init_args, end_sp)) = parse_call_args(self) else {
+                            supported = false;
+                            break;
+                        };
+                        ctor_inits.push((init_target, init_args, init_sp.merge(end_sp)));
+                        if matches!(self.peek().kind, TokenKind::Comma) {
+                            let _ = self.bump();
+                        } else {
+                            break;
+                        }
+                    }
+                    if !supported {
+                        break;
+                    }
+                }
+                if matches!(self.peek().kind, TokenKind::Assign) {
+                    let _ = self.bump();
+                    if self.eat_ident("default").is_some()
+                        && matches!(self.peek().kind, TokenKind::Semi)
+                    {
+                        let _ = self.bump();
+                        continue;
+                    }
+                    supported = false;
+                    break;
+                }
+                let Some((body, body_span)) = self.parse_block_stmts("constructor body") else {
+                    supported = false;
+                    break;
+                };
+                methods.push(CppClassMethod {
+                    access: current_access,
+                    is_pure_virtual: false,
+                    is_constructor: true,
+                    is_call_operator: false,
+                    return_ty: CppTypeSpec {
+                        is_const: false,
+                        is_pointer: false,
+                        is_ref: false,
+                        words: vec!["void".to_owned()],
+                        span: member_start,
+                    },
+                    name: "init".to_owned(),
+                    params,
+                    ctor_inits,
+                    body,
+                    body_span,
+                    span: member_start.merge(body_span),
+                });
+                continue;
+            }
+
+            // Member field or method starting with type specifier
+            let Some(mut mty) = self.parse_type_spec() else {
+                supported = false;
+                break;
+            };
+            if is_const || is_constexpr {
+                mty.is_const = true;
+            }
+            // Reject raw pointers other than `const char*`
+            let is_const_char_ptr = mty.is_pointer
+                && mty.is_const
+                && mty.words.len() == 1
+                && mty.words.first().map(String::as_str) == Some("char");
+            if mty.is_pointer && !is_const_char_ptr {
+                supported = false;
+                break;
+            }
+
+            // Function-call operator `void operator()() { ... }` -> FB main body
+            if self.eat_ident("operator").is_some() {
+                if matches!(self.peek().kind, TokenKind::LParen)
+                    && matches!(self.peek_at(1).kind, TokenKind::RParen)
+                    && matches!(self.peek_at(2).kind, TokenKind::LParen)
+                    && matches!(self.peek_at(3).kind, TokenKind::RParen)
+                {
+                    let _ = self.bump();
+                    let _ = self.bump();
+                    let _ = self.bump();
+                    let _ = self.bump();
+                    let _ = self.eat_ident("const");
+                    let Some((body, body_span)) = self.parse_block_stmts("operator() body") else {
+                        supported = false;
+                        break;
+                    };
+                    methods.push(CppClassMethod {
+                        access: current_access,
+                        is_pure_virtual: false,
+                        is_constructor: false,
+                        is_call_operator: true,
+                        return_ty: mty,
+                        name: "operator()".to_owned(),
+                        params: Vec::new(),
+                        ctor_inits: Vec::new(),
+                        body,
+                        body_span,
+                        span: member_start.merge(body_span),
+                    });
+                    continue;
+                }
+                supported = false;
+                break;
+            }
+
+            let TokenKind::Ident(mname) = self.peek().kind.clone() else {
+                supported = false;
+                break;
+            };
+            let mname_span = self.bump().span;
+
+            // Method declaration / definition
+            if matches!(self.peek().kind, TokenKind::LParen) {
+                let Some((params, rparen)) = self.parse_cpp_param_list() else {
+                    supported = false;
+                    break;
+                };
+                // Reject raw non-`const char*` pointer parameters
+                if params.iter().any(|p| {
+                    p.ty.is_pointer
+                        && !(p.ty.is_const
+                            && p.ty.words.len() == 1
+                            && p.ty.words.first().map(String::as_str) == Some("char"))
+                }) {
+                    supported = false;
+                    break;
+                }
+                while self.eat_ident("const").is_some()
+                    || self.eat_ident("override").is_some()
+                    || self.eat_ident("final").is_some()
+                    || self.eat_ident("noexcept").is_some()
+                {}
+
+                // Pure virtual `= 0;`
+                if matches!(self.peek().kind, TokenKind::Assign) {
+                    let _ = self.bump();
+                    if matches!(self.peek().kind, TokenKind::IntLit { value: 0, .. }) {
+                        let _ = self.bump();
+                        if matches!(self.peek().kind, TokenKind::Semi) {
+                            let semi = self.bump().span;
+                            methods.push(CppClassMethod {
+                                access: current_access,
+                                is_pure_virtual: true,
+                                is_constructor: false,
+                                is_call_operator: false,
+                                return_ty: mty,
+                                name: mname,
+                                params,
+                                ctor_inits: Vec::new(),
+                                body: Vec::new(),
+                                body_span: member_start.merge(semi),
+                                span: member_start.merge(semi),
+                            });
+                            continue;
+                        }
+                    }
+                    supported = false;
+                    break;
+                }
+
+                // Inline method body `{ ... }`
+                if matches!(self.peek().kind, TokenKind::LBrace) {
+                    let Some((body, body_span)) = self.parse_block_stmts("method body") else {
+                        supported = false;
+                        break;
+                    };
+                    methods.push(CppClassMethod {
+                        access: current_access,
+                        is_pure_virtual: false,
+                        is_constructor: false,
+                        is_call_operator: false,
+                        return_ty: mty,
+                        name: mname,
+                        params,
+                        ctor_inits: Vec::new(),
+                        body,
+                        body_span,
+                        span: member_start.merge(body_span.merge(rparen)),
+                    });
+                    continue;
+                }
+
+                // Bodyless non-pure-virtual method declaration -> Foreign fallback
+                supported = false;
+                break;
+            }
+
+            // Member field declaration (`T x;`, `T x = init;`, `static constexpr T K = 10;`)
+            let array_len = if matches!(self.peek().kind, TokenKind::LBracket) {
+                let _ = self.bump();
+                let len_expr = self.parse_expr();
+                if matches!(self.peek().kind, TokenKind::RBracket) {
+                    let _ = self.bump();
+                } else {
+                    supported = false;
+                    break;
+                }
+                len_expr
+            } else {
+                None
+            };
+            let initial = if matches!(self.peek().kind, TokenKind::Assign) {
+                let _ = self.bump();
+                let Some(init_e) = self.parse_expr() else {
+                    supported = false;
+                    break;
+                };
+                Some(init_e)
+            } else {
+                None
+            };
+            if !matches!(self.peek().kind, TokenKind::Semi) {
+                supported = false;
+                break;
+            }
+            let semi = self.bump().span;
+            fields.push(CppClassField {
+                access: current_access,
+                is_const: is_const || is_constexpr || mty.is_const,
+                ty: mty,
+                name: mname,
+                array_len,
+                initial,
+                span: member_start.merge(semi.merge(mname_span)),
+            });
+        }
+
+        if !supported
+            || self.errors.len() > saved_errs
+            || !matches!(self.peek().kind, TokenKind::RBrace)
+        {
+            if !had_type_name {
+                self.known_type_names.remove(&name);
+            }
+            self.pos = saved_pos;
+            self.errors.truncate(saved_errs);
+            return self.parse_foreign_top_decl();
+        }
+        let rbrace = self.bump().span;
+        let end_span = if matches!(self.peek().kind, TokenKind::Semi) {
+            self.bump().span
+        } else {
+            rbrace
+        };
+
+        CppTopItem::Class {
+            name,
+            is_struct,
+            bases,
+            fields,
+            methods,
+            span: start_span.merge(end_span),
+        }
+    }
+
+    fn parse_cpp_param_list(&mut self) -> Option<(Vec<CppParam>, Span)> {
+        self.expect_lparen("parameter list")?;
+        let mut params = Vec::new();
+        if !matches!(self.peek().kind, TokenKind::RParen) {
+            let is_lone_void =
+                self.check_ident("void") && matches!(self.peek_at(1).kind, TokenKind::RParen);
+            if is_lone_void {
+                let _ = self.bump();
+            } else {
+                loop {
+                    let pstart = self.peek().span;
+                    let pty = self.parse_type_spec()?;
+                    let (pname, mut pend) = self.expect_ident("function parameter")?;
+                    let array_len = if matches!(self.peek().kind, TokenKind::LBracket) {
+                        let _ = self.bump();
+                        let len_e = if !matches!(self.peek().kind, TokenKind::RBracket) {
+                            self.parse_expr()
+                        } else {
+                            None
+                        };
+                        if matches!(self.peek().kind, TokenKind::RBracket) {
+                            pend = self.bump().span;
+                        }
+                        len_e
+                    } else {
+                        None
+                    };
+                    let default_value = if matches!(self.peek().kind, TokenKind::Assign) {
+                        let _ = self.bump();
+                        let def_e = self.parse_expr()?;
+                        pend = def_e.span;
+                        Some(def_e)
+                    } else {
+                        None
+                    };
+                    params.push(CppParam {
+                        ty: pty,
+                        name: pname,
+                        array_len,
+                        default_value,
+                        span: pstart.merge(pend),
+                    });
+                    if matches!(self.peek().kind, TokenKind::Comma) {
+                        let _ = self.bump();
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        let rparen = self.expect_rparen("parameter list")?;
+        Some((params, rparen))
     }
 
     /// Scans ahead over `struct Name ... { ... };` to detect inheritance, methods, constructors,
@@ -608,56 +1216,40 @@ impl<'a> Parser<'a> {
             return None;
         };
 
-        // Function definition or prototype: `<ty> <name> ( ... ) { ... }` or `;`
+        // Constructor-initialized global object (`LevelController ctrl(10, 5);`) vs function decl/def
         if matches!(self.peek().kind, TokenKind::LParen) {
-            let _ = self.bump();
-            let mut params = Vec::new();
-            if !matches!(self.peek().kind, TokenKind::RParen) {
-                // Handle C-style `(void)` parameter list
-                let is_lone_void =
-                    self.check_ident("void") && matches!(self.peek_at(1).kind, TokenKind::RParen);
-                if is_lone_void {
-                    let _ = self.bump();
-                } else {
-                    loop {
-                        let pstart = self.peek().span;
-                        let Some(pty) = self.parse_type_spec() else {
-                            break;
-                        };
-                        let Some((pname, pspan)) = self.expect_ident("function parameter") else {
-                            break;
-                        };
-                        let array_len = if matches!(self.peek().kind, TokenKind::LBracket) {
-                            let _ = self.bump();
-                            let len_e = if !matches!(self.peek().kind, TokenKind::RBracket) {
-                                self.parse_expr()
-                            } else {
-                                None
-                            };
-                            if matches!(self.peek().kind, TokenKind::RBracket) {
-                                let _ = self.bump();
-                            }
-                            len_e
-                        } else {
-                            None
-                        };
-                        params.push(CppParam {
-                            ty: pty,
-                            name: pname,
-                            array_len,
-                            span: pstart.merge(pspan),
-                        });
-                        if matches!(self.peek().kind, TokenKind::Comma) {
-                            let _ = self.bump();
-                        } else {
-                            break;
-                        }
-                    }
+            let is_known_class = !ty.is_pointer
+                && !ty.is_ref
+                && ty.words.len() == 1
+                && ty
+                    .words
+                    .first()
+                    .is_some_and(|w| self.known_type_names.contains(w));
+            if is_known_class {
+                let before_args = self.pos;
+                let before_errs = self.errors.len();
+                if let Ok((ctor_args, _)) = parse_call_args(self)
+                    && matches!(self.peek().kind, TokenKind::Semi)
+                {
+                    let semi = self.bump().span;
+                    return Some(CppTopItem::GlobalVar {
+                        is_const,
+                        is_constexpr,
+                        ty,
+                        name,
+                        array_len: None,
+                        initial: None,
+                        ctor_args: Some(ctor_args),
+                        span: start_span.merge(semi),
+                    });
                 }
+                self.pos = before_args;
+                self.errors.truncate(before_errs);
             }
-            let rparen = self
-                .expect_rparen("function parameter list")
-                .unwrap_or(name_span);
+
+            let (params, rparen) = self
+                .parse_cpp_param_list()
+                .unwrap_or_else(|| (Vec::new(), name_span));
 
             // Function forward prototype `;`
             if matches!(self.peek().kind, TokenKind::Semi) {
@@ -707,6 +1299,7 @@ impl<'a> Parser<'a> {
             name,
             array_len,
             initial,
+            ctor_args: None,
             span: start_span.merge(semi),
         })
     }
@@ -1095,6 +1688,12 @@ impl<'a> Parser<'a> {
         ) {
             return true;
         }
+        if matches!(
+            self.peek_at(1).kind,
+            TokenKind::ColonColon | TokenKind::LParen | TokenKind::Dot | TokenKind::Arrow
+        ) {
+            return false;
+        }
         if is_cpp_primitive_type_keyword(first)
             || builtin_fb_kind(first).is_some()
             || self.known_type_names.contains(first)
@@ -1170,12 +1769,21 @@ impl<'a> Parser<'a> {
             None
         };
 
-        let initial = if matches!(self.peek().kind, TokenKind::Assign) {
-            let _ = self.bump();
-            self.parse_expr()
-        } else {
-            None
-        };
+        let (initial, ctor_args) =
+            if array_len.is_none() && matches!(self.peek().kind, TokenKind::LParen) {
+                match parse_call_args(self) {
+                    Ok((args, _)) => (None, Some(args)),
+                    Err(d) => {
+                        self.errors.push(d);
+                        (None, None)
+                    }
+                }
+            } else if matches!(self.peek().kind, TokenKind::Assign) {
+                let _ = self.bump();
+                (self.parse_expr(), None)
+            } else {
+                (None, None)
+            };
         let semi = self
             .expect_semi("local variable declaration")
             .unwrap_or(name_span);
@@ -1189,6 +1797,7 @@ impl<'a> Parser<'a> {
                 name,
                 array_len,
                 initial,
+                ctor_args,
             },
             span: start_span.merge(semi),
         })
@@ -1801,6 +2410,18 @@ impl PrattDriver for Parser<'_> {
             });
         }
 
+        // `*this` -> `THIS` (idiomatic ASL self-reference)
+        if matches!(self.peek().kind, TokenKind::Star)
+            && matches!(&self.peek_at(1).kind, TokenKind::Ident(s) if s == "this")
+        {
+            let _ = self.bump();
+            let end = self.bump().span;
+            return Ok(CppExpr {
+                kind: CppExprKind::Ident("THIS".to_owned()),
+                span: start_span.merge(end),
+            });
+        }
+
         // Raw pointer deref `*p` or address-of `&x` -> Expr::Foreign(F0)
         if matches!(self.peek().kind, TokenKind::Star | TokenKind::Amp) {
             let _ = self.bump();
@@ -1981,7 +2602,7 @@ impl PrattDriver for Parser<'_> {
                         span: tok.span,
                     });
                 }
-                // Scoped identifier `Enum::Variant`
+                // Scoped identifier `Enum::Variant` or namespace-qualified `ns::SYM` / `ns::fn(...)`
                 if matches!(self.peek().kind, TokenKind::ColonColon) {
                     let _ = self.bump();
                     let member_tok = self.bump();
@@ -2131,6 +2752,47 @@ impl PrattDriver for Parser<'_> {
                     }
                 }
                 TokenKind::Arrow => {
+                    // `this->field` / `this->method(...)` -> native `THIS` access/call (`asl-oop@1`)
+                    if matches!(&expr.kind, CppExprKind::Ident(s) if s == "this" || s == "THIS") {
+                        let _ = self.bump();
+                        let field_tok = self.bump();
+                        let TokenKind::Ident(field) = &field_tok.kind else {
+                            let mut d = Diagnostic::new(
+                                ErrorCode::ErrTomlSyntax,
+                                "expected field or method name after `this->`",
+                            )
+                            .with_board_id(self.board_id);
+                            d.span = Some(field_tok.span);
+                            return Err(d);
+                        };
+                        let field_name = field.clone();
+                        let this_expr = CppExpr {
+                            kind: CppExprKind::Ident("THIS".to_owned()),
+                            span: expr.span,
+                        };
+                        if matches!(self.peek().kind, TokenKind::LParen) {
+                            let (args, rparen) = parse_call_args(self)?;
+                            let span = expr.span.merge(rparen);
+                            expr = CppExpr {
+                                kind: CppExprKind::MethodCall {
+                                    receiver: Box::new(this_expr),
+                                    method: field_name,
+                                    args,
+                                },
+                                span,
+                            };
+                        } else {
+                            let span = expr.span.merge(field_tok.span);
+                            expr = CppExpr {
+                                kind: CppExprKind::Field {
+                                    base: Box::new(this_expr),
+                                    field: field_name,
+                                },
+                                span,
+                            };
+                        }
+                        continue;
+                    }
                     // Pointer arrow `p->field` / `p->method(...)` -> Expr::Foreign(F0)
                     let _ = self.bump();
                     let member_tok = self.bump();
@@ -2160,14 +2822,46 @@ impl PrattDriver for Parser<'_> {
                         };
                         continue;
                     }
-                    let CppExprKind::Ident(callee) = expr.kind else {
-                        let mut d = Diagnostic::new(
-                            ErrorCode::ErrTomlSyntax,
-                            "cannot invoke non-function expression",
-                        )
-                        .with_board_id(self.board_id);
-                        d.span = Some(self.peek().span);
-                        return Err(d);
+                    if let CppExprKind::ScopedIdent { scope, member } = expr.kind {
+                        let (args, rparen) = parse_call_args(self)?;
+                        let span = expr.span.merge(rparen);
+                        expr = CppExpr {
+                            kind: CppExprKind::ScopedCall(Box::new(CppScopedCall {
+                                scope,
+                                member,
+                                args,
+                            })),
+                            span,
+                        };
+                        continue;
+                    }
+                    let callee = match expr.kind {
+                        CppExprKind::Ident(c) => c,
+                        CppExprKind::BoolLit(_)
+                        | CppExprKind::IntLit { .. }
+                        | CppExprKind::FloatLit { .. }
+                        | CppExprKind::CharLit(_)
+                        | CppExprKind::StringLit(_)
+                        | CppExprKind::ScopedIdent { .. }
+                        | CppExprKind::Index { .. }
+                        | CppExprKind::Field { .. }
+                        | CppExprKind::Call { .. }
+                        | CppExprKind::ScopedCall(_)
+                        | CppExprKind::MethodCall { .. }
+                        | CppExprKind::DesignatedCall { .. }
+                        | CppExprKind::Unary { .. }
+                        | CppExprKind::Binary { .. }
+                        | CppExprKind::Ternary { .. }
+                        | CppExprKind::Cast { .. }
+                        | CppExprKind::Foreign { .. } => {
+                            let mut d = Diagnostic::new(
+                                ErrorCode::ErrTomlSyntax,
+                                "cannot invoke non-function expression",
+                            )
+                            .with_board_id(self.board_id);
+                            d.span = Some(self.peek().span);
+                            return Err(d);
+                        }
                     };
                     // Designated FB call `fb({.IN = a, .PT = b})`
                     if matches!(self.peek_at(1).kind, TokenKind::LBrace)

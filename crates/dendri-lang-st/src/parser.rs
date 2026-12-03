@@ -294,19 +294,22 @@ impl<'a> Parser<'a> {
                     }
                 }
             } else if matches!(kind, TokenKind::FunctionBlock) {
-                match self.parse_function_block_or_foreign() {
-                    Ok(FbOrForeign::FbWithOop {
+                match self.parse_function_block() {
+                    Ok(FbWithOop {
                         fb,
+                        extends,
                         implements,
                         methods,
                     }) => {
+                        if let Some(ext) = extends {
+                            program.types.push(*ext);
+                        }
                         if let Some(imp) = implements {
                             program.types.push(*imp);
                         }
                         program.pous.push(*fb);
                         program.pous.extend(methods);
                     }
-                    Ok(FbOrForeign::Foreign(td)) => program.types.push(td),
                     Err(d) => {
                         self.diagnostics.push(d);
                         self.recover_to_top_level();
@@ -444,20 +447,20 @@ impl<'a> Parser<'a> {
             } else if matches!(kind, TokenKind::Function) {
                 pous.push(self.parse_function_pou()?);
             } else if matches!(kind, TokenKind::FunctionBlock) {
-                match self.parse_function_block_or_foreign()? {
-                    FbOrForeign::FbWithOop {
-                        fb,
-                        implements,
-                        methods,
-                    } => {
-                        if let Some(imp) = implements {
-                            types.push(*imp);
-                        }
-                        pous.push(*fb);
-                        pous.extend(methods);
-                    }
-                    FbOrForeign::Foreign(td) => types.push(td),
+                let FbWithOop {
+                    fb,
+                    extends,
+                    implements,
+                    methods,
+                } = self.parse_function_block()?;
+                if let Some(ext) = extends {
+                    types.push(*ext);
                 }
+                if let Some(imp) = implements {
+                    types.push(*imp);
+                }
+                pous.push(*fb);
+                pous.extend(methods);
             } else if matches!(kind, TokenKind::Interface) {
                 types.push(self.parse_interface_decl()?);
             } else if let TokenKind::VendorPragma(text) = kind {
@@ -1341,22 +1344,28 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_function_block_or_foreign(&mut self) -> Result<FbOrForeign, Diagnostic> {
+    fn parse_function_block(&mut self) -> Result<FbWithOop, Diagnostic> {
         let first_idx = self.pos;
         let start_tok = self.peek().clone();
-        // Single-inheritance `FUNCTION_BLOCK Foo EXTENDS Bar` is outside `asl-oop@1`
-        // (methods & interfaces) and remains preserved verbatim as `Foreign(F0)`.
-        if self.fb_has_extends_clause(first_idx) {
-            let td = self.parse_foreign_block_decl(
-                TokenKind::FunctionBlock,
-                TokenKind::EndFunctionBlock,
-                "FUNCTION_BLOCK",
-            )?;
-            return Ok(FbOrForeign::Foreign(td));
-        }
 
         let _ = self.bump(); // FUNCTION_BLOCK
         let (name, _) = self.expect_ident("function block")?;
+
+        let extends = if matches!(self.peek_kind(), TokenKind::Extends) {
+            let ext_first = self.pos;
+            let _ = self.bump();
+            let (base_fb, _) = self.expect_ident("extended function block")?;
+            let ext_id = self.alloc_id();
+            let ext_span = self.record_anchor(&ext_id, ext_first, self.last_tok_idx(), false);
+            Some(TypeDecl::Extends {
+                id: ext_id,
+                fb_name: name.clone(),
+                base_fb,
+                span: ext_span,
+            })
+        } else {
+            None
+        };
 
         let implements = if matches!(self.peek_kind(), TokenKind::Implements) {
             let imp_first = self.pos;
@@ -1404,7 +1413,7 @@ impl<'a> Parser<'a> {
         let _ = self.bump();
         let span = self.record_anchor(&id, first_idx, self.last_tok_idx(), true);
 
-        Ok(FbOrForeign::FbWithOop {
+        Ok(FbWithOop {
             fb: Box::new(Pou {
                 id,
                 name,
@@ -1415,19 +1424,10 @@ impl<'a> Parser<'a> {
                 body: PouBody::Statements(stmts),
                 span,
             }),
+            extends: extends.map(Box::new),
             implements: implements.map(Box::new),
             methods,
         })
-    }
-
-    fn fb_has_extends_clause(&self, start_idx: usize) -> bool {
-        // Check header token right after `FUNCTION_BLOCK <Name>`
-        matches!(
-            self.tokens
-                .get(start_idx.saturating_add(2))
-                .map(|t| &t.kind),
-            Some(TokenKind::Extends)
-        )
     }
 
     fn parse_foreign_block_decl(
@@ -1559,16 +1559,20 @@ impl<'a> Parser<'a> {
             }
             let _ = self.bump();
             let ty = self.parse_type_spec()?;
-            // Optional default initializer on IEC parameter (accepted on parse)
-            if matches!(self.peek_kind(), TokenKind::ColonEq) {
+            // Optional default initializer on IEC parameter (`x : DINT := 10;`)
+            let default_value = if matches!(self.peek_kind(), TokenKind::ColonEq) {
                 let _ = self.bump();
-                let _ = self.parse_expr()?;
-            }
+                let def_expr = self.parse_expr()?;
+                extract_st_default_literal(&def_expr)
+            } else {
+                None
+            };
             let _ = self.expect_semicolon()?;
             out.push(ParamDecl {
                 name,
                 direction,
                 ty,
+                default_value,
             });
         }
         if !matches!(self.peek_kind(), TokenKind::EndVar) {
@@ -2058,9 +2062,28 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_lvalue(&mut self) -> Result<LValue, Diagnostic> {
-        let (name, span) = self.expect_ident("lvalue")?;
+        let (raw_name, span) = self.expect_ident("lvalue")?;
+        let name = if raw_name.eq_ignore_ascii_case("THIS") {
+            "THIS".to_owned()
+        } else if raw_name.eq_ignore_ascii_case("SUPER") {
+            "SUPER".to_owned()
+        } else {
+            raw_name
+        };
         let mut lv = LValue::Var { name, span };
         loop {
+            if matches!(self.peek_kind(), TokenKind::Caret)
+                && matches!(
+                    &lv,
+                    LValue::Var { name, .. } if name == "THIS" || name == "SUPER"
+                )
+                && matches!(
+                    self.tokens.get(self.pos.saturating_add(1)).map(|t| &t.kind),
+                    Some(TokenKind::Dot)
+                )
+            {
+                let _ = self.bump(); // consume `^` in `THIS^.` / `SUPER^.`
+            }
             if matches!(self.peek_kind(), TokenKind::LBracket) {
                 let _ = self.bump();
                 let index = self.parse_expr()?;
@@ -2488,13 +2511,11 @@ enum VarItem {
     Data(DataDecl),
 }
 
-enum FbOrForeign {
-    FbWithOop {
-        fb: Box<Pou>,
-        implements: Option<Box<TypeDecl>>,
-        methods: Vec<Pou>,
-    },
-    Foreign(TypeDecl),
+struct FbWithOop {
+    fb: Box<Pou>,
+    extends: Option<Box<TypeDecl>>,
+    implements: Option<Box<TypeDecl>>,
+    methods: Vec<Pou>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2788,6 +2809,25 @@ impl PrattDriver for StPrattDriver<'_, '_> {
                     );
                 }
             } else if matches!(self.parser.peek_kind(), TokenKind::Caret) {
+                if let ExprKind::Ident(ref ident) = expr.kind
+                    && (ident.eq_ignore_ascii_case("THIS") || ident.eq_ignore_ascii_case("SUPER"))
+                    && matches!(
+                        self.parser
+                            .tokens
+                            .get(self.parser.pos.saturating_add(1))
+                            .map(|t| &t.kind),
+                        Some(TokenKind::Dot)
+                    )
+                {
+                    let _ = self.parser.bump(); // consume `^` in `THIS^.` / `SUPER^.`
+                    let canonical = if ident.eq_ignore_ascii_case("THIS") {
+                        "THIS".to_owned()
+                    } else {
+                        "SUPER".to_owned()
+                    };
+                    expr.kind = ExprKind::Ident(canonical);
+                    continue;
+                }
                 // Pointer dereference (`ptr^`) preserves verbatim as `Expr::Foreign(F0)`
                 let end = self.parser.bump().span;
                 let span = expr.span.merge(end);
@@ -3072,11 +3112,22 @@ fn resolve_program_ast(program: &mut BoardProgram, ctx: &BoardContext) {
         }
     }
 
+    // Collect declared namespace prefixes (`NAMESPACE config`, `NAMESPACE control.pump`) so
+    // namespace-qualified references (`config.MIN_LEVEL`, `pump.Calc(x)`) lower to canonical ASL symbols.
+    let mut ns_names: BTreeSet<String> = BTreeSet::new();
+    for m in &program.modules {
+        ns_names.insert(m.name.to_ascii_uppercase());
+        if let Some(leaf) = m.name.rsplit('.').next() {
+            ns_names.insert(leaf.to_ascii_uppercase());
+        }
+    }
+
     // Collect FB IN parameter lists for positional -> named mapping
     let fb_in_params = collect_fb_input_names(program, ctx);
 
     // 3. Rewrite statements & expressions in all POUs (and module POUs)
     for pou in &mut program.pous {
+        strip_namespace_qualifiers_in_pou(pou, &ns_names, &global_var_types);
         resolve_pou_body(
             pou,
             &global_var_types,
@@ -3087,6 +3138,7 @@ fn resolve_program_ast(program: &mut BoardProgram, ctx: &BoardContext) {
     }
     for m in &mut program.modules {
         for pou in &mut m.pous {
+            strip_namespace_qualifiers_in_pou(pou, &ns_names, &global_var_types);
             resolve_pou_body(
                 pou,
                 &global_var_types,
@@ -3095,6 +3147,164 @@ fn resolve_program_ast(program: &mut BoardProgram, ctx: &BoardContext) {
                 &analog_in_tags,
             );
         }
+    }
+}
+
+fn strip_namespace_qualifiers_in_pou(
+    pou: &mut Pou,
+    ns_names: &BTreeSet<String>,
+    global_var_types: &BTreeMap<String, TypeRef>,
+) {
+    if ns_names.is_empty() {
+        return;
+    }
+    let mut shadowed: BTreeSet<String> = global_var_types.keys().cloned().collect();
+    for p in &pou.params {
+        shadowed.insert(p.name.to_ascii_uppercase());
+    }
+    for l in &pou.locals {
+        shadowed.insert(l.name.to_ascii_uppercase());
+    }
+    if let PouBody::Statements(stmts) = &mut pou.body {
+        strip_ns_in_stmts(stmts, ns_names, &shadowed);
+    }
+}
+
+fn strip_ns_in_stmts(stmts: &mut [Stmt], ns_names: &BTreeSet<String>, shadowed: &BTreeSet<String>) {
+    for stmt in stmts {
+        match &mut stmt.kind {
+            StmtKind::Assign { value, .. } => strip_ns_in_expr(value, ns_names, shadowed),
+            StmtKind::Call { args, .. } => {
+                for a in args {
+                    strip_ns_in_expr(&mut a.value, ns_names, shadowed);
+                }
+            }
+            StmtKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } => {
+                for a in args.iter_mut() {
+                    strip_ns_in_expr(&mut a.value, ns_names, shadowed);
+                }
+                if let LValue::Var { name, .. } = receiver {
+                    let key = name.to_ascii_uppercase();
+                    if ns_names.contains(&key) && !shadowed.contains(&key) {
+                        let callee = method.clone();
+                        let taken_args = std::mem::take(args);
+                        stmt.kind = StmtKind::Call {
+                            callee,
+                            args: taken_args,
+                        };
+                    }
+                }
+            }
+            StmtKind::FbInvoke { inputs, .. } => {
+                for (_, e) in inputs {
+                    strip_ns_in_expr(e, ns_names, shadowed);
+                }
+            }
+            StmtKind::If {
+                condition,
+                then_body,
+                elif_arms,
+                else_body,
+            } => {
+                strip_ns_in_expr(condition, ns_names, shadowed);
+                strip_ns_in_stmts(then_body, ns_names, shadowed);
+                for arm in elif_arms {
+                    strip_ns_in_expr(&mut arm.condition, ns_names, shadowed);
+                    strip_ns_in_stmts(&mut arm.body, ns_names, shadowed);
+                }
+                strip_ns_in_stmts(else_body, ns_names, shadowed);
+            }
+            StmtKind::Switch {
+                scrutinee,
+                cases,
+                default,
+            } => {
+                strip_ns_in_expr(scrutinee, ns_names, shadowed);
+                for c in cases {
+                    strip_ns_in_stmts(&mut c.body, ns_names, shadowed);
+                }
+                if let Some(d) = default {
+                    strip_ns_in_stmts(d, ns_names, shadowed);
+                }
+            }
+            StmtKind::While { condition, body } => {
+                strip_ns_in_expr(condition, ns_names, shadowed);
+                strip_ns_in_stmts(body, ns_names, shadowed);
+            }
+            StmtKind::For {
+                from,
+                to,
+                step,
+                body,
+                ..
+            } => {
+                strip_ns_in_expr(from, ns_names, shadowed);
+                strip_ns_in_expr(to, ns_names, shadowed);
+                strip_ns_in_expr(step, ns_names, shadowed);
+                strip_ns_in_stmts(body, ns_names, shadowed);
+            }
+            StmtKind::Return { value: Some(v) } => strip_ns_in_expr(v, ns_names, shadowed),
+            StmtKind::Wait { duration } => strip_ns_in_expr(duration, ns_names, shadowed),
+            StmtKind::Return { value: None }
+            | StmtKind::Break
+            | StmtKind::Continue
+            | StmtKind::Foreign { .. } => {}
+        }
+    }
+}
+
+fn strip_ns_in_expr(expr: &mut Expr, ns_names: &BTreeSet<String>, shadowed: &BTreeSet<String>) {
+    match &mut expr.kind {
+        ExprKind::Field { base, field } => {
+            strip_ns_in_expr(base, ns_names, shadowed);
+            if let ExprKind::Ident(bname) = &base.kind {
+                let key = bname.to_ascii_uppercase();
+                if ns_names.contains(&key) && !shadowed.contains(&key) {
+                    let sym = field.clone();
+                    expr.kind = ExprKind::Ident(sym);
+                }
+            }
+        }
+        ExprKind::MethodCall {
+            receiver,
+            method,
+            args,
+        } => {
+            strip_ns_in_expr(receiver, ns_names, shadowed);
+            for a in args.iter_mut() {
+                strip_ns_in_expr(&mut a.value, ns_names, shadowed);
+            }
+            if let ExprKind::Ident(rname) = &receiver.kind {
+                let key = rname.to_ascii_uppercase();
+                if ns_names.contains(&key) && !shadowed.contains(&key) {
+                    let callee = method.clone();
+                    let taken_args = std::mem::take(args);
+                    expr.kind = ExprKind::Call {
+                        callee,
+                        args: taken_args,
+                    };
+                }
+            }
+        }
+        ExprKind::Index { base, index } => {
+            strip_ns_in_expr(base, ns_names, shadowed);
+            strip_ns_in_expr(index, ns_names, shadowed);
+        }
+        ExprKind::Call { args, .. } => {
+            for a in args {
+                strip_ns_in_expr(&mut a.value, ns_names, shadowed);
+            }
+        }
+        ExprKind::Unary { operand, .. } => strip_ns_in_expr(operand, ns_names, shadowed),
+        ExprKind::Binary { left, right, .. } => {
+            strip_ns_in_expr(left, ns_names, shadowed);
+            strip_ns_in_expr(right, ns_names, shadowed);
+        }
+        ExprKind::Literal(_) | ExprKind::Ident(_) | ExprKind::Foreign { .. } => {}
     }
 }
 
@@ -3130,7 +3340,10 @@ fn rewrite_types_in_program(program: &mut BoardProgram, fb_names: &BTreeMap<Stri
                     rewrite_type_ref(&mut sig.return_type, fb_names);
                 }
             }
-            TypeDecl::Enum { .. } | TypeDecl::Implements { .. } | TypeDecl::Foreign { .. } => {}
+            TypeDecl::Enum { .. }
+            | TypeDecl::Extends { .. }
+            | TypeDecl::Implements { .. }
+            | TypeDecl::Foreign { .. } => {}
         }
     }
     for d in &mut program.data {
@@ -3166,7 +3379,10 @@ fn rewrite_types_in_program(program: &mut BoardProgram, fb_names: &BTreeMap<Stri
                         rewrite_type_ref(&mut sig.return_type, fb_names);
                     }
                 }
-                TypeDecl::Enum { .. } | TypeDecl::Implements { .. } | TypeDecl::Foreign { .. } => {}
+                TypeDecl::Enum { .. }
+                | TypeDecl::Extends { .. }
+                | TypeDecl::Implements { .. }
+                | TypeDecl::Foreign { .. } => {}
             }
         }
         for d in &mut m.data {
@@ -3913,7 +4129,7 @@ where
                     global_names.insert(v.name.to_ascii_uppercase());
                 }
             }
-            TypeDecl::Implements { .. } => {}
+            TypeDecl::Extends { .. } | TypeDecl::Implements { .. } => {}
             TypeDecl::Foreign { name, .. } => {
                 if let Some(n) = name {
                     global_names.insert(n.to_ascii_uppercase());
@@ -4566,6 +4782,43 @@ fn scan_hw_rw_expr(expr: &Expr, read_pins: &mut BTreeSet<String>) {
             }
         }
         ExprKind::Literal(_) | ExprKind::Foreign { .. } => {}
+    }
+}
+
+fn extract_st_default_literal(expr: &Expr) -> Option<String> {
+    match &expr.kind {
+        ExprKind::Literal(lit) => ParamDecl::format_default_literal(lit),
+        ExprKind::Unary {
+            op: UnaryOp::Neg,
+            operand,
+        } => match &operand.kind {
+            ExprKind::Literal(Literal::Int(n)) => {
+                ParamDecl::format_default_literal(&Literal::Int(n.saturating_neg()))
+            }
+            ExprKind::Literal(Literal::Float(f)) => {
+                ParamDecl::format_default_literal(&Literal::Float(-f))
+            }
+            ExprKind::Literal(Literal::Bool(_) | Literal::TimeUs(_) | Literal::String(_))
+            | ExprKind::Ident(_)
+            | ExprKind::Index { .. }
+            | ExprKind::Field { .. }
+            | ExprKind::Call { .. }
+            | ExprKind::MethodCall { .. }
+            | ExprKind::Unary { .. }
+            | ExprKind::Binary { .. }
+            | ExprKind::Foreign { .. } => None,
+        },
+        ExprKind::Ident(_)
+        | ExprKind::Index { .. }
+        | ExprKind::Field { .. }
+        | ExprKind::Call { .. }
+        | ExprKind::MethodCall { .. }
+        | ExprKind::Unary {
+            op: UnaryOp::Pos | UnaryOp::Not | UnaryOp::BitNot,
+            ..
+        }
+        | ExprKind::Binary { .. }
+        | ExprKind::Foreign { .. } => None,
     }
 }
 

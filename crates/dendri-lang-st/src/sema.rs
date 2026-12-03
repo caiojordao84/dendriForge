@@ -34,6 +34,8 @@ pub(crate) fn validate_parsed_st(
         enum_variants: BTreeMap::new(),
         foreign_types: BTreeSet::new(),
         interfaces: BTreeMap::new(),
+        fb_extends: BTreeMap::new(),
+        fb_canonical_names: BTreeMap::new(),
         fb_implements: BTreeMap::new(),
         user_fbs: BTreeMap::new(),
         user_fb_all_fields: BTreeMap::new(),
@@ -111,6 +113,8 @@ struct StChecker<'a> {
     enum_variants: BTreeMap<String, BTreeSet<String>>,
     foreign_types: BTreeSet<String>,
     interfaces: BTreeMap<String, StInterfaceDef>,
+    fb_extends: BTreeMap<String, String>,
+    fb_canonical_names: BTreeMap<String, String>,
     fb_implements: BTreeMap<String, Vec<String>>,
     user_fbs: BTreeMap<String, BTreeMap<String, TypeRef>>,
     user_fb_all_fields: BTreeMap<String, BTreeMap<String, TypeRef>>,
@@ -210,6 +214,7 @@ impl<'a> StChecker<'a> {
 
         // 3. Collect types (structs, enums, interfaces, implements, Decl::Foreign)
         let mut seen_types = BTreeSet::new();
+        let mut pending_extends: Vec<(String, String, Span)> = Vec::new();
         let mut pending_implements: Vec<(String, Vec<String>, Span)> = Vec::new();
         let all_types = program
             .types
@@ -328,6 +333,18 @@ impl<'a> StChecker<'a> {
                             span: *span,
                         },
                     );
+                }
+                TypeDecl::Extends {
+                    fb_name,
+                    base_fb,
+                    span,
+                    ..
+                } => {
+                    pending_extends.push((
+                        fb_name.to_ascii_uppercase(),
+                        base_fb.to_ascii_uppercase(),
+                        *span,
+                    ));
                 }
                 TypeDecl::Implements {
                     fb_name,
@@ -463,8 +480,14 @@ impl<'a> StChecker<'a> {
                     }
                     let mut fb_all_fields = fb_fields.clone();
                     for l in &pou.locals {
-                        fb_all_fields.insert(l.name.to_ascii_uppercase(), l.ty.clone());
+                        let lkey = l.name.to_ascii_uppercase();
+                        fb_all_fields.insert(lkey.clone(), l.ty.clone());
+                        if l.scope != StorageScope::Temp && !l.name.starts_with('_') {
+                            fb_fields.insert(lkey, l.ty.clone());
+                        }
                     }
+                    self.fb_canonical_names
+                        .insert(key.clone(), pou.name.clone());
                     self.user_fbs.insert(key.clone(), fb_fields);
                     self.user_fb_all_fields.insert(key, fb_all_fields);
                 }
@@ -487,8 +510,8 @@ impl<'a> StChecker<'a> {
             }
         }
 
-        // 5b. Validate interface extends, signature types, and `IMPLEMENTS` conformance
-        self.validate_oop_contracts(&pending_implements);
+        // 5b. Validate interface extends, FB extends, signature types, and `IMPLEMENTS` conformance
+        self.validate_oop_contracts(&pending_extends, &pending_implements);
 
         // 6. Validate struct field types & global data initializers
         for td in program
@@ -646,7 +669,11 @@ impl<'a> StChecker<'a> {
         }
     }
 
-    fn validate_oop_contracts(&mut self, pending_implements: &[(String, Vec<String>, Span)]) {
+    fn validate_oop_contracts(
+        &mut self,
+        pending_extends: &[(String, String, Span)],
+        pending_implements: &[(String, Vec<String>, Span)],
+    ) {
         let ifaces: Vec<(String, StInterfaceDef)> = self
             .interfaces
             .iter()
@@ -667,6 +694,95 @@ impl<'a> StChecker<'a> {
                     self.check_type_ref(&p.ty, def.span);
                 }
                 self.check_type_ref(&sig.return_type, def.span);
+            }
+        }
+
+        // Validate `EXTENDS` clauses (single inheritance, acyclicity) and propagate inherited fields/methods
+        for (fb_key, base_key, span) in pending_extends {
+            if !self.user_fbs.contains_key(fb_key) {
+                self.push_diag(
+                    ErrorCode::ErrUnknownType,
+                    *span,
+                    format!("`EXTENDS` references unknown Function Block `{fb_key}`"),
+                );
+                continue;
+            }
+            if !self.user_fbs.contains_key(base_key) {
+                self.push_diag(
+                    ErrorCode::ErrUnknownType,
+                    *span,
+                    format!(
+                        "Function Block `{fb_key}` extends unknown Function Block `{base_key}`"
+                    ),
+                );
+                continue;
+            }
+            if self
+                .fb_extends
+                .insert(fb_key.clone(), base_key.clone())
+                .is_some()
+            {
+                self.push_diag(
+                    ErrorCode::ErrDuplicateDecl,
+                    *span,
+                    format!("Function Block `{fb_key}` declares multiple `EXTENDS` base classes"),
+                );
+            }
+        }
+        for (fb_key, _, span) in pending_extends {
+            let mut visiting = BTreeSet::new();
+            let mut cur = fb_key.as_str();
+            while let Some(next) = self.fb_extends.get(cur) {
+                if !visiting.insert(cur) || next == fb_key {
+                    self.push_diag(
+                        ErrorCode::ErrImportCycle,
+                        *span,
+                        format!("cyclic Function Block inheritance involving `{fb_key}`"),
+                    );
+                    break;
+                }
+                cur = next.as_str();
+            }
+        }
+        let derived_keys: Vec<String> = self.fb_extends.keys().cloned().collect();
+        for fb_key in &derived_keys {
+            let mut ancestors = Vec::new();
+            let mut visited = BTreeSet::new();
+            visited.insert(fb_key.clone());
+            let mut cur = fb_key.as_str();
+            while let Some(base) = self.fb_extends.get(cur) {
+                if !visited.insert(base.clone()) {
+                    break;
+                }
+                ancestors.push(base.clone());
+                cur = base.as_str();
+            }
+            for ancestor in &ancestors {
+                if let Some(anc_pub) = self.user_fbs.get(ancestor).cloned()
+                    && let Some(dst_pub) = self.user_fbs.get_mut(fb_key)
+                {
+                    for (fname, fty) in anc_pub {
+                        dst_pub.entry(fname).or_insert(fty);
+                    }
+                }
+                if let Some(anc_all) = self.user_fb_all_fields.get(ancestor).cloned()
+                    && let Some(dst_all) = self.user_fb_all_fields.get_mut(fb_key)
+                {
+                    for (fname, fty) in anc_all {
+                        dst_all.entry(fname).or_insert(fty);
+                    }
+                }
+                let anc_methods: Vec<(String, StMethodDef)> = self
+                    .fb_methods
+                    .iter()
+                    .filter(|((owner, _), _)| owner == ancestor)
+                    .map(|((_, mname), mdef)| (mname.clone(), mdef.clone()))
+                    .collect();
+                for (mname, mdef) in anc_methods {
+                    self.fb_methods
+                        .entry((fb_key.clone(), mname))
+                        .or_insert(mdef);
+                }
             }
         }
         for (fb_key, iface_keys, span) in pending_implements {
@@ -794,8 +910,58 @@ impl<'a> StChecker<'a> {
             .any(|b| self.interface_extends_rec(b, target, visited))
     }
 
+    fn fb_extends_base(&self, derived_key: &str, target_base_key: &str) -> bool {
+        let mut visited = BTreeSet::new();
+        let mut cur = derived_key;
+        while let Some(base) = self.fb_extends.get(cur) {
+            if base == target_base_key {
+                return true;
+            }
+            if !visited.insert(base.as_str()) {
+                break;
+            }
+            cur = base.as_str();
+        }
+        false
+    }
+
+    fn fb_implements_interface(&self, fb_key: &str, target_iface_key: &str) -> bool {
+        let mut visited = BTreeSet::new();
+        let mut cur = Some(fb_key);
+        while let Some(cls) = cur {
+            if !visited.insert(cls) {
+                break;
+            }
+            if self.fb_implements.get(cls).is_some_and(|list| {
+                list.iter()
+                    .any(|d| self.interface_extends(d, target_iface_key))
+            }) {
+                return true;
+            }
+            cur = self.fb_extends.get(cls).map(String::as_str);
+        }
+        false
+    }
+
     fn types_compat(&self, expected: &TypeRef, actual: &TypeRef) -> bool {
         if types_compatible(expected, actual) {
+            return true;
+        }
+        if let (
+            TypeRef::Fb {
+                fb_kind: FbKind::User { fb_name: base_fb },
+            },
+            TypeRef::Fb {
+                fb_kind: FbKind::User {
+                    fb_name: derived_fb,
+                },
+            },
+        ) = (expected, actual)
+            && self.fb_extends_base(
+                &derived_fb.to_ascii_uppercase(),
+                &base_fb.to_ascii_uppercase(),
+            )
+        {
             return true;
         }
         if let TypeRef::Named { name: iface } = expected {
@@ -805,10 +971,7 @@ impl<'a> StChecker<'a> {
                     TypeRef::Fb {
                         fb_kind: FbKind::User { fb_name },
                     } => {
-                        let fkey = fb_name.to_ascii_uppercase();
-                        return self.fb_implements.get(&fkey).is_some_and(|list| {
-                            list.iter().any(|d| self.interface_extends(d, &ikey))
-                        });
+                        return self.fb_implements_interface(&fb_name.to_ascii_uppercase(), &ikey);
                     }
                     TypeRef::Named { name: sub } => {
                         let skey = sub.to_ascii_uppercase();
@@ -890,6 +1053,22 @@ impl<'a> StChecker<'a> {
                     writable: true,
                 },
             );
+            if let Some(base_key) = self.fb_extends.get(&owner_key) {
+                let base_name = self
+                    .fb_canonical_names
+                    .get(base_key)
+                    .cloned()
+                    .unwrap_or_else(|| base_key.clone());
+                locals.insert(
+                    "SUPER".to_owned(),
+                    SymbolEntry::Param {
+                        ty: TypeRef::Fb {
+                            fb_kind: FbKind::User { fb_name: base_name },
+                        },
+                        writable: true,
+                    },
+                );
+            }
         } else if matches!(pou.kind, PouKind::Fb) {
             locals.insert(
                 "THIS".to_owned(),
@@ -1696,7 +1875,13 @@ impl<'a> StChecker<'a> {
             }
             TypeRef::Fb { fb_kind } => {
                 if let FbKind::User { fb_name } = fb_kind
-                    && owner.is_some_and(|o| o.eq_ignore_ascii_case(fb_name))
+                    && owner.is_some_and(|o| {
+                        o.eq_ignore_ascii_case(fb_name)
+                            || self.fb_extends_base(
+                                &o.to_ascii_uppercase(),
+                                &fb_name.to_ascii_uppercase(),
+                            )
+                    })
                     && let Some(all_fields) =
                         self.user_fb_all_fields.get(&fb_name.to_ascii_uppercase())
                     && let Some(ft) = all_fields.get(&fkey)
@@ -1798,12 +1983,14 @@ impl<'a> StChecker<'a> {
             }
         };
 
-        if args.len() != params.len() {
+        let min_required = params.iter().filter(|p| p.default_value.is_none()).count();
+        if args.len() < min_required || args.len() > params.len() {
             self.push_diag(
                 ErrorCode::ErrArityMismatch,
                 span,
                 format!(
-                    "method `{qual_name}` expects {} argument(s), found {}",
+                    "method `{qual_name}` expects {}..={} argument(s), found {}",
+                    min_required,
                     params.len(),
                     args.len()
                 ),
@@ -2033,12 +2220,14 @@ impl<'a> StChecker<'a> {
 
         // 2. User-defined FUNCTION POUs
         if let Some((params, ret_ty)) = self.user_fcs.get(&upper).cloned() {
-            if args.len() != params.len() {
+            let min_required = params.iter().filter(|p| p.default_value.is_none()).count();
+            if args.len() < min_required || args.len() > params.len() {
                 self.push_diag(
                     ErrorCode::ErrArityMismatch,
                     span,
                     format!(
-                        "function `{callee}` expects {} argument(s), found {}",
+                        "function `{callee}` expects {}..={} argument(s), found {}",
+                        min_required,
                         params.len(),
                         args.len()
                     ),

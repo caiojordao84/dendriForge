@@ -1030,6 +1030,7 @@ impl<'a> Parser<'a> {
                 name,
                 direction,
                 ty,
+                default_value: None,
             });
         }
         let _ = self.expect_kw("END_VAR")?;

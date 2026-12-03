@@ -1748,6 +1748,7 @@ END_CHART
                         name: "x".to_owned(),
                         direction: ParamDirection::In,
                         ty: TypeRef::scalar(ScalarType::Dint),
+                        default_value: None,
                     }],
                     locals: Vec::new(),
                     body: PouBody::Statements(vec![Stmt::new(

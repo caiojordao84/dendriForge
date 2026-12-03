@@ -301,6 +301,17 @@ fn set_type_decl_span(st: Spanned<TypeDecl>) -> TypeDecl {
             interfaces,
             span: sp,
         },
+        TypeDecl::Extends {
+            id,
+            fb_name,
+            base_fb,
+            ..
+        } => TypeDecl::Extends {
+            id,
+            fb_name,
+            base_fb,
+            span: sp,
+        },
         TypeDecl::Foreign {
             id,
             name,

@@ -260,7 +260,7 @@ impl EmitTypeEnv {
                 TypeDecl::Interface { name, .. } => {
                     used_global_names.insert(name.to_ascii_uppercase());
                 }
-                TypeDecl::Implements { .. } => {}
+                TypeDecl::Extends { .. } | TypeDecl::Implements { .. } => {}
                 TypeDecl::Foreign { name, .. } => {
                     if let Some(n) = name {
                         used_global_names.insert(n.to_ascii_uppercase());
@@ -665,8 +665,8 @@ impl<'a> Emitter<'a> {
                     self.push_blank_line_if_needed();
                     idx = idx.saturating_add(1);
                 }
-                TypeDecl::Implements { .. } => {
-                    // Emitted inline on the owning `FUNCTION_BLOCK <Name> IMPLEMENTS ...` header.
+                TypeDecl::Extends { .. } | TypeDecl::Implements { .. } => {
+                    // Emitted inline on the owning `FUNCTION_BLOCK <Name> EXTENDS ... IMPLEMENTS ...` header.
                     idx = idx.saturating_add(1);
                 }
                 TypeDecl::Foreign {
@@ -782,6 +782,7 @@ impl<'a> Emitter<'a> {
                                 idx = idx.saturating_add(1);
                             }
                             TypeDecl::Interface { .. }
+                            | TypeDecl::Extends { .. }
                             | TypeDecl::Implements { .. }
                             | TypeDecl::Foreign { .. } => break,
                         }
@@ -890,6 +891,10 @@ impl<'a> Emitter<'a> {
                 self.out.push_str(&p.name);
                 self.out.push_str(" : ");
                 write_type_ref(&p.ty, &mut self.out);
+                if let Some(lit) = p.parse_default_literal() {
+                    self.out.push_str(" := ");
+                    write_literal(&lit, Some(&p.ty), &mut self.out);
+                }
                 self.out.push_str(";\n");
                 idx = idx.saturating_add(1);
             }
@@ -933,9 +938,15 @@ impl<'a> Emitter<'a> {
         indent: usize,
         blank_between: bool,
     ) {
+        let mut extends_by_fb: BTreeMap<String, String> = BTreeMap::new();
         let mut implements_by_fb: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for td in types {
-            if let TypeDecl::Implements {
+            if let TypeDecl::Extends {
+                fb_name, base_fb, ..
+            } = td
+            {
+                extends_by_fb.insert(fb_name.to_ascii_uppercase(), base_fb.clone());
+            } else if let TypeDecl::Implements {
                 fb_name,
                 interfaces,
                 ..
@@ -963,6 +974,13 @@ impl<'a> Emitter<'a> {
             if blank_between && emitted_count > 0 {
                 self.push_blank_line_if_needed();
             }
+            let base_fb = if matches!(pou.kind, PouKind::Fb) {
+                extends_by_fb
+                    .get(&pou.name.to_ascii_uppercase())
+                    .map(String::as_str)
+            } else {
+                None
+            };
             let impls = if matches!(pou.kind, PouKind::Fb) {
                 implements_by_fb
                     .get(&pou.name.to_ascii_uppercase())
@@ -984,7 +1002,7 @@ impl<'a> Emitter<'a> {
             } else {
                 Vec::new()
             };
-            self.emit_pou(pou, indent, impls, &nested_methods);
+            self.emit_pou(pou, indent, base_fb, impls, &nested_methods);
             emitted_count = emitted_count.saturating_add(1);
         }
     }
@@ -993,6 +1011,7 @@ impl<'a> Emitter<'a> {
         &mut self,
         pou: &Pou,
         indent: usize,
+        extends_base: Option<&str>,
         implements: &[String],
         nested_methods: &[&Pou],
     ) {
@@ -1029,6 +1048,10 @@ impl<'a> Emitter<'a> {
             PouKind::Fb => {
                 self.out.push_str("FUNCTION_BLOCK ");
                 self.out.push_str(&pou.name);
+                if let Some(base) = extends_base {
+                    self.out.push_str(" EXTENDS ");
+                    self.out.push_str(base);
+                }
                 if !implements.is_empty() {
                     self.out.push_str(" IMPLEMENTS ");
                     self.out.push_str(&implements.join(", "));
@@ -1109,7 +1132,7 @@ impl<'a> Emitter<'a> {
         }
 
         for method in nested_methods {
-            self.emit_pou(method, inner_indent, &[], &[]);
+            self.emit_pou(method, inner_indent, None, &[], &[]);
         }
 
         self.emit_dangling_comments(&pou.id, inner_indent);

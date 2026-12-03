@@ -23,21 +23,33 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Parses Wave 3 Rust Dendri HAL source text into a validated [`BoardProgramBundle`].
 pub(crate) fn parse_rust(src: &str, ctx: &BoardContext) -> FrontendResult<BoardProgramBundle> {
-    parse_rust_with_externals(src, ctx, &BTreeSet::new(), &BTreeSet::new())
+    parse_rust_with_context(
+        src,
+        ctx,
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+        None,
+    )
 }
 
-/// Parses Wave 3 Rust Dendri HAL source text with external FB and trait names from sibling modules.
-pub(crate) fn parse_rust_with_externals(
+/// Parses Wave 3 Rust Dendri HAL source text with external FB/trait names, known crate module paths,
+/// and optional module path (`current_mod_name`, e.g. `"control.regulator"`).
+pub(crate) fn parse_rust_with_context(
     src: &str,
     ctx: &BoardContext,
     external_fbs: &BTreeSet<String>,
     external_ifaces: &BTreeSet<String>,
+    known_modules: &BTreeSet<String>,
+    current_mod_name: Option<&str>,
 ) -> FrontendResult<BoardProgramBundle> {
     let eol_style = detect_eol_style(src);
     let lexed = lex_rust(src)?;
     let mut parser = RustParser::new(src, lexed.tokens, lexed.comments, ctx);
     parser.fb_names.extend(external_fbs.iter().cloned());
     parser.iface_names.extend(external_ifaces.iter().cloned());
+    parser.known_modules.extend(known_modules.iter().cloned());
+    parser.current_mod_name = current_mod_name.map(str::to_owned);
     let mut bundle = parser.parse_program();
     bundle.presentation.eol_style = eol_style;
 
@@ -128,6 +140,119 @@ struct ParsedAttr {
 }
 
 #[derive(Debug, Clone)]
+struct LetBindingSpec {
+    full_span: Span,
+    line: u32,
+    is_mut: bool,
+    name: String,
+    explicit_ty: Option<TypeRef>,
+    init_expr: Option<Expr>,
+    name_sp: Span,
+}
+
+fn resolve_fb_const_stmts(stmts: &mut [Stmt], consts: &BTreeMap<(String, String), Expr>) {
+    for stmt in stmts {
+        match &mut stmt.kind {
+            StmtKind::Assign { value, .. } => resolve_fb_const_expr(value, consts),
+            StmtKind::Call { args, .. } | StmtKind::MethodCall { args, .. } => {
+                for a in args {
+                    resolve_fb_const_expr(&mut a.value, consts);
+                }
+            }
+            StmtKind::FbInvoke { inputs, .. } => {
+                for (_, e) in inputs {
+                    resolve_fb_const_expr(e, consts);
+                }
+            }
+            StmtKind::If {
+                condition,
+                then_body,
+                elif_arms,
+                else_body,
+            } => {
+                resolve_fb_const_expr(condition, consts);
+                resolve_fb_const_stmts(then_body, consts);
+                for arm in elif_arms {
+                    resolve_fb_const_expr(&mut arm.condition, consts);
+                    resolve_fb_const_stmts(&mut arm.body, consts);
+                }
+                resolve_fb_const_stmts(else_body, consts);
+            }
+            StmtKind::Switch {
+                scrutinee,
+                cases,
+                default,
+            } => {
+                resolve_fb_const_expr(scrutinee, consts);
+                for c in cases {
+                    resolve_fb_const_stmts(&mut c.body, consts);
+                }
+                if let Some(d) = default {
+                    resolve_fb_const_stmts(d, consts);
+                }
+            }
+            StmtKind::For {
+                from,
+                to,
+                step,
+                body,
+                ..
+            } => {
+                resolve_fb_const_expr(from, consts);
+                resolve_fb_const_expr(to, consts);
+                resolve_fb_const_expr(step, consts);
+                resolve_fb_const_stmts(body, consts);
+            }
+            StmtKind::While { condition, body } => {
+                resolve_fb_const_expr(condition, consts);
+                resolve_fb_const_stmts(body, consts);
+            }
+            StmtKind::Return { value } => {
+                if let Some(v) = value {
+                    resolve_fb_const_expr(v, consts);
+                }
+            }
+            StmtKind::Wait { duration } => resolve_fb_const_expr(duration, consts),
+            StmtKind::Break | StmtKind::Continue | StmtKind::Foreign { .. } => {}
+        }
+    }
+}
+
+fn resolve_fb_const_expr(expr: &mut Expr, consts: &BTreeMap<(String, String), Expr>) {
+    if let ExprKind::Ident(s) = &expr.kind
+        && let Some((cls, member)) = s.split_once("::")
+        && let Some(val) = consts.get(&(cls.to_owned(), member.to_owned()))
+    {
+        expr.kind = val.kind.clone();
+        return;
+    }
+    match &mut expr.kind {
+        ExprKind::Index { base, index } => {
+            resolve_fb_const_expr(base, consts);
+            resolve_fb_const_expr(index, consts);
+        }
+        ExprKind::Field { base, .. } | ExprKind::Unary { operand: base, .. } => {
+            resolve_fb_const_expr(base, consts);
+        }
+        ExprKind::Binary { left, right, .. } => {
+            resolve_fb_const_expr(left, consts);
+            resolve_fb_const_expr(right, consts);
+        }
+        ExprKind::Call { args, .. } => {
+            for a in args {
+                resolve_fb_const_expr(&mut a.value, consts);
+            }
+        }
+        ExprKind::MethodCall { receiver, args, .. } => {
+            resolve_fb_const_expr(receiver, consts);
+            for a in args {
+                resolve_fb_const_expr(&mut a.value, consts);
+            }
+        }
+        ExprKind::Literal(_) | ExprKind::Ident(_) | ExprKind::Foreign { .. } => {}
+    }
+}
+
 struct RawStruct {
     id: NodeId,
     fields: Vec<ParsedStructField>,
@@ -145,6 +270,12 @@ struct RustParser<'a> {
     diagnostics: Vec<Diagnostic>,
 
     imports: BTreeSet<String>,
+    /// Module path aliases (`use crate::config as c;`, `use crate::config;`) mapped to canonical module names.
+    module_aliases: BTreeMap<String, String>,
+    /// Symbol aliases (`use crate::config::MIN_LEVEL as MIN;`).
+    symbol_aliases: BTreeMap<String, String>,
+    known_modules: BTreeSet<String>,
+    current_mod_name: Option<String>,
     hardware: Vec<HardwareBinding>,
     hw_by_label: BTreeMap<String, HardwareKind>,
     used_pins: BTreeMap<String, Span>,
@@ -161,6 +292,8 @@ struct RustParser<'a> {
     /// Collected non-`Program` structs awaiting final Struct vs FB classification.
     raw_structs: BTreeMap<String, RawStruct>,
     fb_field_inits: BTreeMap<String, BTreeMap<String, Expr>>,
+    fb_consts: BTreeMap<String, Vec<DataDecl>>,
+    fb_const_values: BTreeMap<(String, String), Expr>,
     fb_implements: BTreeMap<String, Vec<String>>,
     fb_methods: BTreeMap<String, Vec<Pou>>,
     fb_execute: BTreeMap<String, (Vec<ParamDecl>, Vec<Stmt>)>,
@@ -194,6 +327,10 @@ impl<'a> RustParser<'a> {
             next_id: 1,
             diagnostics: Vec::new(),
             imports,
+            module_aliases: BTreeMap::new(),
+            symbol_aliases: BTreeMap::new(),
+            known_modules: BTreeSet::new(),
+            current_mod_name: None,
             hardware: Vec::new(),
             hw_by_label: BTreeMap::new(),
             used_pins: BTreeMap::new(),
@@ -206,6 +343,8 @@ impl<'a> RustParser<'a> {
             iface_names: BTreeSet::new(),
             raw_structs: BTreeMap::new(),
             fb_field_inits: BTreeMap::new(),
+            fb_consts: BTreeMap::new(),
+            fb_const_values: BTreeMap::new(),
             fb_implements: BTreeMap::new(),
             fb_methods: BTreeMap::new(),
             fb_execute: BTreeMap::new(),
@@ -587,20 +726,71 @@ impl<'a> RustParser<'a> {
     fn parse_use_decl(&mut self, start_span: Span) {
         let _ = self.bump(); // `use`
         let line = self.peek().line;
-        if matches!(self.peek().kind, TokenKind::KwCrate) {
-            let _ = self.bump(); // `crate`
-            let mut mod_segs: Vec<String> = Vec::new();
+        let is_crate = matches!(self.peek().kind, TokenKind::KwCrate);
+        let is_self_mod = matches!(self.peek().kind, TokenKind::KwSelfLower);
+        let is_super = matches!(&self.peek().kind, TokenKind::Ident(s) if s == "super");
+        if is_crate || is_self_mod || is_super {
+            let mut prefix_segs: Vec<String> = Vec::new();
+            if is_crate {
+                let _ = self.bump();
+            } else if is_self_mod {
+                let _ = self.bump();
+                if let Some(ref cur) = self.current_mod_name {
+                    for s in cur.split('.').filter(|s| !s.is_empty()) {
+                        prefix_segs.push(s.to_owned());
+                    }
+                }
+            } else {
+                // `super` (may repeat `super::super::...`)
+                let mut parent_segs: Vec<String> = self
+                    .current_mod_name
+                    .as_deref()
+                    .map(|cur| {
+                        cur.split('.')
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let _ = parent_segs.pop(); // drop current module leaf to reach enclosing package
+                let _ = self.bump(); // first `super`
+                while matches!(self.peek().kind, TokenKind::ColonColon)
+                    && matches!(&self.peek_n(1).kind, TokenKind::Ident(s) if s == "super")
+                {
+                    let _ = self.bump(); // `::`
+                    let _ = self.bump(); // `super`
+                    let _ = parent_segs.pop();
+                }
+                prefix_segs = parent_segs;
+            }
+
+            let mut mod_segs: Vec<String> = prefix_segs;
+            let mut imported_item: Option<String> = None;
+            let mut has_glob_or_group = false;
             while self.eat(&TokenKind::ColonColon) {
                 if matches!(self.peek().kind, TokenKind::Star | TokenKind::LBrace) {
+                    has_glob_or_group = true;
                     break;
                 }
                 if let TokenKind::Ident(seg) = self.peek().kind.clone() {
+                    let cur_path = mod_segs.join(".");
+                    let next_path = if cur_path.is_empty() {
+                        seg.clone()
+                    } else {
+                        format!("{cur_path}.{seg}")
+                    };
+                    let is_terminal = !matches!(self.peek_n(1).kind, TokenKind::ColonColon);
+                    let known_parent_item = is_terminal
+                        && !mod_segs.is_empty()
+                        && self.known_modules.contains(&cur_path)
+                        && !self.known_modules.contains(&next_path);
                     let looks_like_item = !mod_segs.is_empty()
                         && (seg.chars().next().is_some_and(char::is_uppercase)
                             || (seg.len() > 1
                                 && seg.chars().all(|c| !c.is_alphabetic() || c.is_uppercase())));
-                    if looks_like_item && !matches!(self.peek_n(1).kind, TokenKind::ColonColon) {
+                    if known_parent_item || (looks_like_item && is_terminal) {
                         let _ = self.bump();
+                        imported_item = Some(seg);
                         break;
                     }
                     let _ = self.bump();
@@ -609,13 +799,29 @@ impl<'a> RustParser<'a> {
                     break;
                 }
             }
+            let alias = if !has_glob_or_group && self.eat(&TokenKind::KwAs) {
+                let (a, _) = self.expect_ident("use alias");
+                if a.is_empty() { None } else { Some(a) }
+            } else {
+                None
+            };
             while !self.is_eof() && !matches!(self.peek().kind, TokenKind::Semi) {
                 let _ = self.bump();
             }
             let _ = self.expect(&TokenKind::Semi, "`;`");
             if !mod_segs.is_empty() {
-                self.imports
-                    .insert(format!("project.{}", mod_segs.join(".")));
+                let full_mod = mod_segs.join(".");
+                self.imports.insert(format!("project.{full_mod}"));
+                if let Some(item_name) = imported_item {
+                    if let Some(a) = alias {
+                        self.symbol_aliases.insert(a, item_name);
+                    }
+                } else if !has_glob_or_group {
+                    let bound = alias.unwrap_or_else(|| {
+                        mod_segs.last().cloned().unwrap_or_else(|| full_mod.clone())
+                    });
+                    self.module_aliases.insert(bound, full_mod);
+                }
             }
             return;
         }
@@ -861,7 +1067,13 @@ impl<'a> RustParser<'a> {
 
     fn parse_impl_block(&mut self) {
         let _ = self.bump(); // `impl`
-        let (first_name, first_span) = self.expect_ident("impl target");
+        let (mut first_name, first_span) = self.expect_ident("impl target");
+        while self.eat(&TokenKind::ColonColon) {
+            let (seg, _) = self.expect_ident("impl path segment");
+            if !seg.is_empty() {
+                first_name = seg;
+            }
+        }
         let (trait_name, target_name) = if self.eat(&TokenKind::KwFor) {
             let (t, _) = self.expect_ident("impl target type");
             (Some(first_name), t)
@@ -873,6 +1085,20 @@ impl<'a> RustParser<'a> {
         if trait_name.as_deref() == Some("Default") {
             self.parse_default_impl_body(&target_name);
             let _ = self.expect(&TokenKind::RBrace, "`}`");
+            return;
+        }
+
+        // Ignore `impl core::ops::Deref` / `impl DerefMut` forwarding helpers cleanly
+        if matches!(trait_name.as_deref(), Some("Deref" | "DerefMut")) {
+            let mut depth = 1usize;
+            while !self.is_eof() && depth > 0 {
+                let kind = self.bump().kind;
+                if matches!(kind, TokenKind::LBrace) {
+                    depth = depth.saturating_add(1);
+                } else if matches!(kind, TokenKind::RBrace) {
+                    depth = depth.saturating_sub(1);
+                }
+            }
             return;
         }
 
@@ -898,7 +1124,34 @@ impl<'a> RustParser<'a> {
             let attrs = self.parse_outer_attributes();
             let fn_start = attrs.first().map_or_else(|| self.peek().span, |a| a.span);
             let vis = self.parse_visibility();
-            if self.eat(&TokenKind::KwFn) {
+            if self.eat(&TokenKind::KwConst) {
+                let const_line = self.peek().line;
+                let (cname, _) = self.expect_ident("associated constant");
+                let _ = self.expect(&TokenKind::Colon, "`:`");
+                let cty = self.parse_type();
+                let _ = self.expect(&TokenKind::Eq, "`=`");
+                let init = self.parse_expr();
+                let end = self.expect(&TokenKind::Semi, "`;`");
+                let id = self.fresh_id();
+                self.attach_leading_comments(
+                    fn_start.start,
+                    CommentAnchor::Node { id: id.clone() },
+                );
+                self.attach_trailing_comment(const_line, CommentAnchor::Node { id: id.clone() });
+                self.fb_const_values
+                    .insert((target_name.clone(), cname.clone()), init.clone());
+                self.fb_consts
+                    .entry(target_name.clone())
+                    .or_default()
+                    .push(DataDecl {
+                        id,
+                        name: cname,
+                        scope: StorageScope::Const,
+                        ty: cty,
+                        initial: Some(init),
+                        span: fn_start.merge(end),
+                    });
+            } else if self.eat(&TokenKind::KwFn) {
                 let fn_line = self.peek().line;
                 let (mname, _) = self.expect_ident("method");
                 let params = self.parse_param_list();
@@ -1267,10 +1520,18 @@ impl<'a> RustParser<'a> {
         let (name, _) = self.expect_ident("function");
         let params = self.parse_param_list();
         let return_type = if self.eat(&TokenKind::Arrow) {
-            self.parse_type()
+            if self.eat(&TokenKind::Bang) {
+                TypeRef::Void
+            } else {
+                self.parse_type()
+            }
         } else {
             TypeRef::Void
         };
+        if name == "main" && params.is_empty() {
+            self.parse_rust_main_lifecycle(start_span, fn_tok.line);
+            return;
+        }
         let id = self.fresh_id();
         self.attach_leading_comments(start_span.start, CommentAnchor::Node { id: id.clone() });
         self.attach_trailing_comment(fn_tok.line, CommentAnchor::Node { id: id.clone() });
@@ -1299,28 +1560,145 @@ impl<'a> RustParser<'a> {
         });
     }
 
+    /// Lowers embedded-style `fn main() { <init>; loop { <tick> } }` (or `while true { ... }`)
+    /// into canonical `OB_STARTUP` + `OB_MAIN`, hoisting prefix `let` state into board `data`.
+    fn parse_rust_main_lifecycle(&mut self, start_span: Span, fn_line: u32) {
+        let _ = self.expect(&TokenKind::LBrace, "`{`");
+        let mut prefix_locals: Vec<DataDecl> = Vec::new();
+        let mut prefix_stmts: Vec<Stmt> = Vec::new();
+        let mut main_loop: Option<(Vec<DataDecl>, Vec<Stmt>, Span)> = None;
+
+        while !self.is_eof() && !matches!(self.peek().kind, TokenKind::RBrace) {
+            let before = self.pos;
+            if matches!(self.peek().kind, TokenKind::KwLet) && main_loop.is_none() {
+                let (mut decls, mut stmts) = self.parse_local_let_many();
+                prefix_locals.append(&mut decls);
+                prefix_stmts.append(&mut stmts);
+            } else if matches!(self.peek().kind, TokenKind::KwLoop)
+                && matches!(self.peek_n(1).kind, TokenKind::LBrace)
+                && main_loop.is_none()
+            {
+                let loop_start = self.bump().span; // `loop`
+                let (loop_locals, loop_body, loop_end) = self.parse_block(true);
+                main_loop = Some((loop_locals, loop_body, loop_start.merge(loop_end)));
+            } else if matches!(self.peek().kind, TokenKind::KwWhile)
+                && matches!(self.peek_n(1).kind, TokenKind::KwTrue)
+                && matches!(self.peek_n(2).kind, TokenKind::LBrace)
+                && main_loop.is_none()
+            {
+                let loop_start = self.bump().span; // `while`
+                let _ = self.bump(); // `true`
+                let (loop_locals, loop_body, loop_end) = self.parse_block(true);
+                main_loop = Some((loop_locals, loop_body, loop_start.merge(loop_end)));
+            } else if let Some(st) = self.parse_stmt() {
+                prefix_stmts.push(st);
+            }
+            if self.pos == before {
+                let _ = self.bump();
+            }
+        }
+        let end_sp = self.expect(&TokenKind::RBrace, "`}`");
+        let full_span = start_span.merge(end_sp);
+
+        if let Some((loop_locals, loop_body, loop_span)) = main_loop {
+            for decl in prefix_locals {
+                self.data.push(decl);
+            }
+            if !prefix_stmts.is_empty() {
+                let sid = self.fresh_id();
+                self.attach_leading_comments(
+                    start_span.start,
+                    CommentAnchor::Node { id: sid.clone() },
+                );
+                self.attach_trailing_comment(fn_line, CommentAnchor::Node { id: sid.clone() });
+                self.pous.push(Pou {
+                    id: sid,
+                    name: "OB_STARTUP".to_owned(),
+                    kind: PouKind::Ob {
+                        ob: ObKind::Startup,
+                    },
+                    preferred_view: Some(AuthoringLanguage::Rust),
+                    params: Vec::new(),
+                    locals: Vec::new(),
+                    body: PouBody::Statements(prefix_stmts),
+                    span: full_span,
+                });
+            }
+            let mid = self.fresh_id();
+            if self.pous.is_empty() {
+                self.attach_leading_comments(
+                    start_span.start,
+                    CommentAnchor::Node { id: mid.clone() },
+                );
+                self.attach_trailing_comment(fn_line, CommentAnchor::Node { id: mid.clone() });
+            }
+            self.pous.push(Pou {
+                id: mid,
+                name: "OB_MAIN".to_owned(),
+                kind: PouKind::Ob { ob: ObKind::Main },
+                preferred_view: Some(AuthoringLanguage::Rust),
+                params: Vec::new(),
+                locals: loop_locals,
+                body: PouBody::Statements(loop_body),
+                span: loop_span,
+            });
+        } else {
+            let id = self.fresh_id();
+            self.attach_leading_comments(start_span.start, CommentAnchor::Node { id: id.clone() });
+            self.attach_trailing_comment(fn_line, CommentAnchor::Node { id: id.clone() });
+            self.pous.push(Pou {
+                id,
+                name: "OB_MAIN".to_owned(),
+                kind: PouKind::Ob { ob: ObKind::Main },
+                preferred_view: Some(AuthoringLanguage::Rust),
+                params: Vec::new(),
+                locals: prefix_locals,
+                body: PouBody::Statements(prefix_stmts),
+                span: full_span,
+            });
+        }
+    }
+
     fn finalize_structs_and_fbs(&mut self) {
         let structs = std::mem::take(&mut self.raw_structs);
         for (name, rs) in structs {
             if self.fb_names.contains(&name) {
                 let mut inits = self.fb_field_inits.remove(&name).unwrap_or_default();
-                let locals: Vec<DataDecl> = rs
-                    .fields
-                    .into_iter()
-                    .map(|f| {
-                        let initial = inits
-                            .remove(&f.name)
-                            .filter(|e| !is_default_or_repeat_array_init(e, &f.ty));
-                        DataDecl {
-                            id: f.id,
-                            name: f.name,
-                            scope: StorageScope::Var,
-                            ty: f.ty,
-                            initial,
-                            span: f.span,
-                        }
-                    })
-                    .collect();
+                let mut base_fb_opt: Option<String> = None;
+                let mut locals: Vec<DataDecl> = Vec::new();
+                for f in rs.fields {
+                    if f.name == "base"
+                        && let TypeRef::Fb {
+                            fb_kind: FbKind::User { fb_name },
+                        } = &f.ty
+                    {
+                        base_fb_opt = Some(fb_name.clone());
+                        continue;
+                    }
+                    let initial = inits
+                        .remove(&f.name)
+                        .filter(|e| !is_default_or_repeat_array_init(e, &f.ty));
+                    locals.push(DataDecl {
+                        id: f.id,
+                        name: f.name,
+                        scope: StorageScope::Var,
+                        ty: f.ty,
+                        initial,
+                        span: f.span,
+                    });
+                }
+                if let Some(mut consts) = self.fb_consts.remove(&name) {
+                    locals.append(&mut consts);
+                }
+                if let Some(base_fb) = base_fb_opt {
+                    let ext_id = self.fresh_id();
+                    self.types.push(TypeDecl::Extends {
+                        id: ext_id,
+                        fb_name: name.clone(),
+                        base_fb,
+                        span: rs.span,
+                    });
+                }
                 if let Some(ifaces) = self.fb_implements.remove(&name) {
                     let impl_id = self.fresh_id();
                     self.types.push(TypeDecl::Implements {
@@ -1364,6 +1742,23 @@ impl<'a> RustParser<'a> {
     }
 
     fn reconcile_loop_vars_and_code_types(&mut self) {
+        if !self.fb_const_values.is_empty() {
+            for decl in &mut self.data {
+                if let Some(init) = &mut decl.initial {
+                    resolve_fb_const_expr(init, &self.fb_const_values);
+                }
+            }
+            for pou in &mut self.pous {
+                for l in &mut pou.locals {
+                    if let Some(init) = &mut l.initial {
+                        resolve_fb_const_expr(init, &self.fb_const_values);
+                    }
+                }
+                if let PouBody::Statements(stmts) = &mut pou.body {
+                    resolve_fb_const_stmts(stmts, &self.fb_const_values);
+                }
+            }
+        }
         let int_ty = TypeRef::scalar(self.ctx.c_int_asl_type());
         let mut assigned_code_globals: BTreeMap<String, String> = BTreeMap::new();
         for pou in &self.pous {
@@ -1483,6 +1878,7 @@ impl<'a> RustParser<'a> {
                     name: pname,
                     direction: dir,
                     ty,
+                    default_value: None,
                 });
             }
             let _ = self.eat(&TokenKind::Comma);
@@ -1501,8 +1897,9 @@ impl<'a> RustParser<'a> {
         while !self.is_eof() && !matches!(self.peek().kind, TokenKind::RBrace) {
             let before = self.pos;
             if collect_locals && matches!(self.peek().kind, TokenKind::KwLet) {
-                let decl = self.parse_local_let();
-                locals.push(decl);
+                let (mut decls, mut init_stmts) = self.parse_local_let_many();
+                locals.append(&mut decls);
+                stmts.append(&mut init_stmts);
             } else if let Some(st) = self.parse_stmt() {
                 stmts.push(st);
             }
@@ -1514,10 +1911,60 @@ impl<'a> RustParser<'a> {
         (locals, stmts, end)
     }
 
-    fn parse_local_let(&mut self) -> DataDecl {
+    fn parse_local_let_many(&mut self) -> (Vec<DataDecl>, Vec<Stmt>) {
         let let_tok = self.bump(); // `let`
+        // Tuple destructuring: `let (a, mut b) = (e1, e2);`
+        if self.eat(&TokenKind::LParen) {
+            let mut bindings: Vec<(bool, String, Span)> = Vec::new();
+            while !self.is_eof() && !matches!(self.peek().kind, TokenKind::RParen) {
+                let is_mut = self.eat(&TokenKind::KwMut);
+                let (bname, bsp) = self.expect_ident("tuple binding");
+                if !bname.is_empty() {
+                    bindings.push((is_mut, bname, bsp));
+                }
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            let _ = self.expect(&TokenKind::RParen, "`)`");
+            let _ = self.expect(&TokenKind::Eq, "`=`");
+            let mut exprs: Vec<Expr> = Vec::new();
+            if self.eat(&TokenKind::LParen) {
+                while !self.is_eof() && !matches!(self.peek().kind, TokenKind::RParen) {
+                    let e = self.parse_expr();
+                    exprs.push(e);
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                let _ = self.expect(&TokenKind::RParen, "`)`");
+            } else {
+                exprs.push(self.parse_expr());
+            }
+            let end = self.expect(&TokenKind::Semi, "`;`");
+            let mut decls = Vec::with_capacity(bindings.len());
+            let mut stmts = Vec::new();
+            for (idx, (is_mut, name, bsp)) in bindings.into_iter().enumerate() {
+                let init_expr = exprs.get(idx).cloned();
+                let (decl, init_stmt) = self.build_let_decl_and_ctor(LetBindingSpec {
+                    full_span: let_tok.span.merge(end),
+                    line: let_tok.line,
+                    is_mut,
+                    name,
+                    explicit_ty: None,
+                    init_expr,
+                    name_sp: bsp,
+                });
+                decls.push(decl);
+                if let Some(st) = init_stmt {
+                    stmts.push(st);
+                }
+            }
+            return (decls, stmts);
+        }
+
         let is_mut = self.eat(&TokenKind::KwMut);
-        let (name, _) = self.expect_ident("local variable");
+        let (name, name_sp) = self.expect_ident("local variable");
         let explicit_ty = if self.eat(&TokenKind::Colon) {
             Some(self.parse_type())
         } else {
@@ -1529,6 +1976,70 @@ impl<'a> RustParser<'a> {
             None
         };
         let end = self.expect(&TokenKind::Semi, "`;`");
+        let (decl, init_stmt) = self.build_let_decl_and_ctor(LetBindingSpec {
+            full_span: let_tok.span.merge(end),
+            line: let_tok.line,
+            is_mut,
+            name,
+            explicit_ty,
+            init_expr,
+            name_sp,
+        });
+        let stmts = init_stmt.into_iter().collect();
+        (vec![decl], stmts)
+    }
+
+    fn build_let_decl_and_ctor(&mut self, spec: LetBindingSpec) -> (DataDecl, Option<Stmt>) {
+        let LetBindingSpec {
+            full_span,
+            line,
+            is_mut,
+            name,
+            explicit_ty,
+            init_expr,
+            name_sp,
+        } = spec;
+        // Recognize FB constructor `let mut ctrl = LevelController::new(a, b);`
+        if let Some(Expr {
+            kind: ExprKind::Call { callee, args },
+            span: call_span,
+        }) = &init_expr
+            && let Some((cls, method)) = callee.split_once("::")
+            && matches!(method, "new" | "init")
+            && self.fb_names.contains(cls)
+        {
+            let fb_ty = TypeRef::Fb {
+                fb_kind: FbKind::User {
+                    fb_name: cls.to_owned(),
+                },
+            };
+            let id = self.fresh_id();
+            self.attach_leading_comments(full_span.start, CommentAnchor::Node { id: id.clone() });
+            self.attach_trailing_comment(line, CommentAnchor::Node { id: id.clone() });
+            let call_id = self.fresh_id();
+            let decl = DataDecl {
+                id,
+                name: name.clone(),
+                scope: StorageScope::Var,
+                ty: explicit_ty.unwrap_or(fb_ty),
+                initial: None,
+                span: full_span,
+            };
+            let init_stmt = Stmt::new(
+                call_id,
+                StmtKind::MethodCall {
+                    receiver: LValue::Var {
+                        name,
+                        span: name_sp,
+                    },
+                    method: "init".to_owned(),
+                    args: args.clone(),
+                },
+                *call_span,
+            );
+            return (decl, Some(init_stmt));
+        }
+
         let ty = explicit_ty.unwrap_or_else(|| {
             init_expr.as_ref().map_or_else(
                 || TypeRef::scalar(self.ctx.c_int_asl_type()),
@@ -1537,9 +2048,9 @@ impl<'a> RustParser<'a> {
         });
         let initial = init_expr.filter(|e| !is_default_or_repeat_array_init(e, &ty));
         let id = self.fresh_id();
-        self.attach_leading_comments(let_tok.span.start, CommentAnchor::Node { id: id.clone() });
-        self.attach_trailing_comment(let_tok.line, CommentAnchor::Node { id: id.clone() });
-        DataDecl {
+        self.attach_leading_comments(full_span.start, CommentAnchor::Node { id: id.clone() });
+        self.attach_trailing_comment(line, CommentAnchor::Node { id: id.clone() });
+        let decl = DataDecl {
             id,
             name,
             scope: if is_mut {
@@ -1549,8 +2060,9 @@ impl<'a> RustParser<'a> {
             },
             ty,
             initial,
-            span: let_tok.span.merge(end),
-        }
+            span: full_span,
+        };
+        (decl, None)
     }
 
     fn parse_stmt(&mut self) -> Option<Stmt> {
@@ -2206,7 +2718,19 @@ impl<'a> RustParser<'a> {
                 let (seg, seg_sp) = self.expect_ident("path segment");
                 let sp = lhs.span.merge(seg_sp);
                 if let ExprKind::Ident(base) = lhs.kind {
-                    lhs = Expr::new(ExprKind::Ident(format!("{base}::{seg}")), sp);
+                    if base == "Self" && self.in_fb_owner.is_some() {
+                        lhs = Expr::new(
+                            ExprKind::Field {
+                                base: Box::new(Expr::new(ExprKind::Ident("THIS".to_owned()), sp)),
+                                field: seg,
+                            },
+                            sp,
+                        );
+                    } else if self.module_aliases.contains_key(&base) {
+                        lhs = Expr::new(ExprKind::Ident(seg), sp);
+                    } else {
+                        lhs = Expr::new(ExprKind::Ident(format!("{base}::{seg}")), sp);
+                    }
                 } else {
                     lhs = Expr::new(
                         ExprKind::Field {
@@ -2229,6 +2753,11 @@ impl<'a> RustParser<'a> {
                     lhs = self.lower_method_call_expr(lhs, field, args, sp);
                 } else if matches!(&lhs.kind, ExprKind::Ident(s) if s == "__PROGRAM_SELF__") {
                     lhs = Expr::new(ExprKind::Ident(field), lhs.span.merge(fspan));
+                } else if matches!(&lhs.kind, ExprKind::Ident(s) if s == "THIS")
+                    && field == "base"
+                    && self.in_fb_owner.is_some()
+                {
+                    lhs = Expr::new(ExprKind::Ident("SUPER".to_owned()), lhs.span.merge(fspan));
                 } else {
                     let sp = lhs.span.merge(fspan);
                     lhs = Expr::new(
@@ -2315,6 +2844,9 @@ impl<'a> RustParser<'a> {
         } else if matches!(tok.kind, TokenKind::KwFalse) {
             let _ = self.bump();
             Expr::new(ExprKind::Literal(Literal::Bool(false)), tok.span)
+        } else if matches!(tok.kind, TokenKind::KwSelfUpper) {
+            let _ = self.bump();
+            Expr::new(ExprKind::Ident("Self".to_owned()), tok.span)
         } else if matches!(tok.kind, TokenKind::KwSelfLower) {
             let _ = self.bump();
             let name = if self.in_fb_owner.is_some() {
@@ -2324,7 +2856,8 @@ impl<'a> RustParser<'a> {
             } else {
                 "self".to_owned()
             };
-            Expr::new(ExprKind::Ident(name), tok.span)
+            let mapped = self.symbol_aliases.get(&name).cloned().unwrap_or(name);
+            Expr::new(ExprKind::Ident(mapped), tok.span)
         } else if let TokenKind::Ident(name) = tok.kind {
             let _ = self.bump();
             // Macro expression `vec![...]`, `format!(...)` -> Expr::Foreign(F0)
@@ -2348,7 +2881,8 @@ impl<'a> RustParser<'a> {
                     sp,
                 );
             }
-            Expr::new(ExprKind::Ident(name), tok.span)
+            let mapped = self.symbol_aliases.get(&name).cloned().unwrap_or(name);
+            Expr::new(ExprKind::Ident(mapped), tok.span)
         } else if matches!(tok.kind, TokenKind::Minus) {
             let _ = self.bump();
             let operand = self.parse_expr_bp(90, depth.saturating_add(1));
@@ -2514,6 +3048,16 @@ impl<'a> RustParser<'a> {
                     span,
                 )
             }
+            "time_diff" | "TIME_DIFF" => {
+                self.imports.insert("std.rust.*".to_owned());
+                Expr::new(
+                    ExprKind::Call {
+                        callee: "TIME_DIFF".to_owned(),
+                        args,
+                    },
+                    span,
+                )
+            }
             "hal_println" => {
                 self.imports.insert("std.rust.*".to_owned());
                 Expr::new(
@@ -2624,6 +3168,21 @@ impl<'a> RustParser<'a> {
                         value: receiver,
                         span,
                     }],
+                },
+                span,
+            );
+        }
+        if method == "wrapping_sub" && args.len() == 1 {
+            let mut full = vec![CallArg {
+                name: None,
+                value: receiver,
+                span,
+            }];
+            full.extend(args);
+            return Expr::new(
+                ExprKind::Call {
+                    callee: "TIME_DIFF".to_owned(),
+                    args: full,
                 },
                 span,
             );

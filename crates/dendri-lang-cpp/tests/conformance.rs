@@ -792,20 +792,19 @@ fn three_level_foreign_preservation_and_export_gate() {
     let ctx = BoardContext::arduino_uno_r3("mcu_uno");
 
     // All three Foreign levels in one sketch:
-    // 1. `class` and `struct` with methods -> `Decl::Foreign(F0)`
+    // 1. Template `class` and raw-pointer `struct` -> `Decl::Foreign(F0)`
     // 2. Direct AVR register `PORTB |= (1 << 5);` -> `Stmt::Foreign(F0)`
-    // 3. Unknown vendor intrinsic `__builtin_avr_nops(4)` / `arm.read()` -> `Expr::Foreign(F0)`
+    // 3. Unknown vendor intrinsic `__builtin_avr_read_adc()` -> `Expr::Foreign(F0)`
     let src = r#"#include <Arduino.h>
 
-class PidController {
+template <typename T>
+class RingBuffer {
 public:
-  float kp;
-  float step(float err) { return kp * err; }
+  T items[8];
 };
 
-struct MotorHelper {
-  int16_t speed;
-  void stop() { speed = 0; }
+struct RawRegs {
+  volatile uint8_t* ptr;
 };
 
 void loop() {
@@ -822,13 +821,13 @@ void loop() {
         sites
             .iter()
             .any(|s| s.level == dendri_frontend_core::ForeignLevel::Decl
-                && s.text.contains("class PidController"))
+                && s.text.contains("class RingBuffer"))
     );
     assert!(
         sites
             .iter()
             .any(|s| s.level == dendri_frontend_core::ForeignLevel::Decl
-                && s.text.contains("struct MotorHelper"))
+                && s.text.contains("struct RawRegs"))
     );
     assert!(
         sites
@@ -1661,6 +1660,7 @@ fn arb_board_bundle(int_bits: u8) -> impl Strategy<Value = BoardProgramBundle> {
                                     name: "x".to_owned(),
                                     direction: ParamDirection::In,
                                     ty: TypeRef::scalar(sc.clone()),
+                                    default_value: None,
                                 }],
                                 locals: vec![],
                                 body: PouBody::Statements(vec![Stmt::new(
@@ -2473,6 +2473,135 @@ void loop() {
         !bag.has_errors(),
         "unexpected validation errors on ESP32 + Pico C++ project: {:?}",
         bag.all()
+    );
+}
+
+#[test]
+fn cpp_asl_oop_v1_classes_inheritance_super_defaults_and_roundtrip() {
+    let fe = CppFrontend::new();
+    let ctx = BoardContext::raspberry_pi_pico("pico_oop");
+    let src = r#"#include <Arduino.h>
+
+struct IToggleable {
+  virtual ~IToggleable() = default;
+  virtual void toggle() = 0;
+};
+
+class Valve : public IToggleable {
+public:
+  static constexpr int32_t BASE_OFFSET = 7;
+  bool is_open = false;
+
+  virtual void set_open(bool opened) {
+    this->is_open = opened;
+  }
+
+  void toggle() override {
+    set_open(!this->is_open);
+  }
+};
+
+class ServoValve : public Valve {
+public:
+  int32_t angle = 0;
+  int32_t bias = 0;
+
+  ServoValve(int32_t initial_bias) : bias(initial_bias) {}
+
+  void set_open(bool opened, int32_t step = 90) {
+    Valve::set_open(opened);
+    if (opened) {
+      this->angle = step + this->bias;
+    } else {
+      this->angle = 0;
+    }
+  }
+};
+
+ServoValve valve(5);
+bool open_out = false;
+int32_t angle_out = 0;
+int32_t sum_out = 0;
+
+void setup() {
+  valve.toggle();
+}
+
+void loop() {
+  open_out = valve.is_open;
+  angle_out = valve.angle;
+  sum_out = valve.angle + Valve::BASE_OFFSET;
+}
+"#;
+    let parsed = fe
+        .parse(src, &ctx)
+        .expect("C++ asl-oop@1 class/inheritance/SUPER/default-param sketch must parse cleanly");
+    assert!(
+        collect_foreign_sites(&parsed.value.program).is_empty(),
+        "expected ZERO Foreign nodes in C++ OOP sketch, got: {:#?}",
+        collect_foreign_sites(&parsed.value.program)
+    );
+
+    // Must pass strict `dendri-validate` with `asl-oop@1`
+    let catalog = MemoryProfileCatalog::builtin_reference();
+    let proj = Project {
+        meta: ProjectMeta {
+            schema_version: "2.0".to_owned(),
+            asl_version: "0.1.0".to_owned(),
+            requires: vec!["asl-core@1".to_owned(), "asl-oop@1".to_owned()],
+            name: "CppOopTest".to_owned(),
+            author: "Test".to_owned(),
+            description: "C++ asl-oop@1 conformance".to_owned(),
+        },
+        libraries: vec![],
+        packs: vec![],
+        comments: vec![],
+        boards: vec![Board {
+            id: "pico_oop".to_owned(),
+            profile: "raspberry-pi-pico".to_owned(),
+            authoring_language: AuthoringLanguage::Cpp,
+            execution: ExecutionKind::Cooperative,
+            scan_period_us: None,
+            layout: BoardLayout::default(),
+            program: parsed.value.program.clone(),
+            comments: parsed.value.comments.clone(),
+            assumptions: parsed.value.assumptions.clone(),
+            presentation: parsed.value.presentation.clone(),
+            span: Span::default(),
+        }],
+        components: vec![],
+        wires: vec![],
+    };
+    let bag = validate_project(&proj, &catalog, &ValidateOptions::default());
+    assert!(
+        !bag.has_errors(),
+        "C++ asl-oop@1 program failed dendri-validate: {:#?}",
+        bag.all()
+    );
+
+    // Emit back to C++ and verify round-trip stability
+    let emitted = fe
+        .emit(&parsed.value, &ctx)
+        .expect("emit C++ asl-oop@1")
+        .value;
+    assert!(
+        emitted.contains("class ServoValve : public Valve"),
+        "expected `: public Valve` in emitted C++:\n{emitted}"
+    );
+    assert!(
+        emitted.contains("Valve::set_open(opened)"),
+        "expected `Valve::set_open(opened)` in emitted C++:\n{emitted}"
+    );
+    assert!(
+        emitted.contains("int32_t step = 90"),
+        "expected default parameter `int32_t step = 90` in emitted C++:\n{emitted}"
+    );
+    let reparsed = fe
+        .parse(&emitted, &ctx)
+        .expect("re-parse emitted C++ asl-oop@1");
+    assert!(
+        collect_foreign_sites(&reparsed.value.program).is_empty(),
+        "re-parsed emitted C++ OOP must have zero Foreign nodes"
     );
 }
 

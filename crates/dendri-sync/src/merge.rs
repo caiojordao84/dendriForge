@@ -525,6 +525,7 @@ pub(crate) const fn type_decl_id(td: &TypeDecl) -> &NodeId {
         TypeDecl::Struct { id, .. }
         | TypeDecl::Enum { id, .. }
         | TypeDecl::Interface { id, .. }
+        | TypeDecl::Extends { id, .. }
         | TypeDecl::Implements { id, .. }
         | TypeDecl::Foreign { id, .. } => id,
     }
@@ -535,7 +536,9 @@ fn type_decl_name(td: &TypeDecl) -> Option<&str> {
         TypeDecl::Struct { name, .. }
         | TypeDecl::Enum { name, .. }
         | TypeDecl::Interface { name, .. } => Some(name.as_str()),
-        TypeDecl::Implements { fb_name, .. } => Some(fb_name.as_str()),
+        TypeDecl::Extends { fb_name, .. } | TypeDecl::Implements { fb_name, .. } => {
+            Some(fb_name.as_str())
+        }
         TypeDecl::Foreign { name, .. } => name.as_deref(),
     }
 }
@@ -545,6 +548,7 @@ fn set_type_decl_id(td: &mut TypeDecl, new_id: NodeId) {
         TypeDecl::Struct { id, .. }
         | TypeDecl::Enum { id, .. }
         | TypeDecl::Interface { id, .. }
+        | TypeDecl::Extends { id, .. }
         | TypeDecl::Implements { id, .. }
         | TypeDecl::Foreign { id, .. } => {
             *id = new_id;

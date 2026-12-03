@@ -63,6 +63,7 @@ pub(crate) struct BoardTypeEnv<'a> {
     pub foreign_types: BTreeSet<String>,
     pub interfaces: BTreeMap<String, InterfaceDef>,
     pub fb_implements: BTreeMap<String, Vec<String>>,
+    pub fb_extends: BTreeMap<String, String>,
     pub user_fbs: BTreeMap<String, BTreeMap<String, TypeRef>>,
     pub user_fb_all_fields: BTreeMap<String, BTreeMap<String, TypeRef>>,
     pub fb_methods: BTreeMap<(String, String), MethodDef>,
@@ -201,19 +202,57 @@ impl<'a> BoardTypeEnv<'a> {
             .any(|b| self.interface_extends_rec(b, target, visited))
     }
 
-    /// Returns `true` if `fb_name` transitively implements `iface_name`.
+    /// Returns `true` if `fb_name` transitively implements `iface_name` (including via `EXTENDS`).
     fn fb_implements_interface(&self, fb_name: &str, iface_name: &str) -> bool {
-        let Some(ifaces) = self.fb_implements.get(fb_name) else {
-            return false;
-        };
-        ifaces
-            .iter()
-            .any(|declared| self.interface_extends(declared, iface_name))
+        let mut visited = BTreeSet::new();
+        let mut cur = fb_name;
+        while visited.insert(cur.to_owned()) {
+            if let Some(ifaces) = self.fb_implements.get(cur)
+                && ifaces
+                    .iter()
+                    .any(|declared| self.interface_extends(declared, iface_name))
+            {
+                return true;
+            }
+            let Some(parent) = self.fb_extends.get(cur) else {
+                break;
+            };
+            cur = parent.as_str();
+        }
+        false
     }
 
-    /// Type compatibility check including `asl-oop@1` interface conformance subtyping.
+    /// Returns `true` if `derived_fb` equals or transitively `EXTENDS` `base_fb`.
+    fn fb_extends_base(&self, derived_fb: &str, base_fb: &str) -> bool {
+        let mut visited = BTreeSet::new();
+        let mut cur = derived_fb;
+        while visited.insert(cur.to_owned()) {
+            if cur == base_fb {
+                return true;
+            }
+            let Some(parent) = self.fb_extends.get(cur) else {
+                break;
+            };
+            cur = parent.as_str();
+        }
+        false
+    }
+
+    /// Type compatibility check including `asl-oop@1` interface conformance and FB single inheritance.
     fn types_compatible(&self, expected: &TypeRef, actual: &TypeRef) -> bool {
         if types_compatible(expected, actual) {
+            return true;
+        }
+        if let (
+            TypeRef::Fb {
+                fb_kind: FbKind::User { fb_name: exp_fb },
+            },
+            TypeRef::Fb {
+                fb_kind: FbKind::User { fb_name: act_fb },
+            },
+        ) = (expected, actual)
+            && self.fb_extends_base(act_fb, exp_fb)
+        {
             return true;
         }
         if let TypeRef::Named { name: iface } = expected
@@ -307,6 +346,19 @@ impl<'a> BoardTypeEnv<'a> {
                     writable: true,
                 },
             );
+            if let Some(base_fb) = self.fb_extends.get(owner_fb) {
+                locals.insert(
+                    "SUPER".to_owned(),
+                    SymbolEntry::Param {
+                        ty: TypeRef::Fb {
+                            fb_kind: FbKind::User {
+                                fb_name: base_fb.clone(),
+                            },
+                        },
+                        writable: true,
+                    },
+                );
+            }
         } else if matches!(pou.kind, PouKind::Fb) {
             locals.insert(
                 "THIS".to_owned(),
@@ -319,6 +371,19 @@ impl<'a> BoardTypeEnv<'a> {
                     writable: true,
                 },
             );
+            if let Some(base_fb) = self.fb_extends.get(&pou.name) {
+                locals.insert(
+                    "SUPER".to_owned(),
+                    SymbolEntry::Param {
+                        ty: TypeRef::Fb {
+                            fb_kind: FbKind::User {
+                                fb_name: base_fb.clone(),
+                            },
+                        },
+                        writable: true,
+                    },
+                );
+            }
         }
 
         let mut own_decls = BTreeSet::new();
@@ -1387,7 +1452,8 @@ impl<'a> BoardTypeEnv<'a> {
             }
             TypeRef::Fb { fb_kind } => {
                 if let FbKind::User { fb_name } = fb_kind
-                    && owner == Some(fb_name.as_str())
+                    && owner
+                        .is_some_and(|o| o == fb_name.as_str() || self.fb_extends_base(o, fb_name))
                     && let Some(all_fields) = self.user_fb_all_fields.get(fb_name)
                     && let Some(ft) = all_fields.get(field)
                 {
@@ -1596,7 +1662,8 @@ impl<'a> BoardTypeEnv<'a> {
             }
         };
 
-        if args.len() != params.len() {
+        let min_required = params.iter().filter(|p| p.default_value.is_none()).count();
+        if args.len() < min_required || args.len() > params.len() {
             self.push_diag(
                 bag,
                 ErrorCode::ErrArityMismatch,
@@ -1695,7 +1762,8 @@ impl<'a> BoardTypeEnv<'a> {
 
         // 1. Check user-defined FC POUs
         if let Some((params, ret_ty)) = self.user_fcs.get(callee) {
-            if args.len() != params.len() {
+            let min_required = params.iter().filter(|p| p.default_value.is_none()).count();
+            if args.len() < min_required || args.len() > params.len() {
                 self.push_diag(
                     bag,
                     ErrorCode::ErrArityMismatch,
@@ -1858,6 +1926,49 @@ impl<'a> BoardTypeEnv<'a> {
                 return Some(resolved);
             }
             return Some(std_type_to_typeref(sig.return_type));
+        }
+
+        // 3. IEC 61131-3 explicit scalar conversions (`TO_<DST>` and `<SRC>_TO_<DST>`)
+        if let Some(dst_scalar) = parse_iec_cast_target(callee) {
+            if args.len() != 1 {
+                self.push_diag(
+                    bag,
+                    ErrorCode::ErrArityMismatch,
+                    span,
+                    format!("cast `{callee}` expects 1 argument, found {}", args.len()),
+                );
+            } else if let Some(arg) = args.first()
+                && let Some(actual) = self.infer_expr(&arg.value, None, locals, owner, bag)
+                && !matches!(
+                    actual,
+                    TypeRef::Scalar {
+                        ty: ScalarType::Bool
+                            | ScalarType::Sint
+                            | ScalarType::Int
+                            | ScalarType::Dint
+                            | ScalarType::Lint
+                            | ScalarType::Usint
+                            | ScalarType::Uint
+                            | ScalarType::Udint
+                            | ScalarType::Ulint
+                            | ScalarType::Byte
+                            | ScalarType::Word
+                            | ScalarType::Dword
+                            | ScalarType::Lword
+                            | ScalarType::Real
+                            | ScalarType::Lreal
+                            | ScalarType::Code { .. }
+                    }
+                )
+            {
+                self.push_diag(
+                    bag,
+                    ErrorCode::ErrInvalidCast,
+                    arg.span,
+                    format!("cannot convert `{actual}` via `{callee}`"),
+                );
+            }
+            return Some(TypeRef::scalar(dst_scalar));
         }
 
         self.push_diag(
@@ -2079,4 +2190,37 @@ pub(crate) fn hardware_binding_type(hw: &HardwareBinding) -> TypeRef {
         HardwareKind::PwmOut => TypeRef::scalar(ScalarType::Duty),
         HardwareKind::BusPin => TypeRef::scalar(ScalarType::Byte),
     }
+}
+
+fn parse_iec_scalar_name(s: &str) -> Option<ScalarType> {
+    match s {
+        "BOOL" => Some(ScalarType::Bool),
+        "SINT" => Some(ScalarType::Sint),
+        "INT" => Some(ScalarType::Int),
+        "DINT" => Some(ScalarType::Dint),
+        "LINT" => Some(ScalarType::Lint),
+        "USINT" => Some(ScalarType::Usint),
+        "UINT" => Some(ScalarType::Uint),
+        "UDINT" => Some(ScalarType::Udint),
+        "ULINT" => Some(ScalarType::Ulint),
+        "BYTE" => Some(ScalarType::Byte),
+        "WORD" => Some(ScalarType::Word),
+        "DWORD" => Some(ScalarType::Dword),
+        "LWORD" => Some(ScalarType::Lword),
+        "REAL" => Some(ScalarType::Real),
+        "LREAL" => Some(ScalarType::Lreal),
+        _ => None,
+    }
+}
+
+fn parse_iec_cast_target(callee: &str) -> Option<ScalarType> {
+    if let Some(dst) = callee.strip_prefix("TO_") {
+        return parse_iec_scalar_name(dst);
+    }
+    if let Some((src, dst)) = callee.split_once("_TO_")
+        && parse_iec_scalar_name(src).is_some()
+    {
+        return parse_iec_scalar_name(dst);
+    }
+    None
 }

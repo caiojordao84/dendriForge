@@ -803,7 +803,9 @@ fn run_import_dir(
         .any(|td| {
             matches!(
                 td,
-                dendri_ast::TypeDecl::Interface { .. } | dendri_ast::TypeDecl::Implements { .. }
+                dendri_ast::TypeDecl::Interface { .. }
+                    | dendri_ast::TypeDecl::Extends { .. }
+                    | dendri_ast::TypeDecl::Implements { .. }
             )
         })
         || bundle

@@ -158,13 +158,57 @@ pub enum ParamDirection {
     Out,
 }
 
-/// Typed parameter declaration on a POU (`FC` or `FB`).
+/// Typed parameter declaration on a POU (`FC`, `FB`, or `Method`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ParamDecl {
     pub name: String,
     pub direction: ParamDirection,
     pub ty: TypeRef,
+    /// Optional canonical literal default value (`"1000"`, `"false"`, `"1.5"`, `"\"OK\""`)
+    /// for trailing optional arguments across Python, C++, IEC ST, and Rust.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_value: Option<String>,
+}
+
+impl ParamDecl {
+    /// Parses `default_value` into a typed [`crate::Literal`] when present and well-formed.
+    #[must_use]
+    pub fn parse_default_literal(&self) -> Option<crate::Literal> {
+        let raw = self.default_value.as_deref()?.trim();
+        if raw.eq_ignore_ascii_case("true") {
+            return Some(crate::Literal::Bool(true));
+        }
+        if raw.eq_ignore_ascii_case("false") {
+            return Some(crate::Literal::Bool(false));
+        }
+        if let Some(stripped) = raw
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        {
+            return Some(crate::Literal::String(stripped.to_owned()));
+        }
+        if let Ok(i) = raw.parse::<i128>() {
+            return Some(crate::Literal::Int(i));
+        }
+        if let Ok(f) = raw.parse::<f64>() {
+            return Some(crate::Literal::Float(f));
+        }
+        None
+    }
+
+    /// Formats a [`crate::Literal`] into the canonical `default_value` string form.
+    #[must_use]
+    pub fn format_default_literal(lit: &crate::Literal) -> Option<String> {
+        match lit {
+            crate::Literal::Bool(b) => Some(if *b { "true" } else { "false" }.to_owned()),
+            crate::Literal::Int(i) => Some(i.to_string()),
+            crate::Literal::Float(f) => Some(format!("{f}")),
+            crate::Literal::String(s) => Some(format!("\"{s}\"")),
+            crate::Literal::TimeUs(_) => None,
+        }
+    }
 }
 
 /// First-class structural POU body (`01` §2.5, ADR-026).

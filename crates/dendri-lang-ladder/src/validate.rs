@@ -199,6 +199,7 @@ impl<'a> LadderValidator<'a> {
             }
             TypeDecl::Enum { id, span, .. }
             | TypeDecl::Interface { id, span, .. }
+            | TypeDecl::Extends { id, span, .. }
             | TypeDecl::Implements { id, span, .. }
             | TypeDecl::Foreign { id, span, .. } => {
                 self.record_id(id, *span);

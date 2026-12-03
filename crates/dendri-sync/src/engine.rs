@@ -1517,6 +1517,7 @@ fn build_export_bundle(
                     TypeDecl::Struct { .. }
                     | TypeDecl::Enum { .. }
                     | TypeDecl::Interface { .. }
+                    | TypeDecl::Extends { .. }
                     | TypeDecl::Implements { .. } => true,
                     TypeDecl::Foreign { name, .. } => name
                         .as_deref()
@@ -1591,6 +1592,7 @@ fn type_decl_id(td: &TypeDecl) -> &NodeId {
         TypeDecl::Struct { id, .. }
         | TypeDecl::Enum { id, .. }
         | TypeDecl::Interface { id, .. }
+        | TypeDecl::Extends { id, .. }
         | TypeDecl::Implements { id, .. }
         | TypeDecl::Foreign { id, .. } => id,
     }
@@ -1661,6 +1663,7 @@ fn prefix_module_bundle_ids(bundle: &mut BoardProgramBundle, prefix: &str) {
             TypeDecl::Struct { id, .. }
             | TypeDecl::Enum { id, .. }
             | TypeDecl::Interface { id, .. }
+            | TypeDecl::Extends { id, .. }
             | TypeDecl::Implements { id, .. }
             | TypeDecl::Foreign { id, .. } => prefix_id(id, prefix),
         }
@@ -1706,7 +1709,9 @@ fn collect_module_exports(prog: &BoardProgram) -> Vec<String> {
             | TypeDecl::Enum { name, .. }
             | TypeDecl::Interface { name, .. } => push_unique(name),
             TypeDecl::Foreign { name: Some(n), .. } => push_unique(n),
-            TypeDecl::Implements { .. } | TypeDecl::Foreign { name: None, .. } => {}
+            TypeDecl::Extends { .. }
+            | TypeDecl::Implements { .. }
+            | TypeDecl::Foreign { name: None, .. } => {}
         }
     }
     for d in &prog.data {

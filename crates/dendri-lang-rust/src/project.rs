@@ -48,17 +48,36 @@ pub fn parse_multi_file_project(
         ]
     })?;
 
-    // Pre-scan all `.rs` files for `trait` and FB `struct` names so cross-module FB fields
-    // (e.g. `pub ctrl: LevelController` in `src/main.rs`) resolve as `TypeRef::Fb`.
+    // Pre-scan all `.rs` files for `trait` and FB `struct` names and collect known module paths
+    // so `use crate::control::helper::step_val;` cleanly separates module path from lowercase fn items.
     let mut external_fbs = BTreeSet::new();
     let mut external_ifaces = BTreeSet::new();
     for &src in normalized.values() {
         crate::parser::prescan_external_symbols(src, &mut external_fbs, &mut external_ifaces);
     }
 
+    let mut non_entry: Vec<(String, String, &str)> = Vec::new();
+    let mut known_modules: BTreeSet<String> = BTreeSet::new();
+    for (rel, &src) in &normalized {
+        if rel == &entry_path {
+            continue;
+        }
+        let mod_name = module_name_from_rel_path(rel);
+        if !mod_name.is_empty() {
+            known_modules.insert(mod_name.clone());
+            non_entry.push((rel.clone(), mod_name, src));
+        }
+    }
+
     let entry_src = normalized.get(&entry_path).copied().unwrap_or("");
-    let mut main_out =
-        crate::parser::parse_rust_with_externals(entry_src, ctx, &external_fbs, &external_ifaces)?;
+    let mut main_out = crate::parser::parse_rust_with_context(
+        entry_src,
+        ctx,
+        &external_fbs,
+        &external_ifaces,
+        &known_modules,
+        None,
+    )?;
     for p in &main_out.value.program.pous {
         main_out
             .value
@@ -67,23 +86,14 @@ pub fn parse_multi_file_project(
             .insert(p.id.clone(), entry_path.clone());
     }
 
-    let mut non_entry: Vec<(String, String, &str)> = Vec::new();
-    for (rel, &src) in &normalized {
-        if rel == &entry_path {
-            continue;
-        }
-        let mod_name = module_name_from_rel_path(rel);
-        if !mod_name.is_empty() {
-            non_entry.push((rel.clone(), mod_name, src));
-        }
-    }
-
     for (idx, (rel_path, mod_name, mod_src)) in non_entry.iter().enumerate() {
-        let mut mod_out = crate::parser::parse_rust_with_externals(
+        let mut mod_out = crate::parser::parse_rust_with_context(
             mod_src,
             ctx,
             &external_fbs,
             &external_ifaces,
+            &known_modules,
+            Some(mod_name.as_str()),
         )?;
         main_out.diagnostics.extend(mod_out.diagnostics);
 
@@ -286,6 +296,7 @@ fn type_decl_id(td: &TypeDecl) -> &NodeId {
         TypeDecl::Struct { id, .. }
         | TypeDecl::Enum { id, .. }
         | TypeDecl::Interface { id, .. }
+        | TypeDecl::Extends { id, .. }
         | TypeDecl::Implements { id, .. }
         | TypeDecl::Foreign { id, .. } => id,
     }
@@ -344,6 +355,7 @@ fn prefix_bundle_ids(bundle: &mut BoardProgramBundle, prefix: &str) {
             TypeDecl::Struct { id, .. }
             | TypeDecl::Enum { id, .. }
             | TypeDecl::Interface { id, .. }
+            | TypeDecl::Extends { id, .. }
             | TypeDecl::Implements { id, .. }
             | TypeDecl::Foreign { id, .. } => prefix_id(id, prefix),
         }

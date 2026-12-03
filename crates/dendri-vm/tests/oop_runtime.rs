@@ -347,3 +347,185 @@ value = "counter.Read()"
     assert_eq!(vm.get_global("result"), Some(&Value::Dint(11)));
     Ok(())
 }
+
+#[test]
+fn fb_extends_super_virtual_dispatch_and_default_params() -> Result<(), String> {
+    let toml = r#"
+[project]
+schema_version = "2.0"
+asl_version = "0.1.0"
+requires = ["asl-core@1", "asl-oop@1"]
+name = "ExtendsSuperRuntime"
+
+[[boards]]
+id = "plc_ext"
+profile = "plc-1200-open-1214"
+authoring_language = "st"
+execution = "plc_scan"
+scan_period_us = 10000
+
+[boards.program]
+imports = ["std.iec.timers"]
+
+[[boards.program.types]]
+kind = "extends"
+id = "n_ext_servo"
+fb_name = "ServoValve"
+base_fb = "Valve"
+
+[[boards.program.data]]
+id = "n_d_v"
+name = "valve"
+scope = "var"
+ty = { kind = "fb", fb_kind = { name = "user", fb_name = "ServoValve" } }
+
+[[boards.program.data]]
+id = "n_d_open"
+name = "open_after"
+scope = "var"
+ty = { kind = "scalar", ty = { name = "bool" } }
+
+[[boards.program.data]]
+id = "n_d_ang"
+name = "angle_after"
+scope = "var"
+ty = { kind = "scalar", ty = { name = "dint" } }
+
+[[boards.program.data]]
+id = "n_d_sum"
+name = "const_plus_angle"
+scope = "var"
+ty = { kind = "scalar", ty = { name = "dint" } }
+
+[[boards.program.pous]]
+id = "n_fb_valve"
+name = "Valve"
+kind = { pou_kind = "fb" }
+body_kind = "statements"
+[[boards.program.pous.locals]]
+id = "n_l_open"
+name = "is_open"
+scope = "var"
+ty = { kind = "scalar", ty = { name = "bool" } }
+initial = "false"
+[[boards.program.pous.locals]]
+id = "n_l_const"
+name = "BASE_OFFSET"
+scope = "const"
+ty = { kind = "scalar", ty = { name = "dint" } }
+initial = "7"
+
+[[boards.program.pous]]
+id = "n_m_v_set"
+name = "set_open"
+kind = { pou_kind = "method", owner_fb = "Valve", access = "public", return_type = { kind = "void" } }
+body_kind = "statements"
+[[boards.program.pous.params]]
+name = "opened"
+direction = "in"
+ty = { kind = "scalar", ty = { name = "bool" } }
+[[boards.program.pous.body]]
+kind = "assign"
+id = "n_sv_set"
+target = "THIS.is_open"
+value = "opened"
+
+[[boards.program.pous]]
+id = "n_m_v_tog"
+name = "toggle"
+kind = { pou_kind = "method", owner_fb = "Valve", access = "public", return_type = { kind = "void" } }
+body_kind = "statements"
+[[boards.program.pous.body]]
+kind = "method_call"
+id = "n_sv_tog"
+receiver = "THIS"
+method = "set_open"
+args = [{ value = "NOT THIS.is_open" }]
+
+[[boards.program.pous]]
+id = "n_fb_servo"
+name = "ServoValve"
+kind = { pou_kind = "fb" }
+body_kind = "statements"
+[[boards.program.pous.locals]]
+id = "n_l_angle"
+name = "angle"
+scope = "var"
+ty = { kind = "scalar", ty = { name = "dint" } }
+initial = "15"
+
+[[boards.program.pous]]
+id = "n_m_s_set"
+name = "set_open"
+kind = { pou_kind = "method", owner_fb = "ServoValve", access = "public", return_type = { kind = "void" } }
+body_kind = "statements"
+[[boards.program.pous.params]]
+name = "opened"
+direction = "in"
+ty = { kind = "scalar", ty = { name = "bool" } }
+[[boards.program.pous.params]]
+name = "step"
+direction = "in"
+ty = { kind = "scalar", ty = { name = "dint" } }
+default_value = "90"
+[[boards.program.pous.body]]
+kind = "method_call"
+id = "n_ss_super"
+receiver = "SUPER"
+method = "set_open"
+args = [{ value = "opened" }]
+[[boards.program.pous.body]]
+kind = "if"
+id = "n_ss_if"
+condition = "opened"
+[[boards.program.pous.body.then_body]]
+kind = "assign"
+id = "n_ss_t"
+target = "THIS.angle"
+value = "step"
+[[boards.program.pous.body.else_body]]
+kind = "assign"
+id = "n_ss_e"
+target = "THIS.angle"
+value = "0"
+
+[[boards.program.pous]]
+id = "n_ob_main"
+name = "OB_MAIN"
+kind = { pou_kind = "ob", ob = { type = "main" } }
+body_kind = "statements"
+[[boards.program.pous.body]]
+kind = "method_call"
+id = "n_sm1"
+receiver = "valve"
+method = "toggle"
+args = []
+[[boards.program.pous.body]]
+kind = "assign"
+id = "n_sm2"
+target = "open_after"
+value = "valve.is_open"
+[[boards.program.pous.body]]
+kind = "assign"
+id = "n_sm3"
+target = "angle_after"
+value = "valve.angle"
+[[boards.program.pous.body]]
+kind = "assign"
+id = "n_sm4"
+target = "const_plus_angle"
+value = "valve.BASE_OFFSET + valve.angle"
+"#;
+
+    let mut vm = load_board(toml, VmConfig::default())?;
+    let mut io = MemoryBoardIo::default();
+    vm.run_plc_scan(10_000, &mut io)
+        .map_err(|e| format!("{e:?}"))?;
+
+    // Inherited `toggle()` dynamically dispatches to `ServoValve.set_open(TRUE)` with default `step = 90`,
+    // which calls `SUPER.set_open(TRUE)` -> sets `is_open = true` and `angle = 90`, plus inherited `BASE_OFFSET = 7`.
+    assert_eq!(vm.get_global("open_after"), Some(&Value::Bool(true)));
+    assert_eq!(vm.get_global("angle_after"), Some(&Value::Dint(90)));
+    assert_eq!(vm.get_global("const_plus_angle"), Some(&Value::Dint(97)));
+    Ok(())
+}

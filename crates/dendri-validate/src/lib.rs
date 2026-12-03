@@ -615,6 +615,7 @@ fn validate_board(
         enums: BTreeMap::new(),
         foreign_types: BTreeSet::new(),
         interfaces: BTreeMap::new(),
+        fb_extends: BTreeMap::new(),
         fb_implements: BTreeMap::new(),
         user_fbs: BTreeMap::new(),
         user_fb_all_fields: BTreeMap::new(),
@@ -629,6 +630,7 @@ fn validate_board(
         .iter()
         .chain(board.program.modules.iter().flat_map(|m| m.types.iter()));
     let mut seen_types = BTreeSet::new();
+    let mut pending_extends: Vec<(&str, &str, Span)> = Vec::new();
     let mut pending_implements: Vec<(&str, &[String], Span)> = Vec::new();
     for td in all_types {
         match td {
@@ -725,6 +727,24 @@ fn validate_board(
                         span: *span,
                     },
                 );
+            }
+            TypeDecl::Extends {
+                fb_name,
+                base_fb,
+                span,
+                ..
+            } => {
+                if !has_oop_cap {
+                    push(
+                        bag,
+                        ErrorCode::ErrUnsupportedCapability,
+                        *span,
+                        format!(
+                            "`EXTENDS` clause on `{fb_name}` requires capability `asl-oop@1` in `[meta].requires`"
+                        ),
+                    );
+                }
+                pending_extends.push((fb_name.as_str(), base_fb.as_str(), *span));
             }
             TypeDecl::Implements {
                 fb_name,
@@ -887,6 +907,9 @@ fn validate_board(
                 let mut fb_all_fields = fb_fields.clone();
                 for l in &pou.locals {
                     fb_all_fields.insert(l.name.clone(), l.ty.clone());
+                    if l.scope != dendri_ast::StorageScope::Temp && !l.name.starts_with('_') {
+                        fb_fields.insert(l.name.clone(), l.ty.clone());
+                    }
                 }
                 env.user_fbs.insert(pou.name.clone(), fb_fields);
                 env.user_fb_all_fields
@@ -954,7 +977,13 @@ fn validate_board(
     }
 
     // 5b. Validate `asl-oop@1` interfaces, extends acyclicity, method owners, and `IMPLEMENTS` contracts
-    validate_oop_contracts(&mut env, &pending_methods, &pending_implements, bag);
+    validate_oop_contracts(
+        &mut env,
+        &pending_methods,
+        &pending_extends,
+        &pending_implements,
+        bag,
+    );
 
     // 6. Validate data declarations & every POU body (honoring per-module stdlib imports)
     let empty_locals = BTreeMap::new();
@@ -1026,6 +1055,7 @@ fn validate_board(
 fn validate_oop_contracts(
     env: &mut BoardTypeEnv<'_>,
     pending_methods: &[(&str, &str, Span)],
+    pending_extends: &[(&str, &str, Span)],
     pending_implements: &[(&str, &[String], Span)],
     bag: &mut DiagnosticBag,
 ) {
@@ -1076,6 +1106,106 @@ fn validate_oop_contracts(
                     "method `{method_name}` declares unknown owner Function Block `{owner_fb}`"
                 ),
             );
+        }
+    }
+
+    // 2b. Validate `EXTENDS` clauses (single inheritance, acyclicity) and propagate inherited fields/methods
+    for &(fb_name, base_fb, span) in pending_extends {
+        if !env.user_fbs.contains_key(fb_name) {
+            env.push_diag(
+                bag,
+                ErrorCode::ErrUnknownType,
+                span,
+                format!("`EXTENDS` references unknown Function Block `{fb_name}`"),
+            );
+            continue;
+        }
+        if !env.user_fbs.contains_key(base_fb) {
+            env.push_diag(
+                bag,
+                ErrorCode::ErrUnknownType,
+                span,
+                format!("Function Block `{fb_name}` extends unknown Function Block `{base_fb}`"),
+            );
+            continue;
+        }
+        if env
+            .fb_extends
+            .insert(fb_name.to_owned(), base_fb.to_owned())
+            .is_some()
+        {
+            env.push_diag(
+                bag,
+                ErrorCode::ErrDuplicateDecl,
+                span,
+                format!("Function Block `{fb_name}` declares multiple `EXTENDS` base classes"),
+            );
+        }
+    }
+    for &(fb_name, _, span) in pending_extends {
+        let mut visiting = BTreeSet::new();
+        let mut cur = fb_name;
+        while let Some(next) = env.fb_extends.get(cur) {
+            if !visiting.insert(cur) {
+                env.push_diag(
+                    bag,
+                    ErrorCode::ErrImportCycle,
+                    span,
+                    format!("cyclic Function Block inheritance involving `{fb_name}`"),
+                );
+                break;
+            }
+            if next == fb_name {
+                env.push_diag(
+                    bag,
+                    ErrorCode::ErrImportCycle,
+                    span,
+                    format!("cyclic Function Block inheritance involving `{fb_name}`"),
+                );
+                break;
+            }
+            cur = next.as_str();
+        }
+    }
+    let derived_fbs: Vec<String> = env.fb_extends.keys().cloned().collect();
+    for fb_name in &derived_fbs {
+        let mut ancestors = Vec::new();
+        let mut visited = BTreeSet::new();
+        visited.insert(fb_name.clone());
+        let mut cur = fb_name.as_str();
+        while let Some(base) = env.fb_extends.get(cur) {
+            if !visited.insert(base.clone()) {
+                break;
+            }
+            ancestors.push(base.clone());
+            cur = base.as_str();
+        }
+        for ancestor in &ancestors {
+            if let Some(anc_pub) = env.user_fbs.get(ancestor).cloned()
+                && let Some(dst_pub) = env.user_fbs.get_mut(fb_name)
+            {
+                for (fname, fty) in anc_pub {
+                    dst_pub.entry(fname).or_insert(fty);
+                }
+            }
+            if let Some(anc_all) = env.user_fb_all_fields.get(ancestor).cloned()
+                && let Some(dst_all) = env.user_fb_all_fields.get_mut(fb_name)
+            {
+                for (fname, fty) in anc_all {
+                    dst_all.entry(fname).or_insert(fty);
+                }
+            }
+            let anc_methods: Vec<(String, MethodDef)> = env
+                .fb_methods
+                .iter()
+                .filter(|((owner, _), _)| owner == ancestor)
+                .map(|((_, mname), mdef)| (mname.clone(), mdef.clone()))
+                .collect();
+            for (mname, mdef) in anc_methods {
+                env.fb_methods
+                    .entry((fb_name.clone(), mname))
+                    .or_insert(mdef);
+            }
         }
     }
 
@@ -1700,6 +1830,7 @@ fn collect_board_node_ids(
             TypeDecl::Struct { id, span, .. }
             | TypeDecl::Enum { id, span, .. }
             | TypeDecl::Interface { id, span, .. }
+            | TypeDecl::Extends { id, span, .. }
             | TypeDecl::Implements { id, span, .. }
             | TypeDecl::Foreign { id, span, .. } => record(id, *span),
         }
@@ -1714,6 +1845,7 @@ fn collect_board_node_ids(
                 TypeDecl::Struct { id, span, .. }
                 | TypeDecl::Enum { id, span, .. }
                 | TypeDecl::Interface { id, span, .. }
+                | TypeDecl::Extends { id, span, .. }
                 | TypeDecl::Implements { id, span, .. }
                 | TypeDecl::Foreign { id, span, .. } => record(id, *span),
             }

@@ -711,6 +711,17 @@ impl Normalizer {
                 interfaces: interfaces.clone(),
                 span: Span::default(),
             },
+            TypeDecl::Extends {
+                id,
+                fb_name,
+                base_fb,
+                span: _,
+            } => TypeDecl::Extends {
+                id: self.id(id),
+                fb_name: fb_name.clone(),
+                base_fb: base_fb.clone(),
+                span: Span::default(),
+            },
             TypeDecl::Foreign {
                 id,
                 name,

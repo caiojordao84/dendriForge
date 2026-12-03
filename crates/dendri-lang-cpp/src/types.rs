@@ -224,11 +224,12 @@ pub(crate) fn format_cpp_var_declarator(
     }
 }
 
-/// Formats a POU parameter declaration for C++ (`T name` for `In`, `T& name` for `InOut`/`Out`).
+/// Formats a POU parameter declaration for C++ (`T name` for `In`, `T& name` for `InOut`/`Out`),
+/// including any optional literal default value (`= 1000`).
 #[must_use]
 pub(crate) fn format_cpp_param(param: &ParamDecl, ctx: &BoardContext) -> String {
     let by_ref = matches!(param.direction, ParamDirection::InOut | ParamDirection::Out);
-    match &param.ty {
+    let mut base = match &param.ty {
         TypeRef::Scalar {
             ty: ScalarType::String { .. },
         } => format!("const char* {}", param.name),
@@ -247,7 +248,32 @@ pub(crate) fn format_cpp_param(param: &ParamDecl, ctx: &BoardContext) -> String 
                 format!("{ty_str} {}", param.name)
             }
         }
+    };
+    if let Some(lit) = param.parse_default_literal() {
+        let lit_str = match lit {
+            dendri_ast::Literal::Bool(b) => {
+                if b {
+                    "true".to_owned()
+                } else {
+                    "false".to_owned()
+                }
+            }
+            dendri_ast::Literal::Int(n) => n.to_string(),
+            dendri_ast::Literal::Float(f) => {
+                let s = format!("{f}");
+                if s.contains('.') || s.contains('e') || s.contains('E') {
+                    s
+                } else {
+                    format!("{s}.0")
+                }
+            }
+            dendri_ast::Literal::TimeUs(us) => (us / 1_000).to_string(),
+            dendri_ast::Literal::String(s) => format!("\"{}\"", s.replace('"', "\\\"")),
+        };
+        base.push_str(" = ");
+        base.push_str(&lit_str);
     }
+    base
 }
 
 /// Returns `true` iff `actual` is assignable/compatible with `expected` under strict ASL/C++ rules.

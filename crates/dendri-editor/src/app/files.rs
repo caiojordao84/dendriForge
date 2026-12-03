@@ -1781,7 +1781,12 @@ fn project_from_bundle(
         .types
         .iter()
         .chain(bundle.program.modules.iter().flat_map(|m| m.types.iter()))
-        .any(|td| matches!(td, TypeDecl::Interface { .. } | TypeDecl::Implements { .. }))
+        .any(|td| {
+            matches!(
+                td,
+                TypeDecl::Interface { .. } | TypeDecl::Extends { .. } | TypeDecl::Implements { .. }
+            )
+        })
         || bundle
             .program
             .pous

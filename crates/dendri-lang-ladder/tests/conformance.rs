@@ -619,6 +619,7 @@ fn roundtrip_all_fb_compare_call_and_foreign_boxes() {
                     name: "x".to_owned(),
                     direction: ParamDirection::In,
                     ty: TypeRef::scalar(ScalarType::Dint),
+                    default_value: None,
                 }],
                 locals: vec![dint_var("n_loc_acc", "acc", 0)],
                 body: PouBody::Statements(vec![

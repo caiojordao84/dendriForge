@@ -992,7 +992,12 @@ impl CodeStudio {
                         .iter()
                         .chain(board.program.modules.iter().flat_map(|m| m.types.iter()))
                         .any(|td| {
-                            matches!(td, TypeDecl::Interface { .. } | TypeDecl::Implements { .. })
+                            matches!(
+                                td,
+                                TypeDecl::Interface { .. }
+                                    | TypeDecl::Extends { .. }
+                                    | TypeDecl::Implements { .. }
+                            )
                         })
                         || board
                             .program
@@ -1548,6 +1553,7 @@ fn root_display_path(board: &Board, tab: Tab) -> String {
             TypeDecl::Struct { id, .. }
             | TypeDecl::Enum { id, .. }
             | TypeDecl::Interface { id, .. }
+            | TypeDecl::Extends { id, .. }
             | TypeDecl::Implements { id, .. }
             | TypeDecl::Foreign { id, .. } => id,
         };
@@ -2014,6 +2020,9 @@ fn type_symbol(decl: &TypeDecl) -> String {
         TypeDecl::Struct { name, .. } => format!("Type {name}"),
         TypeDecl::Enum { name, .. } => format!("Type {name}"),
         TypeDecl::Interface { name, .. } => format!("Interface {name}"),
+        TypeDecl::Extends {
+            fb_name, base_fb, ..
+        } => format!("Extends {fb_name} : {base_fb}"),
         TypeDecl::Implements {
             fb_name,
             interfaces,
@@ -2031,6 +2040,7 @@ fn foreign_line(decl: &TypeDecl) -> Option<String> {
         TypeDecl::Struct { .. }
         | TypeDecl::Enum { .. }
         | TypeDecl::Interface { .. }
+        | TypeDecl::Extends { .. }
         | TypeDecl::Implements { .. } => None,
         TypeDecl::Foreign {
             name,

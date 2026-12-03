@@ -1155,6 +1155,7 @@ fn foreign_in_type(decl: &TypeDecl) -> u32 {
         TypeDecl::Struct { .. }
         | TypeDecl::Enum { .. }
         | TypeDecl::Interface { .. }
+        | TypeDecl::Extends { .. }
         | TypeDecl::Implements { .. } => 0,
         TypeDecl::Foreign { .. } => 1,
     }

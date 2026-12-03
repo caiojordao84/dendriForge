@@ -393,10 +393,10 @@ static IEC_CONVERT_FNS: &[StdFnSig] = &[
     StdFnSig {
         name: "TIME_DIFF",
         params: &[
-            p("NOW", ParamDir::In, StdTypeRef::Time),
-            p("PREV", ParamDir::In, StdTypeRef::Time),
+            p("NOW", ParamDir::In, StdTypeRef::Any),
+            p("PREV", ParamDir::In, StdTypeRef::Any),
         ],
-        return_type: StdTypeRef::Time,
+        return_type: StdTypeRef::Any,
     },
 ];
 
@@ -536,12 +536,12 @@ static ARDUINO_GPIO_FNS: &[StdFnSig] = &[
 static ARDUINO_TIME_FNS: &[StdFnSig] = &[
     StdFnSig {
         name: "WAIT_TIME",
-        params: &[p("DURATION_MS", ParamDir::In, StdTypeRef::Udint)],
+        params: &[p("DURATION_MS", ParamDir::In, StdTypeRef::AnyNum)],
         return_type: StdTypeRef::Void,
     },
     StdFnSig {
         name: "WAIT_TIME_US",
-        params: &[p("DURATION_US", ParamDir::In, StdTypeRef::Ulint)],
+        params: &[p("DURATION_US", ParamDir::In, StdTypeRef::AnyNum)],
         return_type: StdTypeRef::Void,
     },
     StdFnSig {

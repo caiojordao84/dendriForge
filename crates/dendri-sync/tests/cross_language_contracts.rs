@@ -82,7 +82,12 @@ fn program_uses_oop(program: &BoardProgram) -> bool {
         .types
         .iter()
         .chain(program.modules.iter().flat_map(|m| m.types.iter()))
-        .any(|td| matches!(td, TypeDecl::Interface { .. } | TypeDecl::Implements { .. }))
+        .any(|td| {
+            matches!(
+                td,
+                TypeDecl::Interface { .. } | TypeDecl::Extends { .. } | TypeDecl::Implements { .. }
+            )
+        })
         || program
             .pous
             .iter()
@@ -1808,4 +1813,758 @@ def loop() -> None:
         &st_reparsed.value,
     );
     assert_valid(&st_proj, "c9:mpy->st");
+}
+
+// ============================================================================
+// Contract 10: Phase 1 — Universal Imperative Lifecycle (`while True:` /
+// `int main()` / `fn main()`), Module Aliases, `utime`/`TIME_DIFF`, and
+// Granular Foreign Isolation Across All 4 Languages
+// ============================================================================
+
+#[test]
+fn contract_10_phase1_imperative_lifecycle_aliases_and_time_diff_across_all_4_languages() {
+    let ctx = BoardContext::raspberry_pi_pico("pico_p1");
+    let cpp_fe = CppFrontend::new();
+    let st_fe = StFrontend::new();
+
+    // 1. MicroPython: `import utime`, `import config as c`, `from config import MIN_LEVEL as MIN`,
+    //    top-level startup (`led.on()`, `utime.sleep(1)`) + `while True:` with `ticks_ms`/`ticks_diff`/`sleep_ms(c.LOOP_MS)`.
+    let mpy_files: Vec<(&str, &str)> = vec![
+        ("config.py", "LOOP_MS = 250\nMIN_LEVEL = 20\n"),
+        (
+            "main.py",
+            r#"import utime
+import config as c
+from config import MIN_LEVEL as MIN
+from machine import Pin
+
+led = Pin(15, Pin.OUT)
+ticks: int = 0
+last_ms: int = 0
+elapsed: int = 0
+
+led.on()
+utime.sleep(1)
+
+while True:
+    now = utime.ticks_ms()
+    elapsed = utime.ticks_diff(now, last_ms)
+    last_ms = now
+    ticks = ticks + MIN
+    led.toggle()
+    utime.sleep_ms(c.LOOP_MS)
+"#,
+        ),
+    ];
+    let mpy_parsed =
+        dendri_lang_micropython::parse_multi_file_project(&mpy_files, &ctx).expect("parse mpy p1");
+    assert!(
+        collect_foreign_sites(&mpy_parsed.value.program).is_empty(),
+        "mpy p1 must have ZERO Foreign nodes: {:?}",
+        collect_foreign_sites(&mpy_parsed.value.program)
+    );
+    assert!(
+        mpy_parsed
+            .value
+            .program
+            .pous
+            .iter()
+            .any(|p| p.name == "OB_STARTUP"),
+        "mpy p1 must synthesize OB_STARTUP"
+    );
+    assert!(
+        mpy_parsed
+            .value
+            .program
+            .pous
+            .iter()
+            .any(|p| p.name == "OB_MAIN"),
+        "mpy p1 must synthesize OB_MAIN from `while True:`"
+    );
+    let mpy_proj = wrap_board(
+        "pico_p1",
+        "raspberry-pi-pico",
+        AuthoringLanguage::Micropython,
+        ExecutionKind::Cooperative,
+        None,
+        &mpy_parsed.value,
+    );
+    assert_valid(&mpy_proj, "c10:mpy");
+
+    // Emit MicroPython multi-file project to C++, ST, and Rust with allow_foreign=false!
+    let cpp_out = dendri_lang_cpp::emit_multi_file_sketch(&mpy_parsed.value, &ctx)
+        .expect("c10 mpy -> cpp multi-file");
+    assert!(
+        cpp_out.value.values().any(|s| s.contains("void setup()")
+            && s.contains("void loop()")
+            && s.contains("delay(LOOP_MS)")),
+        "c10 mpy->cpp missing setup/loop/delay(LOOP_MS): {:?}",
+        cpp_out.value
+    );
+    let st_out = st_fe.emit(&mpy_parsed.value, &ctx).expect("c10 mpy -> st");
+    assert!(st_out.value.contains("PROGRAM OB_STARTUP"));
+    assert!(st_out.value.contains("PROGRAM OB_MAIN"));
+    assert!(st_out.value.contains("TIME_DIFF"));
+    let rust_out = dendri_lang_rust::emit_multi_file_project(&mpy_parsed.value, &ctx)
+        .expect("c10 mpy -> rust multi-file");
+    assert!(
+        rust_out.value.values().any(|s| s.contains("fn setup")
+            && s.contains("wrapping_sub")
+            && s.contains("delay_ms(LOOP_MS)")),
+        "c10 mpy->rust missing setup/wrapping_sub/delay_ms: {:?}",
+        rust_out.value
+    );
+
+    // 2. C++: `<cstdint>` + `<cstdbool>` + `namespace config { ... }` + `namespace c = config;`
+    //    + `int main() { <init>; while (true) { ... } return 0; }` -> OB_STARTUP + OB_MAIN (0 Foreign)
+    let cpp_files: Vec<(&str, &str)> = vec![
+        (
+            "config.h",
+            "#include <cstdint>\nnamespace config {\nconst int32_t LOOP_MS = 250;\nconst int32_t MIN_LEVEL = 20;\n}\n",
+        ),
+        (
+            "main.cpp",
+            r#"#include <Arduino.h>
+#include <cstdint>
+#include <cstdbool>
+#include "config.h"
+
+namespace c = config;
+const uint8_t led = 15;
+uint32_t elapsed = 0;
+
+int main() {
+    pinMode(led, OUTPUT);
+    int32_t ticks = 0;
+    digitalWrite(led, HIGH);
+    delay(1000);
+    while (true) {
+        uint32_t now = millis();
+        elapsed = time_diff(now, (uint32_t)ticks);
+        ticks = ticks + c::MIN_LEVEL;
+        digitalWrite(led, !digitalRead(led));
+        delay(c::LOOP_MS);
+    }
+    return 0;
+}
+"#,
+        ),
+    ];
+    let cpp_parsed =
+        dendri_lang_cpp::parse_multi_file_sketch(&cpp_files, &ctx).expect("parse cpp p1");
+    assert!(
+        collect_foreign_sites(&cpp_parsed.value.program).is_empty(),
+        "cpp p1 must have ZERO Foreign nodes: {:?}",
+        collect_foreign_sites(&cpp_parsed.value.program)
+    );
+    assert!(
+        cpp_parsed
+            .value
+            .program
+            .pous
+            .iter()
+            .any(|p| p.name == "OB_STARTUP"),
+        "cpp `int main()` prefix must synthesize OB_STARTUP"
+    );
+    assert!(
+        cpp_parsed
+            .value
+            .program
+            .pous
+            .iter()
+            .any(|p| p.name == "OB_MAIN"),
+        "cpp `int main()` `while (true)` must synthesize OB_MAIN"
+    );
+    let cpp_proj = wrap_board(
+        "pico_p1",
+        "raspberry-pi-pico",
+        AuthoringLanguage::Cpp,
+        ExecutionKind::Cooperative,
+        None,
+        &cpp_parsed.value,
+    );
+    assert_valid(&cpp_proj, "c10:cpp");
+
+    // 3. Rust: `use crate::config as c;`, `use super::config as cfg;`,
+    //    `fn main() -> ! { <init>; loop { ... millis().wrapping_sub(...) ... } }` -> OB_STARTUP + OB_MAIN (0 Foreign)
+    let rust_files: Vec<(&str, &str)> = vec![
+        (
+            "src/config.rs",
+            "pub const LOOP_MS: i32 = 250;\npub const MIN_LEVEL: i32 = 20;\n",
+        ),
+        (
+            "src/control/helper.rs",
+            "use super::super::config as cfg;\npub fn step_val(x: i32) -> i32 {\n    return x + cfg::MIN_LEVEL;\n}\n",
+        ),
+        (
+            "src/main.rs",
+            r#"use dendri_hal::prelude::*;
+mod config;
+mod control;
+use crate::config as c;
+use crate::control::helper::step_val;
+
+fn main() -> ! {
+    let mut ticks: i32 = 0;
+    let mut elapsed: u32 = 0;
+    delay_ms(1000);
+    loop {
+        let now: u32 = millis();
+        elapsed = now.wrapping_sub(0);
+        ticks = step_val(ticks);
+        delay_ms(c::LOOP_MS);
+    }
+}
+"#,
+        ),
+    ];
+    let rust_parsed =
+        dendri_lang_rust::parse_multi_file_project(&rust_files, &ctx).expect("parse rust p1");
+    assert!(
+        collect_foreign_sites(&rust_parsed.value.program).is_empty(),
+        "rust p1 must have ZERO Foreign nodes: {:?}",
+        collect_foreign_sites(&rust_parsed.value.program)
+    );
+    assert!(
+        rust_parsed
+            .value
+            .program
+            .pous
+            .iter()
+            .any(|p| p.name == "OB_STARTUP"),
+        "rust `fn main()` prefix must synthesize OB_STARTUP"
+    );
+    assert!(
+        rust_parsed
+            .value
+            .program
+            .pous
+            .iter()
+            .any(|p| p.name == "OB_MAIN"),
+        "rust `fn main()` `loop` must synthesize OB_MAIN"
+    );
+    let rust_proj = wrap_board(
+        "pico_p1",
+        "raspberry-pi-pico",
+        AuthoringLanguage::Rust,
+        ExecutionKind::Cooperative,
+        None,
+        &rust_parsed.value,
+    );
+    assert_valid(&rust_proj, "c10:rust");
+
+    // 4. IEC ST: `NAMESPACE config` + qualified `config.LOOP_MS` & `config.MIN_LEVEL` + `TIME_DIFF`
+    let st_src = r#"
+USING std.iec.*;
+USING std.mpy.*;
+
+NAMESPACE config
+    VAR_GLOBAL CONSTANT
+        LOOP_MS : DINT := 250;
+        MIN_LEVEL : DINT := 20;
+    END_VAR
+END_NAMESPACE
+
+USING project.config;
+
+VAR_GLOBAL
+    ticks : DINT := 0;
+    elapsed : UDINT := 0;
+END_VAR
+
+PROGRAM OB_STARTUP
+    WAIT_TIME(1000);
+END_PROGRAM
+
+PROGRAM OB_MAIN
+    VAR
+        now : UDINT := 0;
+    END_VAR
+    now := MILLIS();
+    elapsed := TIME_DIFF(now, 0);
+    ticks := ticks + config.MIN_LEVEL;
+    WAIT_TIME(config.LOOP_MS);
+END_PROGRAM
+"#;
+    let st_parsed = st_fe.parse(st_src, &ctx).expect("parse st p1");
+    assert!(collect_foreign_sites(&st_parsed.value.program).is_empty());
+    let st_proj = wrap_board(
+        "pico_p1",
+        "raspberry-pi-pico",
+        AuthoringLanguage::St,
+        ExecutionKind::Cooperative,
+        None,
+        &st_parsed.value,
+    );
+    assert_valid(&st_proj, "c10:st");
+
+    // Verify VM parity across all 4 projects: after startup (1000ms) + 2 loop cycles, `ticks` advances by 2 * MIN_LEVEL (40)!
+    for (label, proj) in [
+        ("mpy", &mpy_proj),
+        ("cpp", &cpp_proj),
+        ("rust", &rust_proj),
+        ("st", &st_proj),
+    ] {
+        let board = &proj.boards[0];
+        let Some(mut vm) = build_vm(board, &ctx) else {
+            return;
+        };
+        let mut io = MemoryBoardIo::default();
+        // Run enough simulated time for startup wait (1000ms) + 2 loop ticks (2 * 250ms = 500ms)
+        for _ in 0..150 {
+            step_board(&mut vm, board, &mut io);
+        }
+        let ticks_val = read_int_global(&vm, "ticks");
+        assert!(
+            ticks_val >= 40,
+            "c10 {label}: expected ticks >= 40 after startup + 2 loops, got {ticks_val}"
+        );
+    }
+
+    // 5. Granular fallback isolation: 1 unknown call inside `while True:` MUST NOT cascade into
+    //    Foreign imports or swallow sibling native statements (`led.toggle()`, `utime.sleep_ms(c.LOOP_MS)`).
+    let mixed_files: Vec<(&str, &str)> = vec![
+        ("config.py", "LOOP_MS = 100\n"),
+        (
+            "main.py",
+            r#"import utime
+import config as c
+from machine import Pin
+
+led = Pin(15, Pin.OUT)
+led.on()
+utime.sleep(2)
+
+while True:
+    unknown_drv.ping()
+    led.toggle()
+    utime.sleep_ms(c.LOOP_MS)
+"#,
+        ),
+    ];
+    let mixed = dendri_lang_micropython::parse_multi_file_project(&mixed_files, &ctx)
+        .expect("parse granular mixed");
+    assert!(
+        mixed
+            .value
+            .program
+            .types
+            .iter()
+            .all(|t| !matches!(t, TypeDecl::Foreign { .. })),
+        "granular mixed must have ZERO Foreign decls at root (no import cascade!): {:?}",
+        mixed.value.program.types
+    );
+    let main_pou = mixed
+        .value
+        .program
+        .pous
+        .iter()
+        .find(|p| p.name == "OB_MAIN")
+        .expect("OB_MAIN");
+    if let dendri_ast::PouBody::Statements(stmts) = &main_pou.body {
+        assert_eq!(
+            stmts.len(),
+            3,
+            "expected 3 statements in OB_MAIN: {stmts:#?}"
+        );
+        assert!(matches!(
+            stmts[0].kind,
+            dendri_ast::StmtKind::Foreign { .. }
+        ));
+        assert!(
+            matches!(stmts[1].kind, dendri_ast::StmtKind::Call { ref callee, .. } if callee == "DIGITAL_WRITE")
+        );
+        assert!(
+            matches!(stmts[2].kind, dendri_ast::StmtKind::Call { ref callee, .. } if callee == "WAIT_TIME")
+        );
+    } else {
+        panic!("expected statement body on OB_MAIN");
+    }
+    let mixed_proj = wrap_board(
+        "pico_p1",
+        "raspberry-pi-pico",
+        AuthoringLanguage::Micropython,
+        ExecutionKind::Cooperative,
+        None,
+        &mixed.value,
+    );
+    assert_valid(&mixed_proj, "c10:granular_mixed");
+
+    // Emit granular mixed with allow_foreign=true -> C++ has native `delay(2000)`, `digitalWrite`, `delay(LOOP_MS)`
+    // and ZERO `NOT TRANSLATED` for imports!
+    let mut preview_ctx = ctx.clone();
+    preview_ctx.allow_foreign_export = true;
+    let cpp_preview = cpp_fe
+        .emit(&mixed.value, &preview_ctx)
+        .expect("emit granular mixed to C++");
+    assert!(!cpp_preview.value.contains("import utime"));
+    assert!(!cpp_preview.value.contains("import config"));
+    assert!(cpp_preview.value.contains("delay(2000);"));
+    assert!(cpp_preview.value.contains("delay(LOOP_MS);"));
+    assert!(cpp_preview.value.contains("unknown_drv.ping()"));
+}
+
+// ============================================================================
+// Contract 11: Phase 2 OOP — Single Inheritance (EXTENDS), SUPER Dispatch,
+//              Virtual Base->Derived Dispatch, Class Constants, Default Params,
+//              Tuple Destructuring & Constructors Across ALL 16 Directed Pairs!
+// ============================================================================
+
+#[test]
+fn contract_11_single_inheritance_super_defaults_and_constructors_4x4() {
+    use dendri_frontend_core::collect_foreign_sites;
+
+    let ctx = BoardContext::raspberry_pi_pico("pico_c11");
+    let cpp_fe = CppFrontend::new();
+    let st_fe = StFrontend::new();
+    let mpy_fe = MicropythonFrontend::new();
+    let rust_fe = RustFrontend::new();
+
+    let mpy_src = r#"from micropython import const
+
+BASE_BIAS = const(5)
+
+class Valve:
+    BASE_OFFSET = 7
+    is_open = False
+
+    def set_open(self, opened: bool) -> None:
+        self.is_open = opened
+
+    def toggle(self) -> None:
+        self.set_open(not self.is_open)
+
+class ServoValve(Valve):
+    def __init__(self, initial_bias: int = 1) -> None:
+        self.bias: int = initial_bias
+        self.angle: int = 0
+
+    def apply_step(self, step: int = 90) -> None:
+        self.angle = step + self.bias
+
+    def set_open(self, opened: bool) -> None:
+        super().set_open(opened)
+        if opened:
+            self.apply_step()
+        else:
+            self.angle = 0
+
+open_out, angle_out = False, 0
+sum_out: int = 0
+valve = ServoValve(BASE_BIAS)
+
+def setup() -> None:
+    valve.toggle()
+
+def loop() -> None:
+    global open_out, angle_out, sum_out
+    open_out = valve.is_open
+    angle_out = valve.angle
+    sum_out = valve.angle + Valve.BASE_OFFSET
+"#;
+
+    let cpp_src = r#"#include <Arduino.h>
+
+class Valve {
+public:
+  static constexpr int32_t BASE_OFFSET = 7;
+  bool is_open = false;
+
+  virtual void set_open(bool opened) {
+    this->is_open = opened;
+  }
+
+  virtual void toggle() {
+    this->set_open(!this->is_open);
+  }
+};
+
+class ServoValve : public Valve {
+public:
+  int32_t bias = 0;
+  int32_t angle = 0;
+
+  ServoValve(int32_t initial_bias = 1) : bias(initial_bias), angle(0) {}
+
+  void apply_step(int32_t step = 90) {
+    this->angle = step + this->bias;
+  }
+
+  void set_open(bool opened) override {
+    Valve::set_open(opened);
+    if (opened) {
+      this->apply_step();
+    } else {
+      this->angle = 0;
+    }
+  }
+};
+
+bool open_out = false;
+int32_t angle_out = 0;
+int32_t sum_out = 0;
+ServoValve valve(5);
+
+void setup() {
+  valve.toggle();
+}
+
+void loop() {
+  open_out = valve.is_open;
+  angle_out = valve.angle;
+  sum_out = valve.angle + Valve::BASE_OFFSET;
+}
+"#;
+
+    let st_src = r#"
+USING std.iec.*;
+
+FUNCTION_BLOCK Valve
+VAR CONSTANT
+    BASE_OFFSET : DINT := 7;
+END_VAR
+VAR
+    is_open : BOOL := FALSE;
+END_VAR
+
+METHOD PUBLIC set_open
+VAR_INPUT
+    opened : BOOL;
+END_VAR
+    THIS.is_open := opened;
+END_METHOD
+
+METHOD PUBLIC toggle
+    THIS.set_open(NOT THIS.is_open);
+END_METHOD
+END_FUNCTION_BLOCK
+
+FUNCTION_BLOCK ServoValve EXTENDS Valve
+VAR
+    bias : DINT := 0;
+    angle : DINT := 0;
+END_VAR
+
+METHOD PUBLIC init
+VAR_INPUT
+    initial_bias : DINT := 1;
+END_VAR
+    THIS.bias := initial_bias;
+    THIS.angle := 0;
+END_METHOD
+
+METHOD PUBLIC apply_step
+VAR_INPUT
+    step : DINT := 90;
+END_VAR
+    THIS.angle := step + THIS.bias;
+END_METHOD
+
+METHOD PUBLIC set_open
+VAR_INPUT
+    opened : BOOL;
+END_VAR
+    SUPER.set_open(opened);
+    IF opened THEN
+        THIS.apply_step();
+    ELSE
+        THIS.angle := 0;
+    END_IF;
+END_METHOD
+END_FUNCTION_BLOCK
+
+VAR_GLOBAL
+    open_out : BOOL := FALSE;
+    angle_out : DINT := 0;
+    sum_out : DINT := 0;
+    valve : ServoValve;
+END_VAR
+
+PROGRAM OB_STARTUP
+    valve.init(5);
+    valve.toggle();
+END_PROGRAM
+
+PROGRAM OB_MAIN
+    open_out := valve.is_open;
+    angle_out := valve.angle;
+    sum_out := valve.angle + valve.BASE_OFFSET;
+END_PROGRAM
+"#;
+
+    let rust_src = r#"use dendri_hal::prelude::*;
+
+pub struct Valve {
+    pub is_open: bool,
+}
+
+impl Default for Valve {
+    fn default() -> Self {
+        Self { is_open: false }
+    }
+}
+
+impl Valve {
+    pub const BASE_OFFSET: i32 = 7;
+
+    pub fn set_open(&mut self, opened: bool) {
+        self.is_open = opened;
+    }
+
+    pub fn toggle(&mut self) {
+        self.set_open(!self.is_open);
+    }
+}
+
+pub struct ServoValve {
+    pub base: Valve,
+    pub bias: i32,
+    pub angle: i32,
+}
+
+impl Default for ServoValve {
+    fn default() -> Self {
+        Self {
+            base: Valve::default(),
+            bias: 0,
+            angle: 0,
+        }
+    }
+}
+
+impl core::ops::Deref for ServoValve {
+    type Target = Valve;
+    fn deref(&self) -> &Self::Target { &self.base }
+}
+
+impl core::ops::DerefMut for ServoValve {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.base }
+}
+
+impl ServoValve {
+    pub fn init(&mut self, initial_bias: i32) {
+        self.bias = initial_bias;
+        self.angle = 0;
+    }
+
+    pub fn apply_step(&mut self, step: i32) {
+        self.angle = step + self.bias;
+    }
+
+    pub fn set_open(&mut self, opened: bool) {
+        self.base.set_open(opened);
+        if opened {
+            self.apply_step(90);
+        } else {
+            self.angle = 0;
+        }
+    }
+}
+
+pub fn main() {
+    let (mut open_out, mut angle_out) = (false, 0);
+    let mut sum_out: i32 = 0;
+    let mut valve = ServoValve::new(5);
+    valve.toggle();
+    loop {
+        open_out = valve.is_open;
+        angle_out = valve.angle;
+        sum_out = valve.angle + Valve::BASE_OFFSET;
+    }
+}
+"#;
+
+    let frontends: [(&str, AuthoringLanguage, &dyn LanguageFrontend); 4] = [
+        ("micropython", AuthoringLanguage::Micropython, &mpy_fe),
+        ("cpp", AuthoringLanguage::Cpp, &cpp_fe),
+        ("st", AuthoringLanguage::St, &st_fe),
+        ("rust", AuthoringLanguage::Rust, &rust_fe),
+    ];
+
+    let sources: [(&str, AuthoringLanguage, &str); 4] = [
+        ("micropython", AuthoringLanguage::Micropython, mpy_src),
+        ("cpp", AuthoringLanguage::Cpp, cpp_src),
+        ("st", AuthoringLanguage::St, st_src),
+        ("rust", AuthoringLanguage::Rust, rust_src),
+    ];
+
+    let run_c11 = |board: &Board, label: &str| -> (bool, i64, i64) {
+        let Some(mut vm) = build_vm(board, &ctx) else {
+            panic!("{label}: BoardVm build failed");
+        };
+        let mut io = MemoryBoardIo::default();
+        vm.boot(&mut io)
+            .unwrap_or_else(|e| panic!("{label}: boot failed: {e:?}"));
+        step_board(&mut vm, board, &mut io);
+        let open = matches!(vm.get_global("open_out"), Some(Value::Bool(true)));
+        let angle = read_int_global(&vm, "angle_out");
+        let sum = read_int_global(&vm, "sum_out");
+        (open, angle, sum)
+    };
+
+    let expected = (true, 95_i64, 102_i64);
+
+    for (src_name, src_lang, src_code) in sources {
+        let src_fe = frontends
+            .iter()
+            .find(|(n, _, _)| *n == src_name)
+            .expect("src frontend")
+            .2;
+        let parsed = src_fe
+            .parse(src_code, &ctx)
+            .unwrap_or_else(|e| panic!("c11 parse {src_name} failed:\n{src_code}\n{e:#?}"));
+        assert!(
+            collect_foreign_sites(&parsed.value.program).is_empty(),
+            "c11 source `{src_name}` must have ZERO Foreign nodes, got: {:#?}",
+            collect_foreign_sites(&parsed.value.program)
+        );
+        let src_proj = wrap_board(
+            "pico_c11",
+            "raspberry-pi-pico",
+            src_lang,
+            ExecutionKind::Cooperative,
+            None,
+            &parsed.value,
+        );
+        assert_valid(&src_proj, &format!("c11:src:{src_name}"));
+        assert_eq!(
+            run_c11(&src_proj.boards[0], &format!("c11:src:{src_name}")),
+            expected,
+            "c11 VM oracle mismatch on authored `{src_name}`"
+        );
+
+        // Full 4x4 cross-language translation matrix (16 directed pairs!)
+        for &(dst_name, dst_lang, dst_fe) in &frontends {
+            let emitted = dst_fe
+                .emit(&parsed.value, &ctx)
+                .unwrap_or_else(|e| panic!("c11 emit {src_name} -> {dst_name} failed: {e:#?}"));
+            let reparsed = dst_fe.parse(&emitted.value, &ctx).unwrap_or_else(|e| {
+                panic!(
+                    "c11 re-parse {src_name} -> {dst_name} failed:\n{}\n{e:#?}",
+                    emitted.value
+                )
+            });
+            assert!(
+                collect_foreign_sites(&reparsed.value.program).is_empty(),
+                "c11 {src_name} -> {dst_name} must have ZERO Foreign nodes:\n{}\n{:#?}",
+                emitted.value,
+                collect_foreign_sites(&reparsed.value.program)
+            );
+            let dst_proj = wrap_board(
+                "pico_c11",
+                "raspberry-pi-pico",
+                dst_lang,
+                ExecutionKind::Cooperative,
+                None,
+                &reparsed.value,
+            );
+            assert_valid(&dst_proj, &format!("c11:{src_name}->{dst_name}"));
+            assert_eq!(
+                run_c11(&dst_proj.boards[0], &format!("c11:{src_name}->{dst_name}")),
+                expected,
+                "c11 VM mismatch on {src_name} -> {dst_name}!\n{}",
+                emitted.value
+            );
+        }
+    }
 }

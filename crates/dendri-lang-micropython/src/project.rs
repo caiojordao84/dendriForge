@@ -7,10 +7,10 @@
 
 use crate::emitter;
 use crate::lexer::{TokenKind, lex_micropython};
-use crate::parser::{ExternalMpyTypes, parse_micropython_with_context};
+use crate::parser::{ExternalMpyTypes, extract_wiring_factories, parse_micropython_with_context};
 use dendri_ast::{
     BoardPresentation, BoardProgram, Comment, CommentAnchor, ModuleDecl, NodeId, PouBody, Stmt,
-    StmtKind, TypeDecl,
+    StmtKind, StorageScope, TypeDecl, TypeRef,
 };
 use dendri_frontend_core::{BoardContext, BoardProgramBundle, FrontendOutput, FrontendResult};
 use dendri_span::{Diagnostic, ErrorCode, Span};
@@ -103,19 +103,30 @@ pub fn parse_multi_file_project(
         collect_protocol_names(src, &mut external_types.ifaces);
     }
 
-    // 1. Parse each non-entry `.py` module FIRST so its declared FBs, interfaces, structs,
-    //    and enums are known when parsing sibling modules and `main.py`!
+    // Order non-entry modules bottom-up by local module imports (Kahn's topological sort with
+    // alphabetical tie-breaking) so base classes (`*/base.py`), `config.py`, and drivers parse
+    // before subclasses and wiring factories (`board.py`).
+    let ordered_non_entry = sort_modules_by_dependencies(&non_entry_modules, &base_local_modules);
+
+    // 1. Parse each non-entry `.py` module FIRST so its declared FBs, inheritance relations,
+    //    interfaces, structs, enums, and static wiring factories are known to downstream modules
+    //    and `main.py`!
     let mut parsed_non_entry: Vec<(String, String, FrontendOutput<BoardProgramBundle>)> =
-        Vec::with_capacity(non_entry_modules.len());
-    for (rel_path, mod_name, mod_src) in &non_entry_modules {
+        Vec::with_capacity(ordered_non_entry.len());
+    for (rel_path, mod_name, mod_src) in &ordered_non_entry {
         let mod_local_mods =
             local_modules_for_dir(rel_path, &base_local_modules, &non_entry_modules);
         let mod_out =
             parse_micropython_with_context(mod_src, ctx, &mod_local_mods, &external_types)?;
         for td in &mod_out.value.program.types {
             match td {
-                TypeDecl::Interface { name, .. } => {
+                TypeDecl::Interface { name, methods, .. } => {
                     external_types.ifaces.insert(name.clone());
+                    for m in methods {
+                        external_types
+                            .method_returns
+                            .insert((name.clone(), m.name.clone()), m.return_type.clone());
+                    }
                 }
                 TypeDecl::Struct { name, .. } => {
                     external_types.structs.insert(name.clone());
@@ -123,14 +134,71 @@ pub fn parse_multi_file_project(
                 TypeDecl::Enum { name, .. } => {
                     external_types.enums.insert(name.clone());
                 }
+                TypeDecl::Extends {
+                    fb_name, base_fb, ..
+                } => {
+                    external_types
+                        .fb_extends
+                        .insert(fb_name.clone(), base_fb.clone());
+                }
                 TypeDecl::Implements { .. } | TypeDecl::Foreign { .. } => {}
             }
         }
+        for d in &mod_out.value.program.data {
+            external_types.globals.insert(d.name.clone());
+        }
         for pou in &mod_out.value.program.pous {
-            if matches!(pou.kind, dendri_ast::PouKind::Fb) {
-                external_types.fbs.insert(pou.name.clone());
+            match &pou.kind {
+                dendri_ast::PouKind::Fb => {
+                    external_types.fbs.insert(pou.name.clone());
+                    let mut fields: BTreeMap<String, TypeRef> = BTreeMap::new();
+                    if let Some(base_fb) = external_types.fb_extends.get(&pou.name).cloned()
+                        && let Some(base_fields) = external_types.fb_fields.get(&base_fb)
+                    {
+                        for (k, v) in base_fields {
+                            fields.insert(k.clone(), v.clone());
+                        }
+                    }
+                    for l in &pou.locals {
+                        fields.insert(l.name.clone(), l.ty.clone());
+                        if l.scope == StorageScope::Const
+                            && let Some(ref init_e) = l.initial
+                        {
+                            external_types
+                                .fb_const_inits
+                                .insert((pou.name.clone(), l.name.clone()), init_e.clone());
+                        }
+                    }
+                    external_types.fb_fields.insert(pou.name.clone(), fields);
+                }
+                dendri_ast::PouKind::Fc { .. } => {
+                    external_types.funcs.insert(pou.name.clone());
+                }
+                dendri_ast::PouKind::Method {
+                    owner_fb,
+                    return_type,
+                    ..
+                } => {
+                    if pou.name == "init" {
+                        external_types.fb_has_init.insert(owner_fb.clone());
+                    }
+                    external_types
+                        .method_returns
+                        .insert((owner_fb.clone(), pou.name.clone()), return_type.clone());
+                }
+                dendri_ast::PouKind::Ob { .. } => {}
             }
         }
+        let mut mod_factories = BTreeMap::new();
+        extract_wiring_factories(
+            mod_name,
+            mod_src,
+            ctx,
+            &mod_local_mods,
+            &external_types,
+            &mut mod_factories,
+        );
+        external_types.wiring_factories.extend(mod_factories);
         parsed_non_entry.push((rel_path.clone(), mod_name.clone(), mod_out));
     }
 
@@ -139,6 +207,30 @@ pub fn parse_multi_file_project(
     let entry_mods = local_modules_for_dir(&entry_path, &base_local_modules, &non_entry_modules);
     let mut main_out =
         parse_micropython_with_context(entry_src, ctx, &entry_mods, &external_types)?;
+
+    // Determine which wiring factories have every single constructed class lowered to a concrete
+    // native ASL FB AND were fully lowered in `main.py` (no remaining Foreign call to that factory).
+    let main_has_any_foreign_stmt = main_out
+        .value
+        .program
+        .pous
+        .iter()
+        .any(|p| matches!(&p.body, PouBody::Statements(stmts) if stmts_contain_foreign(stmts)));
+    let fully_lowered_factories: BTreeSet<(String, String)> = if main_has_any_foreign_stmt {
+        BTreeSet::new()
+    } else {
+        external_types
+            .wiring_factories
+            .iter()
+            .filter(|(_, entries)| {
+                !entries.is_empty()
+                    && entries
+                        .values()
+                        .all(|e| external_types.fbs.contains(&e.class_name))
+            })
+            .map(|(key, _)| key.clone())
+            .collect()
+    };
 
     record_bundle_origin_files(&mut main_out.value, &entry_path);
 
@@ -152,6 +244,15 @@ pub fn parse_multi_file_project(
         .collect();
 
     for (idx, (rel_path, mod_name, mut mod_out)) in parsed_non_entry.into_iter().enumerate() {
+        // Strip Foreign stub of static wiring factory functions that were 100% lowered into
+        // `main.py`'s concrete globals + `OB_STARTUP` `.init(...)` calls.
+        mod_out.value.program.types.retain(|td| {
+            !matches!(
+                td,
+                TypeDecl::Foreign { name: Some(fn_name), .. }
+                    if fully_lowered_factories.contains(&(mod_name.clone(), fn_name.clone()))
+            )
+        });
         main_out.diagnostics.extend(mod_out.diagnostics);
 
         let mod_num = idx.saturating_add(1);
@@ -447,7 +548,30 @@ fn local_modules_for_dir(
             {
                 let sibling_stem = module_name_from_rel_path(rest);
                 if !sibling_stem.is_empty() {
-                    map.insert(sibling_stem, mod_name.clone());
+                    map.insert(sibling_stem.clone(), mod_name.clone());
+                    map.insert(format!(".{sibling_stem}"), mod_name.clone());
+                }
+            }
+        }
+        // Support parent-relative imports (`from ..config import MIN_LEVEL`)
+        let parent_dir = dir.rsplit_once('/').map_or("", |(p, _)| p);
+        for (rel, mod_name, _) in non_entry {
+            let parent_match = if parent_dir.is_empty() {
+                !rel.contains('/')
+            } else {
+                rel.strip_prefix(&format!("{parent_dir}/"))
+                    .is_some_and(|r| !r.contains('/'))
+            };
+            if parent_match {
+                let stem = if parent_dir.is_empty() {
+                    module_name_from_rel_path(rel)
+                } else {
+                    module_name_from_rel_path(
+                        rel.strip_prefix(&format!("{parent_dir}/")).unwrap_or(rel),
+                    )
+                };
+                if !stem.is_empty() {
+                    map.insert(format!("..{stem}"), mod_name.clone());
                 }
             }
         }
@@ -505,7 +629,9 @@ fn collect_module_exports(prog: &BoardProgram) -> Vec<String> {
             | TypeDecl::Enum { name, .. }
             | TypeDecl::Interface { name, .. } => push_unique(name),
             TypeDecl::Foreign { name: Some(n), .. } => push_unique(n),
-            TypeDecl::Implements { .. } | TypeDecl::Foreign { name: None, .. } => {}
+            TypeDecl::Implements { .. }
+            | TypeDecl::Extends { .. }
+            | TypeDecl::Foreign { name: None, .. } => {}
         }
     }
     for d in &prog.data {
@@ -572,6 +698,7 @@ fn type_decl_id(td: &TypeDecl) -> &NodeId {
         | TypeDecl::Enum { id, .. }
         | TypeDecl::Interface { id, .. }
         | TypeDecl::Implements { id, .. }
+        | TypeDecl::Extends { id, .. }
         | TypeDecl::Foreign { id, .. } => id,
     }
 }
@@ -630,6 +757,7 @@ fn prefix_bundle_ids(bundle: &mut BoardProgramBundle, prefix: &str) {
             | TypeDecl::Enum { id, .. }
             | TypeDecl::Interface { id, .. }
             | TypeDecl::Implements { id, .. }
+            | TypeDecl::Extends { id, .. }
             | TypeDecl::Foreign { id, .. } => prefix_node_id(id, prefix),
         }
     }
@@ -713,4 +841,176 @@ fn collect_stmt_ids(stmts: &[Stmt], out: &mut BTreeSet<NodeId>) {
             | StmtKind::Foreign { .. } => {}
         }
     }
+}
+
+fn stmts_contain_foreign(stmts: &[Stmt]) -> bool {
+    for s in stmts {
+        match &s.kind {
+            StmtKind::Foreign { .. } => return true,
+            StmtKind::If {
+                then_body,
+                elif_arms,
+                else_body,
+                ..
+            } => {
+                if stmts_contain_foreign(then_body)
+                    || elif_arms.iter().any(|a| stmts_contain_foreign(&a.body))
+                    || stmts_contain_foreign(else_body)
+                {
+                    return true;
+                }
+            }
+            StmtKind::Switch { cases, default, .. } => {
+                if cases.iter().any(|c| stmts_contain_foreign(&c.body))
+                    || default.as_ref().is_some_and(|d| stmts_contain_foreign(d))
+                {
+                    return true;
+                }
+            }
+            StmtKind::For { body, .. } | StmtKind::While { body, .. } => {
+                if stmts_contain_foreign(body) {
+                    return true;
+                }
+            }
+            StmtKind::Assign { .. }
+            | StmtKind::Call { .. }
+            | StmtKind::MethodCall { .. }
+            | StmtKind::FbInvoke { .. }
+            | StmtKind::Break
+            | StmtKind::Continue
+            | StmtKind::Return { .. }
+            | StmtKind::Wait { .. } => {}
+        }
+    }
+    false
+}
+
+/// Topologically orders non-entry MicroPython modules bottom-up by their local module imports
+/// (Kahn's algorithm with deterministic alphabetical tie-breaking). Any cycles fall back to
+/// alphabetical order.
+fn sort_modules_by_dependencies<'a>(
+    modules: &[(String, String, &'a str)],
+    base_local_modules: &BTreeMap<String, String>,
+) -> Vec<(String, String, &'a str)> {
+    let mut by_name: BTreeMap<String, (String, String, &'a str)> = BTreeMap::new();
+    let mut in_degree: BTreeMap<String, usize> = BTreeMap::new();
+    let mut dependents: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+    for (rel, mod_name, src) in modules {
+        by_name.insert(mod_name.clone(), (rel.clone(), mod_name.clone(), *src));
+        in_degree.insert(mod_name.clone(), 0);
+        dependents.entry(mod_name.clone()).or_default();
+    }
+
+    for (rel, mod_name, src) in modules {
+        let mod_local = local_modules_for_dir(rel, base_local_modules, modules);
+        let deps = collect_local_import_deps(src, &mod_local);
+        for dep in deps {
+            if dep != *mod_name && by_name.contains_key(&dep) {
+                if let Some(deg) = in_degree.get_mut(mod_name) {
+                    *deg = deg.saturating_add(1);
+                }
+                dependents.entry(dep).or_default().push(mod_name.clone());
+            }
+        }
+    }
+
+    let mut ready: BTreeSet<String> = in_degree
+        .iter()
+        .filter(|(_, deg)| **deg == 0)
+        .map(|(name, _)| name.clone())
+        .collect();
+    let mut ordered: Vec<(String, String, &'a str)> = Vec::with_capacity(modules.len());
+    let mut emitted: BTreeSet<String> = BTreeSet::new();
+
+    while let Some(next_name) = ready.pop_first() {
+        if !emitted.insert(next_name.clone()) {
+            continue;
+        }
+        if let Some(entry) = by_name.get(&next_name) {
+            ordered.push(entry.clone());
+        }
+        if let Some(users) = dependents.get(&next_name) {
+            for u in users {
+                if let Some(deg) = in_degree.get_mut(u) {
+                    *deg = deg.saturating_sub(1);
+                    if *deg == 0 {
+                        ready.insert(u.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    // Deterministic fallback for any cyclic modules.
+    for (name, entry) in by_name {
+        if emitted.insert(name) {
+            ordered.push(entry);
+        }
+    }
+    ordered
+}
+
+fn collect_local_import_deps(
+    src: &str,
+    local_modules: &BTreeMap<String, String>,
+) -> BTreeSet<String> {
+    let mut deps = BTreeSet::new();
+    let Ok(lexed) = lex_micropython(src) else {
+        return deps;
+    };
+    let tokens = &lexed.tokens;
+    let mut idx = 0usize;
+    while let Some(tok) = tokens.get(idx) {
+        if matches!(tok.kind, TokenKind::KwFrom) {
+            let mut k = idx.saturating_add(1);
+            let mut key = String::new();
+            while let Some(t) = tokens.get(k) {
+                if matches!(t.kind, TokenKind::Dot) {
+                    key.push('.');
+                } else if let TokenKind::Ident(seg) = &t.kind {
+                    key.push_str(seg);
+                } else if matches!(
+                    t.kind,
+                    TokenKind::KwImport | TokenKind::Newline | TokenKind::Eof
+                ) {
+                    break;
+                }
+                k = k.saturating_add(1);
+            }
+            let stripped = key.trim_start_matches('.');
+            if let Some(resolved) = local_modules
+                .get(&key)
+                .or_else(|| local_modules.get(stripped))
+            {
+                deps.insert(resolved.clone());
+            }
+            idx = k;
+            continue;
+        }
+        if matches!(tok.kind, TokenKind::KwImport) {
+            let mut k = idx.saturating_add(1);
+            let mut key = String::new();
+            while let Some(t) = tokens.get(k) {
+                if matches!(t.kind, TokenKind::Dot) {
+                    key.push('.');
+                } else if let TokenKind::Ident(seg) = &t.kind {
+                    key.push_str(seg);
+                } else if matches!(
+                    t.kind,
+                    TokenKind::KwAs | TokenKind::Comma | TokenKind::Newline | TokenKind::Eof
+                ) {
+                    break;
+                }
+                k = k.saturating_add(1);
+            }
+            if let Some(resolved) = local_modules.get(&key) {
+                deps.insert(resolved.clone());
+            }
+            idx = k;
+            continue;
+        }
+        idx = idx.saturating_add(1);
+    }
+    deps
 }

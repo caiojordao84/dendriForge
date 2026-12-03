@@ -117,8 +117,35 @@ pub fn parse_multi_file_sketch(
         }
     }
 
+    // Standard C++ / PlatformIO / bare-metal projects without `.ino` files use `main.cpp`
+    // (or `src/main.cpp`) as the root entry point rather than an embedded sub-module.
+    if ino_tabs.is_empty() {
+        let entry_key = cpp_tabs
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case("main") || k.eq_ignore_ascii_case("src.main"))
+            .or_else(|| {
+                cpp_tabs.iter().find_map(|(k, (_, src))| {
+                    if src.contains("int main(")
+                        || src.contains("void main(")
+                        || src.contains("void setup(")
+                        || src.contains("void loop(")
+                    {
+                        Some(k)
+                    } else {
+                        None
+                    }
+                })
+            })
+            .cloned();
+        if let Some(k) = entry_key
+            && let Some(entry_tab) = cpp_tabs.remove(&k)
+        {
+            ino_tabs.push(entry_tab);
+        }
+    }
+
     // Parse each `.h` / `.cpp` module unit pair first so exported structs, enums, constants,
-    // and function signatures are visible to sibling modules and the `.ino` entry point!
+    // and function signatures are visible to sibling modules and the `.ino` / `main.cpp` entry point!
     let mut mod_stems: Vec<String> = header_tabs.keys().chain(cpp_tabs.keys()).cloned().collect();
     mod_stems.sort();
     mod_stems.dedup();
@@ -130,20 +157,7 @@ pub fn parse_multi_file_sketch(
         if let Ok(lexed) = lexer::lex_cpp(src, &ctx.board_id)
             && let Ok(unit) = parser::parse_cpp_tokens(src, &lexed.tokens, &ctx.board_id)
         {
-            for item in &unit.items {
-                match item {
-                    cpp_ast::CppTopItem::Struct { name, .. }
-                    | cpp_ast::CppTopItem::Enum { name, .. } => {
-                        known_types.insert(name.clone());
-                    }
-                    cpp_ast::CppTopItem::Include { .. }
-                    | cpp_ast::CppTopItem::DefineConst { .. }
-                    | cpp_ast::CppTopItem::GlobalVar { .. }
-                    | cpp_ast::CppTopItem::FunctionProto { .. }
-                    | cpp_ast::CppTopItem::Function { .. }
-                    | cpp_ast::CppTopItem::ForeignDecl { .. } => {}
-                }
-            }
+            collect_known_cpp_types(&unit.items, &mut known_types);
         }
     }
 
@@ -166,22 +180,7 @@ pub fn parse_multi_file_sketch(
                     &known_types,
                 )
             {
-                for item in &h_unit.items {
-                    match item {
-                        cpp_ast::CppTopItem::FunctionProto { name, .. }
-                        | cpp_ast::CppTopItem::Function { name, .. }
-                        | cpp_ast::CppTopItem::Struct { name, .. }
-                        | cpp_ast::CppTopItem::Enum { name, .. }
-                        | cpp_ast::CppTopItem::GlobalVar { name, .. }
-                        | cpp_ast::CppTopItem::DefineConst { name, .. } => {
-                            if !exports.contains(name) {
-                                exports.push(name.clone());
-                            }
-                        }
-                        cpp_ast::CppTopItem::Include { .. }
-                        | cpp_ast::CppTopItem::ForeignDecl { .. } => {}
-                    }
-                }
+                collect_cpp_header_exports(&h_unit.items, &mut exports);
             }
             combined_mod_src.push_str(h_src);
             combined_mod_src.push('\n');
@@ -403,6 +402,7 @@ fn collect_module_node_ids(module: &ModuleDecl, out: &mut BTreeSet<NodeId>) {
             TypeDecl::Struct { id, .. }
             | TypeDecl::Enum { id, .. }
             | TypeDecl::Interface { id, .. }
+            | TypeDecl::Extends { id, .. }
             | TypeDecl::Implements { id, .. }
             | TypeDecl::Foreign { id, .. } => {
                 out.insert(id.clone());
@@ -516,6 +516,7 @@ fn prefix_bundle_ids(bundle: &mut BoardProgramBundle, prefix: &str) {
             TypeDecl::Struct { id, .. }
             | TypeDecl::Enum { id, .. }
             | TypeDecl::Interface { id, .. }
+            | TypeDecl::Extends { id, .. }
             | TypeDecl::Implements { id, .. }
             | TypeDecl::Foreign { id, .. } => prefix_node_id(id, prefix),
         }
@@ -556,6 +557,54 @@ fn prefix_bundle_ids(bundle: &mut BoardProgramBundle, prefix: &str) {
             | CommentAnchor::Project
             | CommentAnchor::Component { .. }
             | CommentAnchor::Wire { .. } => {}
+        }
+    }
+}
+
+fn collect_known_cpp_types(items: &[cpp_ast::CppTopItem], known_types: &mut BTreeSet<String>) {
+    for item in items {
+        match item {
+            cpp_ast::CppTopItem::Struct { name, .. }
+            | cpp_ast::CppTopItem::Class { name, .. }
+            | cpp_ast::CppTopItem::Enum { name, .. } => {
+                known_types.insert(name.clone());
+            }
+            cpp_ast::CppTopItem::NamespaceBlock { items: inner, .. } => {
+                collect_known_cpp_types(inner, known_types);
+            }
+            cpp_ast::CppTopItem::Include { .. }
+            | cpp_ast::CppTopItem::DefineConst { .. }
+            | cpp_ast::CppTopItem::GlobalVar { .. }
+            | cpp_ast::CppTopItem::FunctionProto { .. }
+            | cpp_ast::CppTopItem::NamespaceAlias { .. }
+            | cpp_ast::CppTopItem::UsingDirective { .. }
+            | cpp_ast::CppTopItem::Function { .. }
+            | cpp_ast::CppTopItem::ForeignDecl { .. } => {}
+        }
+    }
+}
+
+fn collect_cpp_header_exports(items: &[cpp_ast::CppTopItem], exports: &mut Vec<String>) {
+    for item in items {
+        match item {
+            cpp_ast::CppTopItem::FunctionProto { name, .. }
+            | cpp_ast::CppTopItem::Function { name, .. }
+            | cpp_ast::CppTopItem::Struct { name, .. }
+            | cpp_ast::CppTopItem::Class { name, .. }
+            | cpp_ast::CppTopItem::Enum { name, .. }
+            | cpp_ast::CppTopItem::GlobalVar { name, .. }
+            | cpp_ast::CppTopItem::DefineConst { name, .. } => {
+                if !exports.contains(name) {
+                    exports.push(name.clone());
+                }
+            }
+            cpp_ast::CppTopItem::NamespaceBlock { items: inner, .. } => {
+                collect_cpp_header_exports(inner, exports);
+            }
+            cpp_ast::CppTopItem::Include { .. }
+            | cpp_ast::CppTopItem::NamespaceAlias { .. }
+            | cpp_ast::CppTopItem::UsingDirective { .. }
+            | cpp_ast::CppTopItem::ForeignDecl { .. } => {}
         }
     }
 }

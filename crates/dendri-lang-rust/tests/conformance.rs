@@ -1025,3 +1025,153 @@ fn rust_negative_fixtures_cover_all_error_codes() {
     let entries = dendri_lang_rust::feature_matrix_entries();
     assert_eq!(entries.len(), 10);
 }
+
+#[test]
+fn rust_extends_super_const_tuples_ctor_and_vm() {
+    use dendri_frontend_core::collect_foreign_sites;
+    use dendri_vm::Value;
+    let fe = RustFrontend::new();
+    let ctx = BoardContext::raspberry_pi_pico("pico_rs");
+    let src = r#"use dendri_hal::prelude::*;
+
+pub struct Valve {
+    pub is_open: bool,
+}
+
+impl Default for Valve {
+    fn default() -> Self {
+        Self { is_open: false }
+    }
+}
+
+impl Valve {
+    pub const BASE_OFFSET: i32 = 7;
+
+    pub fn set_open(&mut self, opened: bool) {
+        self.is_open = opened;
+    }
+
+    pub fn toggle(&mut self) {
+        self.set_open(!self.is_open);
+    }
+}
+
+pub struct ServoValve {
+    pub base: Valve,
+    pub angle: i32,
+    pub bias: i32,
+}
+
+impl Default for ServoValve {
+    fn default() -> Self {
+        Self {
+            base: Valve::default(),
+            angle: 0,
+            bias: 0,
+        }
+    }
+}
+
+impl core::ops::Deref for ServoValve {
+    type Target = Valve;
+    fn deref(&self) -> &Self::Target { &self.base }
+}
+
+impl core::ops::DerefMut for ServoValve {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.base }
+}
+
+impl ServoValve {
+    pub fn init(&mut self, initial_bias: i32) {
+        self.bias = initial_bias;
+    }
+
+    pub fn set_open(&mut self, opened: bool) {
+        self.base.set_open(opened);
+        if opened {
+            self.angle = 90 + self.bias;
+        } else {
+            self.angle = 0;
+        }
+    }
+}
+
+pub fn main() {
+    let (mut open_out, mut angle_out) = (false, 0);
+    let mut sum_out: i32 = 0;
+    let mut valve = ServoValve::new(5);
+    valve.toggle();
+    loop {
+        open_out = valve.is_open;
+        angle_out = valve.angle;
+        sum_out = valve.angle + Valve::BASE_OFFSET;
+    }
+}
+"#;
+    let parsed = fe
+        .parse(src, &ctx)
+        .expect("Rust EXTENDS/SUPER/const/tuple/ctor program must parse cleanly");
+    assert!(
+        collect_foreign_sites(&parsed.value.program).is_empty(),
+        "expected zero Foreign nodes, got: {:#?}",
+        collect_foreign_sites(&parsed.value.program)
+    );
+
+    let board = Board {
+        id: "pico_rs".to_owned(),
+        profile: "raspberry-pi-pico".to_owned(),
+        authoring_language: AuthoringLanguage::Rust,
+        execution: ExecutionKind::Cooperative,
+        scan_period_us: None,
+        layout: BoardLayout::default(),
+        program: parsed.value.program.clone(),
+        comments: parsed.value.comments.clone(),
+        assumptions: Vec::new(),
+        presentation: parsed.value.presentation.clone(),
+        span: Span::default(),
+    };
+    let project = Project {
+        meta: ProjectMeta {
+            schema_version: "2.0".to_owned(),
+            asl_version: "0.1.0".to_owned(),
+            requires: vec!["asl-core@1".to_owned(), "asl-oop@1".to_owned()],
+            name: "RustExtendsSuper".to_owned(),
+            author: "Test".to_owned(),
+            description: "Rust EXTENDS + SUPER + tuple + ctor test".to_owned(),
+        },
+        libraries: Vec::new(),
+        packs: Vec::new(),
+        boards: vec![board.clone()],
+        components: Vec::new(),
+        wires: Vec::new(),
+        comments: Vec::new(),
+    };
+    let catalog = MemoryProfileCatalog::builtin_reference();
+    let bag = validate_project(&project, &catalog, &ValidateOptions::default());
+    assert!(
+        !bag.has_errors(),
+        "Rust EXTENDS program failed dendri-validate: {:#?}",
+        bag.all()
+    );
+
+    let mut vm = BoardVm::new(&board, VmConfig::default()).expect("BoardVm compile");
+    let mut io = MemoryBoardIo::default();
+    vm.step_cooperative(0, &mut io).expect("step cooperative");
+    assert_eq!(vm.get_global("open_out"), Some(&Value::Bool(true)));
+    assert_eq!(vm.get_global("angle_out"), Some(&Value::Dint(95)));
+    assert_eq!(vm.get_global("sum_out"), Some(&Value::Dint(102)));
+
+    let emitted = fe.emit(&parsed.value, &ctx).expect("emit Rust").value;
+    assert!(
+        emitted.contains("pub base: Valve,"),
+        "expected embedded `pub base: Valve,`:\n{emitted}"
+    );
+    assert!(
+        emitted.contains("self.base.set_open(opened);"),
+        "expected `self.base.set_open(opened);`:\n{emitted}"
+    );
+    assert!(
+        emitted.contains("pub const BASE_OFFSET: i32 = 7;"),
+        "expected `pub const BASE_OFFSET: i32 = 7;`:\n{emitted}"
+    );
+}

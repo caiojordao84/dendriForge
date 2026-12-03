@@ -853,6 +853,7 @@ fn collect_program_node_ids(
             TypeDecl::Struct { id, span, .. }
             | TypeDecl::Enum { id, span, .. }
             | TypeDecl::Interface { id, span, .. }
+            | TypeDecl::Extends { id, span, .. }
             | TypeDecl::Implements { id, span, .. }
             | TypeDecl::Foreign { id, span, .. } => record(id, *span),
         }
@@ -867,6 +868,7 @@ fn collect_program_node_ids(
                 TypeDecl::Struct { id, span, .. }
                 | TypeDecl::Enum { id, span, .. }
                 | TypeDecl::Interface { id, span, .. }
+                | TypeDecl::Extends { id, span, .. }
                 | TypeDecl::Implements { id, span, .. }
                 | TypeDecl::Foreign { id, span, .. } => record(id, *span),
             }

@@ -89,18 +89,17 @@ fn all_wave1_differential_scenarios_validate_against_live_asset_catalog() {
     }
 
     for sc in build_mpy_scenarios().expect("build MicroPython scenarios") {
-        let uses_oop = sc
+        let uses_oop = sc.bundle.program.types.iter().any(|td| {
+            matches!(
+                td,
+                TypeDecl::Interface { .. } | TypeDecl::Extends { .. } | TypeDecl::Implements { .. }
+            )
+        }) || sc
             .bundle
             .program
-            .types
+            .pous
             .iter()
-            .any(|td| matches!(td, TypeDecl::Interface { .. } | TypeDecl::Implements { .. }))
-            || sc
-                .bundle
-                .program
-                .pous
-                .iter()
-                .any(|p| matches!(p.kind, PouKind::Method { .. }));
+            .any(|p| matches!(p.kind, PouKind::Method { .. }));
         let mut requires = vec!["asl-core@1".to_owned()];
         if uses_oop {
             requires.push("asl-oop@1".to_owned());
@@ -144,18 +143,17 @@ fn all_wave1_differential_scenarios_validate_against_live_asset_catalog() {
     }
 
     for sc in build_rust_scenarios().expect("build Rust HAL scenarios") {
-        let uses_oop = sc
+        let uses_oop = sc.bundle.program.types.iter().any(|td| {
+            matches!(
+                td,
+                TypeDecl::Interface { .. } | TypeDecl::Extends { .. } | TypeDecl::Implements { .. }
+            )
+        }) || sc
             .bundle
             .program
-            .types
+            .pous
             .iter()
-            .any(|td| matches!(td, TypeDecl::Interface { .. } | TypeDecl::Implements { .. }))
-            || sc
-                .bundle
-                .program
-                .pous
-                .iter()
-                .any(|p| matches!(p.kind, PouKind::Method { .. }));
+            .any(|p| matches!(p.kind, PouKind::Method { .. }));
         let mut requires = vec!["asl-core@1".to_owned()];
         if uses_oop {
             requires.push("asl-oop@1".to_owned());

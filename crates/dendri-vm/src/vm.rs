@@ -318,6 +318,52 @@ impl BoardVm {
         out
     }
 
+    /// Evaluates default field initializers for a user Function Block along its `EXTENDS` chain
+    /// (base-most first so derived defaults override base defaults).
+    fn eval_user_fb_field_inits(
+        &mut self,
+        fb_name: &str,
+        instance_label: &str,
+        io: &mut dyn BoardIoInterface,
+    ) -> Result<BTreeMap<String, Value>, RuntimeError> {
+        let mut chain = Vec::new();
+        let mut visited = BTreeSet::new();
+        let mut cur = fb_name;
+        while visited.insert(cur.to_owned()) {
+            chain.push(cur.to_owned());
+            if let Some(base) = self.compiled.fb_extends.get(cur) {
+                cur = base.as_str();
+            } else {
+                break;
+            }
+        }
+        chain.reverse();
+        let mut evaluated_fields = BTreeMap::new();
+        for cls in &chain {
+            if let Some(&fb_idx) = self.compiled.pou_by_name.get(cls)
+                && let Some(fb_pou) = self.compiled.pous.get(fb_idx).cloned()
+            {
+                for local in &fb_pou.locals {
+                    if let Some(init_expr) = &local.initial {
+                        let raw_val = self.eval_expr(init_expr, io, 0)?;
+                        let (coerced, duty_clamped) = raw_val.coerce_to_type(&local.ty)?;
+                        if duty_clamped {
+                            self.record_diag(
+                                ErrorCode::WarnDutyClamped,
+                                format!(
+                                    "DUTY initializer for `{}.{}` clamped to [0, M]",
+                                    instance_label, local.name
+                                ),
+                            );
+                        }
+                        evaluated_fields.insert(local.name.clone(), coerced);
+                    }
+                }
+            }
+        }
+        Ok(evaluated_fields)
+    }
+
     /// Runs topological module data initializers and `OB_STARTUP` once at boot (`t = 0`).
     pub fn boot(&mut self, io: &mut dyn BoardIoInterface) -> Result<(), RuntimeError> {
         if self.started {
@@ -342,27 +388,8 @@ impl BoardVm {
             } else if let TypeRef::Fb {
                 fb_kind: FbKind::User { fb_name },
             } = &d.ty
-                && let Some(&fb_idx) = self.compiled.pou_by_name.get(fb_name)
-                && let Some(fb_pou) = self.compiled.pous.get(fb_idx).cloned()
             {
-                // Evaluate default field initializers declared inside the user Function Block.
-                let mut evaluated_fields = BTreeMap::new();
-                for local in &fb_pou.locals {
-                    if let Some(init_expr) = &local.initial {
-                        let raw_val = self.eval_expr(init_expr, io, 0)?;
-                        let (coerced, duty_clamped) = raw_val.coerce_to_type(&local.ty)?;
-                        if duty_clamped {
-                            self.record_diag(
-                                ErrorCode::WarnDutyClamped,
-                                format!(
-                                    "DUTY initializer for `{}.{}` clamped to [0, M]",
-                                    d.name, local.name
-                                ),
-                            );
-                        }
-                        evaluated_fields.insert(local.name.clone(), coerced);
-                    }
-                }
+                let evaluated_fields = self.eval_user_fb_field_inits(fb_name, &d.name, io)?;
                 if !evaluated_fields.is_empty()
                     && let Some(Value::Fb(FbState::User { fields, .. })) =
                         self.globals.get_mut(&d.name)
@@ -664,6 +691,27 @@ impl BoardVm {
                 if let Some(frame) = self.stack.last_mut() {
                     frame.locals.insert(local.name.clone(), coerced);
                 }
+            } else if let TypeRef::Fb {
+                fb_kind: FbKind::User { fb_name },
+            } = &local.ty
+            {
+                let evaluated_fields = match self.eval_user_fb_field_inits(fb_name, &local.name, io)
+                {
+                    Ok(map) => map,
+                    Err(e) => {
+                        let _ = self.stack.pop();
+                        return Err(e);
+                    }
+                };
+                if !evaluated_fields.is_empty()
+                    && let Some(frame) = self.stack.last_mut()
+                    && let Some(Value::Fb(FbState::User { fields, .. })) =
+                        frame.locals.get_mut(&local.name)
+                {
+                    for (fname, fval) in evaluated_fields {
+                        fields.insert(fname, fval);
+                    }
+                }
             }
         }
         Ok(())
@@ -806,13 +854,35 @@ impl BoardVm {
                 args,
             } => {
                 self.charge_step(self.config.cost.call_cycles)?;
-                let recv_val = self.read_lvalue(receiver, io)?;
-                let Value::Fb(FbState::User { name, .. }) = &recv_val else {
-                    return Err(RuntimeError::TypeError(format!(
-                        "receiver of `.{method}(...)` is not a user Function Block instance"
-                    )));
+                let (recv_val, fb_name, writeback_target) = if let LValue::Var { name, span } =
+                    receiver
+                    && name == "SUPER"
+                {
+                    let base_fb = self
+                        .stack
+                        .last()
+                        .and_then(|f| self.compiled.pou_owner_fb.get(&f.pou_idx))
+                        .and_then(|owner| self.compiled.fb_extends.get(owner))
+                        .cloned()
+                        .ok_or_else(|| {
+                            RuntimeError::UnresolvedFunction(format!("SUPER.{method}"))
+                        })?;
+                    let this_lv = LValue::Var {
+                        name: "THIS".to_owned(),
+                        span: *span,
+                    };
+                    let this_val = self.read_lvalue(&this_lv, io)?;
+                    (this_val, base_fb, this_lv)
+                } else {
+                    let recv_val = self.read_lvalue(receiver, io)?;
+                    let Value::Fb(FbState::User { name, .. }) = &recv_val else {
+                        return Err(RuntimeError::TypeError(format!(
+                            "receiver of `.{method}(...)` is not a user Function Block instance"
+                        )));
+                    };
+                    let fb_name = name.clone();
+                    (recv_val, fb_name, receiver.clone())
                 };
-                let fb_name = name.clone();
                 let Some(&method_pou_idx) = self
                     .compiled
                     .fb_methods
@@ -830,7 +900,7 @@ impl BoardVm {
                     .unwrap_or_default();
                 let (mut bound, mut writebacks) = self.bind_call_args(&params, args, io, 0)?;
                 bound.insert("THIS".to_owned(), recv_val);
-                writebacks.push(("THIS".to_owned(), receiver.clone()));
+                writebacks.push(("THIS".to_owned(), writeback_target));
                 self.push_frame_with_writebacks(method_pou_idx, bound, writebacks, io)?;
             }
             Instr::FbInvoke { instance, inputs } => {
@@ -1772,13 +1842,32 @@ impl BoardVm {
         expr_depth: usize,
     ) -> Result<Value, RuntimeError> {
         self.charge_step(self.config.cost.call_cycles)?;
-        let recv_val = self.eval_expr(receiver, io, expr_depth)?;
-        let Value::Fb(FbState::User { name, .. }) = &recv_val else {
-            return Err(RuntimeError::TypeError(format!(
-                "receiver of `.{method}(...)` is not a user Function Block instance"
-            )));
+        let (recv_val, fb_name, writeback_target) = if let ExprKind::Ident(ident) = &receiver.kind
+            && ident == "SUPER"
+        {
+            let base_fb = self
+                .stack
+                .last()
+                .and_then(|f| self.compiled.pou_owner_fb.get(&f.pou_idx))
+                .and_then(|owner| self.compiled.fb_extends.get(owner))
+                .cloned()
+                .ok_or_else(|| RuntimeError::UnresolvedFunction(format!("SUPER.{method}")))?;
+            let this_val = self.read_ident_or_hardware("THIS", io)?;
+            let this_lv = LValue::Var {
+                name: "THIS".to_owned(),
+                span: receiver.span,
+            };
+            (this_val, base_fb, Some(this_lv))
+        } else {
+            let recv_val = self.eval_expr(receiver, io, expr_depth)?;
+            let Value::Fb(FbState::User { name, .. }) = &recv_val else {
+                return Err(RuntimeError::TypeError(format!(
+                    "receiver of `.{method}(...)` is not a user Function Block instance"
+                )));
+            };
+            let fb_name = name.clone();
+            (recv_val, fb_name, expr_to_lvalue(receiver))
         };
-        let fb_name = name.clone();
         let qualified = format!("{fb_name}.{method}");
         let Some(&method_pou_idx) = self.compiled.fb_methods.get(&(fb_name, method.to_owned()))
         else {
@@ -1799,7 +1888,7 @@ impl BoardVm {
         let (mut bound, mut writebacks) =
             self.bind_call_args(&params, args, io, expr_depth.saturating_add(1))?;
         bound.insert("THIS".to_owned(), recv_val);
-        if let Some(recv_lv) = expr_to_lvalue(receiver) {
+        if let Some(recv_lv) = writeback_target {
             writebacks.push(("THIS".to_owned(), recv_lv));
         }
         self.push_frame_with_writebacks(method_pou_idx, bound, writebacks, io)?;
@@ -2197,6 +2286,12 @@ impl BoardVm {
                 }
                 if let Some(res) = eval_stdlib_math(other, &eval_args)? {
                     Ok(res)
+                } else if eval_args.len() == 1
+                    && let Some(dst_scalar) = parse_iec_cast_scalar(other)
+                    && let Some(arg0) = eval_args.first()
+                {
+                    let (coerced, _) = arg0.clone().coerce_to_type(&TypeRef::scalar(dst_scalar))?;
+                    Ok(coerced)
                 } else {
                     Err(RuntimeError::UnresolvedFunction(other.to_owned()))
                 }
@@ -2232,6 +2327,33 @@ impl BoardVm {
                 bound.insert(name.clone(), val);
             }
         }
+        // Populate omitted optional parameters from their declared `default_value` literal.
+        for param in params {
+            if !bound.contains_key(&param.name)
+                && let Some(lit) = param.parse_default_literal()
+            {
+                let raw = match lit {
+                    Literal::Bool(b) => Value::Bool(b),
+                    Literal::Int(n) => {
+                        if let Ok(d) = i32::try_from(n) {
+                            Value::Dint(d)
+                        } else if let Ok(l) = i64::try_from(n) {
+                            Value::Lint(l)
+                        } else {
+                            return Err(RuntimeError::IntegerOverflow);
+                        }
+                    }
+                    Literal::Float(f) => Value::Lreal(f),
+                    Literal::TimeUs(us) => Value::TimeUs(us),
+                    Literal::String(s) => Value::String {
+                        text: s,
+                        max_len: 255,
+                    },
+                };
+                let (coerced, _) = raw.coerce_to_type(&param.ty)?;
+                bound.insert(param.name.clone(), coerced);
+            }
+        }
         Ok((bound, writebacks))
     }
 
@@ -2258,6 +2380,11 @@ impl BoardVm {
     ) -> Result<Value, RuntimeError> {
         // Strict lexical lookup: top local frame -> `THIS` FB fields -> globals -> hardware (`02` §2.3)!
         if let Some(frame) = self.stack.last() {
+            if name == "SUPER"
+                && let Some(val) = frame.locals.get("THIS")
+            {
+                return Ok(val.clone());
+            }
             if let Some(val) = frame.locals.get(name) {
                 return Ok(val.clone());
             }
@@ -2444,18 +2571,23 @@ impl BoardVm {
         io: &mut dyn BoardIoInterface,
     ) -> Result<(), RuntimeError> {
         if let LValue::Var { name, .. } = lv {
+            let effective_name = if name == "SUPER" {
+                "THIS"
+            } else {
+                name.as_str()
+            };
             // Check local first (lexical shadowing!), then `THIS` FB fields, then globals, then writable hardware tag
             if let Some(frame) = self.stack.last_mut() {
-                if let Some(existing) = frame.locals.get(name) {
+                if let Some(existing) = frame.locals.get(effective_name) {
                     let coerced = coerce_like_existing(existing, val)?;
-                    frame.locals.insert(name.clone(), coerced);
+                    frame.locals.insert(effective_name.to_owned(), coerced);
                     return Ok(());
                 }
                 if let Some(Value::Fb(FbState::User { fields, .. })) = frame.locals.get_mut("THIS")
-                    && let Some(existing) = fields.get(name)
+                    && let Some(existing) = fields.get(effective_name)
                 {
                     let coerced = coerce_like_existing(existing, val)?;
-                    fields.insert(name.clone(), coerced);
+                    fields.insert(effective_name.to_owned(), coerced);
                     return Ok(());
                 }
             }
@@ -2866,4 +2998,38 @@ fn analog_to_codec_code(codec: &Codec, analog: i32) -> i64 {
         }
         CodecKind::Span | CodecKind::SpanBipolar => codec.band_analog_to_code_i64(analog),
     }
+}
+
+fn parse_iec_scalar_name(s: &str) -> Option<dendri_ast::ScalarType> {
+    use dendri_ast::ScalarType;
+    match s {
+        "BOOL" => Some(ScalarType::Bool),
+        "SINT" => Some(ScalarType::Sint),
+        "INT" => Some(ScalarType::Int),
+        "DINT" => Some(ScalarType::Dint),
+        "LINT" => Some(ScalarType::Lint),
+        "USINT" => Some(ScalarType::Usint),
+        "UINT" => Some(ScalarType::Uint),
+        "UDINT" => Some(ScalarType::Udint),
+        "ULINT" => Some(ScalarType::Ulint),
+        "BYTE" => Some(ScalarType::Byte),
+        "WORD" => Some(ScalarType::Word),
+        "DWORD" => Some(ScalarType::Dword),
+        "LWORD" => Some(ScalarType::Lword),
+        "REAL" => Some(ScalarType::Real),
+        "LREAL" => Some(ScalarType::Lreal),
+        _ => None,
+    }
+}
+
+fn parse_iec_cast_scalar(callee: &str) -> Option<dendri_ast::ScalarType> {
+    if let Some(dst) = callee.strip_prefix("TO_") {
+        return parse_iec_scalar_name(dst);
+    }
+    if let Some((src, dst)) = callee.split_once("_TO_")
+        && parse_iec_scalar_name(src).is_some()
+    {
+        return parse_iec_scalar_name(dst);
+    }
+    None
 }

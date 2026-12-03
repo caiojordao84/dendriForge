@@ -7,8 +7,8 @@ use crate::board_pins::{
     supports_interrupt, supports_pwm,
 };
 use crate::cpp_ast::{
-    CppExpr, CppExprKind, CppForInit, CppForStep, CppStmt, CppStmtKind, CppTopItem, CppTypeSpec,
-    CppUnit,
+    CppClassField, CppClassMethod, CppExpr, CppExprKind, CppForInit, CppForStep, CppParam, CppStmt,
+    CppStmtKind, CppTopItem, CppTypeSpec, CppUnit,
 };
 use crate::lexer::{LexedFile, Token};
 use crate::types::{
@@ -16,12 +16,12 @@ use crate::types::{
     is_int_like_type, is_valid_cpp_cast, resolve_primitive_cpp_type, types_compatible_cpp,
 };
 use dendri_ast::{
-    BinaryOp, BoardPresentation, BoardProgram, CallArg, CasePattern, Comment, CommentAnchor,
-    CommentOrigin, CommentPlacement as AstCommentPlacement, CommentStyle, DataDecl, ElifArm,
-    EnumVariant, Expr, ExprKind, FbKind, ForeignFidelity, HardwareBinding, HardwareKind,
-    InterruptEdge, LValue, Literal, NodeId, ObKind, ParamDecl, ParamDirection, Pou, PouBody,
-    PouKind, PullMode, ScalarType, Stmt, StmtKind, StorageScope, StructField, SwitchCase, TypeDecl,
-    TypeRef, UnaryOp,
+    AccessModifier, BinaryOp, BoardPresentation, BoardProgram, CallArg, CasePattern, Comment,
+    CommentAnchor, CommentOrigin, CommentPlacement as AstCommentPlacement, CommentStyle, DataDecl,
+    ElifArm, EnumVariant, Expr, ExprKind, FbKind, ForeignFidelity, HardwareBinding, HardwareKind,
+    InterruptEdge, LValue, Literal, MethodSignature, NodeId, ObKind, ParamDecl, ParamDirection,
+    Pou, PouBody, PouKind, PullMode, ScalarType, Stmt, StmtKind, StorageScope, StructField,
+    SwitchCase, TypeDecl, TypeRef, UnaryOp,
 };
 use dendri_frontend_core::comments::{RawComment, contains_bidi_control};
 use dendri_frontend_core::cursor::LineIndex;
@@ -33,12 +33,32 @@ use dendri_span::{Diagnostic, ErrorCode, Span};
 use dendri_stdlib::{ParamDir, StdCatalog, StdSymbol, StdTypeRef};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[derive(Debug, Clone)]
+pub(crate) struct CppInterfaceInfo {
+    pub extends: Vec<String>,
+    pub methods: BTreeMap<String, MethodSignature>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CppMethodInfo {
+    pub access: AccessModifier,
+    pub params: Vec<ParamDecl>,
+    pub return_type: TypeRef,
+}
+
 /// Exported symbols from sibling `.h`/`.cpp` modules made visible when lowering a multi-file sketch.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ExternalCppDecls {
     pub structs: BTreeMap<String, BTreeMap<String, TypeRef>>,
     pub enums: BTreeMap<String, ScalarType>,
     pub enum_variants: BTreeMap<String, (String, i64)>,
+    pub interfaces: BTreeMap<String, CppInterfaceInfo>,
+    pub user_fbs: BTreeMap<String, BTreeMap<String, TypeRef>>,
+    pub user_fb_all_fields: BTreeMap<String, BTreeMap<String, TypeRef>>,
+    pub fb_extends: BTreeMap<String, String>,
+    pub fb_implements: BTreeMap<String, Vec<String>>,
+    pub fb_methods: BTreeMap<(String, String), CppMethodInfo>,
+    pub fb_const_inits: BTreeMap<(String, String), (Expr, TypeRef)>,
     pub user_fcs: BTreeMap<String, (Vec<ParamDecl>, TypeRef)>,
     pub globals: BTreeMap<String, (TypeRef, StorageScope)>,
 }
@@ -68,18 +88,91 @@ impl ExternalCppDecls {
                             .insert(format!("{name}::{}", v.name), (name.clone(), v.value));
                     }
                 }
-                TypeDecl::Interface { .. }
-                | TypeDecl::Implements { .. }
-                | TypeDecl::Foreign { .. } => {}
+                TypeDecl::Interface {
+                    name,
+                    extends,
+                    methods,
+                    ..
+                } => {
+                    let mut m = BTreeMap::new();
+                    for sig in methods {
+                        m.insert(sig.name.clone(), sig.clone());
+                    }
+                    self.interfaces.insert(
+                        name.clone(),
+                        CppInterfaceInfo {
+                            extends: extends.clone(),
+                            methods: m,
+                        },
+                    );
+                }
+                TypeDecl::Extends {
+                    fb_name, base_fb, ..
+                } => {
+                    self.fb_extends.insert(fb_name.clone(), base_fb.clone());
+                }
+                TypeDecl::Implements {
+                    fb_name,
+                    interfaces,
+                    ..
+                } => {
+                    let entry = self.fb_implements.entry(fb_name.clone()).or_default();
+                    for i in interfaces {
+                        if !entry.contains(i) {
+                            entry.push(i.clone());
+                        }
+                    }
+                }
+                TypeDecl::Foreign { .. } => {}
             }
         }
         for d in &program.data {
             self.globals.insert(d.name.clone(), (d.ty.clone(), d.scope));
         }
         for pou in &program.pous {
-            if let PouKind::Fc { return_type } = &pou.kind {
-                self.user_fcs
-                    .insert(pou.name.clone(), (pou.params.clone(), return_type.clone()));
+            match &pou.kind {
+                PouKind::Fc { return_type } => {
+                    self.user_fcs
+                        .insert(pou.name.clone(), (pou.params.clone(), return_type.clone()));
+                }
+                PouKind::Fb => {
+                    let mut pub_fields = BTreeMap::new();
+                    for p in &pou.params {
+                        pub_fields.insert(p.name.clone(), p.ty.clone());
+                    }
+                    let mut all_fields = pub_fields.clone();
+                    for l in &pou.locals {
+                        all_fields.insert(l.name.clone(), l.ty.clone());
+                        if l.scope != StorageScope::Temp && !l.name.starts_with('_') {
+                            pub_fields.insert(l.name.clone(), l.ty.clone());
+                        }
+                        if l.scope == StorageScope::Const
+                            && let Some(init) = &l.initial
+                        {
+                            self.fb_const_inits.insert(
+                                (pou.name.clone(), l.name.clone()),
+                                (init.clone(), l.ty.clone()),
+                            );
+                        }
+                    }
+                    self.user_fbs.insert(pou.name.clone(), pub_fields);
+                    self.user_fb_all_fields.insert(pou.name.clone(), all_fields);
+                }
+                PouKind::Method {
+                    owner_fb,
+                    access,
+                    return_type,
+                } => {
+                    self.fb_methods.insert(
+                        (owner_fb.clone(), pou.name.clone()),
+                        CppMethodInfo {
+                            access: *access,
+                            params: pou.params.clone(),
+                            return_type: return_type.clone(),
+                        },
+                    );
+                }
+                PouKind::Ob { .. } => {}
             }
         }
     }
@@ -113,6 +206,27 @@ pub(crate) fn lower_and_check_with_externals(
     }
     for (k, v) in &externals.enum_variants {
         lowerer.enum_variants.insert(k.clone(), v.clone());
+    }
+    for (k, v) in &externals.interfaces {
+        lowerer.interfaces.insert(k.clone(), v.clone());
+    }
+    for (k, v) in &externals.user_fbs {
+        lowerer.user_fbs.insert(k.clone(), v.clone());
+    }
+    for (k, v) in &externals.user_fb_all_fields {
+        lowerer.user_fb_all_fields.insert(k.clone(), v.clone());
+    }
+    for (k, v) in &externals.fb_extends {
+        lowerer.fb_extends.insert(k.clone(), v.clone());
+    }
+    for (k, v) in &externals.fb_implements {
+        lowerer.fb_implements.insert(k.clone(), v.clone());
+    }
+    for (k, v) in &externals.fb_methods {
+        lowerer.fb_methods.insert(k.clone(), v.clone());
+    }
+    for (k, v) in &externals.fb_const_inits {
+        lowerer.fb_const_inits.insert(k.clone(), v.clone());
     }
     for (k, v) in &externals.user_fcs {
         lowerer.user_fcs.insert(k.clone(), v.clone());
@@ -191,6 +305,14 @@ struct Lowerer<'a> {
     structs: BTreeMap<String, BTreeMap<String, TypeRef>>,
     enums: BTreeMap<String, ScalarType>,
     enum_variants: BTreeMap<String, (String, i64)>,
+    interfaces: BTreeMap<String, CppInterfaceInfo>,
+    user_fbs: BTreeMap<String, BTreeMap<String, TypeRef>>,
+    user_fb_all_fields: BTreeMap<String, BTreeMap<String, TypeRef>>,
+    fb_extends: BTreeMap<String, String>,
+    fb_implements: BTreeMap<String, Vec<String>>,
+    fb_methods: BTreeMap<(String, String), CppMethodInfo>,
+    fb_const_inits: BTreeMap<(String, String), (Expr, TypeRef)>,
+    current_fb_owner: Option<String>,
     foreign_types: BTreeSet<String>,
     foreign_objects: BTreeMap<String, String>,
     user_fcs: BTreeMap<String, (Vec<ParamDecl>, TypeRef)>,
@@ -201,6 +323,8 @@ struct Lowerer<'a> {
     port_to_label: BTreeMap<String, String>,
     isr_bindings: BTreeMap<String, (String, InterruptEdge, u8)>,
     globals: BTreeMap<String, SymbolInfo>,
+    namespace_aliases: BTreeMap<String, String>,
+    known_namespaces: BTreeSet<String>,
     used_iec_math: bool,
 
     // Comment anchoring records
@@ -224,6 +348,14 @@ impl<'a> Lowerer<'a> {
             structs: BTreeMap::new(),
             enums: BTreeMap::new(),
             enum_variants: BTreeMap::new(),
+            interfaces: BTreeMap::new(),
+            user_fbs: BTreeMap::new(),
+            user_fb_all_fields: BTreeMap::new(),
+            fb_extends: BTreeMap::new(),
+            fb_implements: BTreeMap::new(),
+            fb_methods: BTreeMap::new(),
+            fb_const_inits: BTreeMap::new(),
+            current_fb_owner: None,
             foreign_types: BTreeSet::new(),
             foreign_objects,
             user_fcs: BTreeMap::new(),
@@ -234,6 +366,8 @@ impl<'a> Lowerer<'a> {
             port_to_label: BTreeMap::new(),
             isr_bindings: BTreeMap::new(),
             globals: BTreeMap::new(),
+            namespace_aliases: BTreeMap::new(),
+            known_namespaces: BTreeSet::new(),
             used_iec_math: false,
             anchors: Vec::new(),
         }
@@ -283,17 +417,54 @@ impl<'a> Lowerer<'a> {
     }
 
     fn run(&mut self, unit: &CppUnit) -> BoardProgram {
+        let mut flat_items: Vec<&CppTopItem> = Vec::with_capacity(unit.items.len());
+        self.flatten_namespace_items(&unit.items, &mut flat_items);
+
         let mut imports: Vec<String> = Vec::new();
         let mut seen_imports: BTreeSet<String> = BTreeSet::new();
         let mut types: Vec<TypeDecl> = Vec::new();
+
+        // ------------------------------------------------------------------
+        // Pass A0: Pre-register all `class` / OOP `struct` names (interfaces vs FBs)
+        //          so forward/mutual type references resolve cleanly.
+        // ------------------------------------------------------------------
+        let mut class_is_interface: BTreeSet<String> = BTreeSet::new();
+        for item in &flat_items {
+            if let CppTopItem::Class {
+                name,
+                is_struct,
+                bases,
+                fields,
+                methods,
+                ..
+            } = item
+            {
+                let is_iface = fields.is_empty()
+                    && ((!methods.is_empty() && methods.iter().all(|m| m.is_pure_virtual))
+                        || (methods.is_empty() && *is_struct && !bases.is_empty()));
+                if is_iface {
+                    class_is_interface.insert(name.clone());
+                    self.interfaces
+                        .entry(name.clone())
+                        .or_insert_with(|| CppInterfaceInfo {
+                            extends: bases.clone(),
+                            methods: BTreeMap::new(),
+                        });
+                } else {
+                    self.user_fbs.entry(name.clone()).or_default();
+                    self.user_fb_all_fields.entry(name.clone()).or_default();
+                }
+            }
+        }
 
         // ------------------------------------------------------------------
         // Pass A: Imports, Types, Foreign decls, Pin candidates, Function headers
         // ------------------------------------------------------------------
         let mut seen_types: BTreeSet<String> = BTreeSet::new();
         let mut defined_fns: BTreeSet<String> = BTreeSet::new();
+        let mut pending_classes: Vec<&CppTopItem> = Vec::new();
 
-        for item in &unit.items {
+        for item in &flat_items {
             match item {
                 CppTopItem::Include {
                     header,
@@ -302,6 +473,11 @@ impl<'a> Lowerer<'a> {
                     span,
                 } => {
                     if let Some(asl_import) = map_include_to_asl_import(header, *is_angle) {
+                        if let Some(local_mod) = asl_import.strip_prefix("project.")
+                            && let Some(leaf) = local_mod.rsplit('.').next()
+                        {
+                            self.known_namespaces.insert(leaf.to_owned());
+                        }
                         if seen_imports.insert(asl_import.clone()) {
                             imports.push(asl_import);
                         }
@@ -442,6 +618,120 @@ impl<'a> Lowerer<'a> {
                         span: *span,
                     });
                 }
+                CppTopItem::Class {
+                    name,
+                    bases,
+                    fields,
+                    methods,
+                    span,
+                    ..
+                } => {
+                    if !seen_types.insert(name.clone()) {
+                        self.push_err(
+                            ErrorCode::ErrDuplicateDecl,
+                            *span,
+                            format!("duplicate class/interface declaration `{name}`"),
+                        );
+                        continue;
+                    }
+                    if class_is_interface.contains(name) {
+                        let mut sigs = Vec::new();
+                        let mut sig_map = BTreeMap::new();
+                        for m in methods {
+                            let ret = self
+                                .resolve_type_spec(&m.return_ty)
+                                .unwrap_or(TypeRef::Void);
+                            let params = self.lower_cpp_params(&m.params);
+                            let sig = MethodSignature {
+                                name: m.name.clone(),
+                                params,
+                                return_type: ret,
+                            };
+                            sig_map.insert(m.name.clone(), sig.clone());
+                            sigs.push(sig);
+                        }
+                        self.interfaces.insert(
+                            name.clone(),
+                            CppInterfaceInfo {
+                                extends: bases.clone(),
+                                methods: sig_map,
+                            },
+                        );
+                        let id = self.fresh_id();
+                        self.record_anchor(&id, *span, false, None);
+                        types.push(TypeDecl::Interface {
+                            id,
+                            name: name.clone(),
+                            extends: bases.clone(),
+                            methods: sigs,
+                            span: *span,
+                        });
+                    } else {
+                        let mut pub_fields = BTreeMap::new();
+                        let mut all_fields = BTreeMap::new();
+                        for f in fields {
+                            let fty = self
+                                .resolve_decl_type(&f.ty, f.array_len.as_ref(), false, f.span)
+                                .unwrap_or(TypeRef::scalar(self.ctx.c_int_asl_type()));
+                            all_fields.insert(f.name.clone(), fty.clone());
+                            if f.access == AccessModifier::Public && !f.name.starts_with('_') {
+                                pub_fields.insert(f.name.clone(), fty);
+                            }
+                        }
+                        self.user_fbs.insert(name.clone(), pub_fields);
+                        self.user_fb_all_fields.insert(name.clone(), all_fields);
+
+                        let mut iface_bases = Vec::new();
+                        let mut fb_base: Option<String> = None;
+                        for b in bases {
+                            if self.interfaces.contains_key(b) {
+                                iface_bases.push(b.clone());
+                            } else if self.user_fbs.contains_key(b) && fb_base.is_none() {
+                                fb_base = Some(b.clone());
+                            }
+                        }
+                        if let Some(base_fb) = fb_base {
+                            self.fb_extends.insert(name.clone(), base_fb.clone());
+                            let id = self.fresh_id();
+                            self.record_anchor(&id, *span, false, None);
+                            types.push(TypeDecl::Extends {
+                                id,
+                                fb_name: name.clone(),
+                                base_fb,
+                                span: *span,
+                            });
+                        }
+                        if !iface_bases.is_empty() {
+                            self.fb_implements.insert(name.clone(), iface_bases.clone());
+                            let id = self.fresh_id();
+                            self.record_anchor(&id, *span, false, None);
+                            types.push(TypeDecl::Implements {
+                                id,
+                                fb_name: name.clone(),
+                                interfaces: iface_bases,
+                                span: *span,
+                            });
+                        }
+                        for m in methods {
+                            if m.is_call_operator {
+                                continue;
+                            }
+                            let ret = self
+                                .resolve_type_spec(&m.return_ty)
+                                .unwrap_or(TypeRef::Void);
+                            let params = self.lower_cpp_params(&m.params);
+                            self.fb_methods.insert(
+                                (name.clone(), m.name.clone()),
+                                CppMethodInfo {
+                                    access: m.access,
+                                    params,
+                                    return_type: ret,
+                                },
+                            );
+                        }
+                        pending_classes.push(item);
+                    }
+                }
                 CppTopItem::ForeignDecl {
                     name,
                     fidelity,
@@ -500,7 +790,16 @@ impl<'a> Lowerer<'a> {
                         self.pin_candidates.insert(name.clone(), cand);
                     }
                 }
-                CppTopItem::FunctionProto { .. } => {}
+                CppTopItem::FunctionProto { .. } | CppTopItem::NamespaceBlock { .. } => {}
+                CppTopItem::UsingDirective { target } => {
+                    if let Some(root) = target.split("::").next() {
+                        self.known_namespaces.insert(root.to_owned());
+                    }
+                }
+                CppTopItem::NamespaceAlias { alias, target } => {
+                    self.namespace_aliases.insert(alias.clone(), target.clone());
+                    self.known_namespaces.insert(alias.clone());
+                }
                 CppTopItem::Function {
                     return_ty,
                     name,
@@ -517,33 +816,37 @@ impl<'a> Lowerer<'a> {
                         continue;
                     }
                     let ret = self.resolve_type_spec(return_ty).unwrap_or(TypeRef::Void);
-                    let mut param_decls = Vec::new();
-                    for p in params {
-                        let pty = self
-                            .resolve_decl_type(&p.ty, p.array_len.as_ref(), true, p.span)
-                            .unwrap_or(TypeRef::scalar(self.ctx.c_int_asl_type()));
-                        let dir = if p.ty.is_ref {
-                            ParamDirection::InOut
-                        } else {
-                            ParamDirection::In
-                        };
-                        param_decls.push(ParamDecl {
-                            name: p.name.clone(),
-                            direction: dir,
-                            ty: pty,
-                        });
-                    }
+                    let param_decls = self.lower_cpp_params(params);
                     self.user_fcs.insert(name.clone(), (param_decls, ret));
                 }
             }
         }
+        self.propagate_fb_inheritance();
 
         // ------------------------------------------------------------------
         // Pass B: Reconcile Hardware I/O Tag Table & `attachInterrupt` ISRs
         // ------------------------------------------------------------------
-        for item in &unit.items {
-            if let CppTopItem::Function { body, .. } = item {
-                self.scan_stmts_for_hardware(body, &defined_fns);
+        // Hardware calls inside class methods too
+        for item in &flat_items {
+            match item {
+                CppTopItem::Function { body, .. } => {
+                    self.scan_stmts_for_hardware(body, &defined_fns);
+                }
+                CppTopItem::Class { methods, .. } => {
+                    for m in methods {
+                        self.scan_stmts_for_hardware(&m.body, &defined_fns);
+                    }
+                }
+                CppTopItem::Include { .. }
+                | CppTopItem::DefineConst { .. }
+                | CppTopItem::Struct { .. }
+                | CppTopItem::Enum { .. }
+                | CppTopItem::GlobalVar { .. }
+                | CppTopItem::FunctionProto { .. }
+                | CppTopItem::NamespaceAlias { .. }
+                | CppTopItem::NamespaceBlock { .. }
+                | CppTopItem::UsingDirective { .. }
+                | CppTopItem::ForeignDecl { .. } => {}
             }
         }
         // Any `const uint8_t pot = A0;` initialized to an explicit analog pin reconciles as AnalogIn
@@ -589,7 +892,9 @@ impl<'a> Lowerer<'a> {
                 TypeDecl::Struct { name, span, .. }
                 | TypeDecl::Enum { name, span, .. }
                 | TypeDecl::Interface { name, span, .. } => Some((name.as_str(), *span)),
-                TypeDecl::Implements { .. } | TypeDecl::Foreign { .. } => None,
+                TypeDecl::Extends { .. }
+                | TypeDecl::Implements { .. }
+                | TypeDecl::Foreign { .. } => None,
             };
             if let Some((n, sp)) = td_name
                 && self.hardware_by_label.contains_key(n)
@@ -607,8 +912,9 @@ impl<'a> Lowerer<'a> {
         // ------------------------------------------------------------------
         let mut data: Vec<DataDecl> = Vec::new();
         let mut seen_globals: BTreeSet<String> = BTreeSet::new();
+        let mut global_ctor_inits: Vec<(String, Vec<CppExpr>, Span)> = Vec::new();
 
-        for item in &unit.items {
+        for item in &flat_items {
             match item {
                 CppTopItem::DefineConst { name, expr, span } => {
                     if self.consumed_pin_consts.contains(name) {
@@ -659,6 +965,7 @@ impl<'a> Lowerer<'a> {
                     name,
                     array_len,
                     initial,
+                    ctor_args,
                     span,
                 } => {
                     if self.consumed_pin_consts.contains(name) {
@@ -691,22 +998,40 @@ impl<'a> Lowerer<'a> {
                         StorageScope::Var
                     };
                     let empty_locals = Vec::new();
-                    let init_asl = initial.as_ref().map(|e| {
-                        let (lowered, init_ty) =
-                            self.lower_expr(e, Some(&resolved_ty), &empty_locals);
-                        if let Some(actual) = init_ty
-                            && !types_compatible_cpp(&resolved_ty, &actual)
-                        {
-                            self.push_err(
-                                ErrorCode::ErrTypeMismatch,
-                                e.span,
-                                format!(
-                                    "initializer for `{name}` has type `{actual}`, expected `{resolved_ty}`"
-                                ),
-                            );
-                        }
-                        lowered
-                    });
+                    let init_asl = if let Some(cargs) = ctor_args {
+                        global_ctor_inits.push((name.clone(), cargs.clone(), *span));
+                        None
+                    } else if let Some(CppExpr {
+                        kind: CppExprKind::Call { callee, args },
+                        ..
+                    }) = initial
+                        && matches!(
+                            &resolved_ty,
+                            TypeRef::Fb {
+                                fb_kind: FbKind::User { fb_name }
+                            } if fb_name == callee
+                        )
+                    {
+                        global_ctor_inits.push((name.clone(), args.clone(), *span));
+                        None
+                    } else {
+                        initial.as_ref().map(|e| {
+                            let (lowered, init_ty) =
+                                self.lower_expr(e, Some(&resolved_ty), &empty_locals);
+                            if let Some(actual) = init_ty
+                                && !self.types_compatible_oop(&resolved_ty, &actual)
+                            {
+                                self.push_err(
+                                    ErrorCode::ErrTypeMismatch,
+                                    e.span,
+                                    format!(
+                                        "initializer for `{name}` has type `{actual}`, expected `{resolved_ty}`"
+                                    ),
+                                );
+                            }
+                            lowered
+                        })
+                    };
                     let id = self.fresh_id();
                     self.record_anchor(&id, *span, false, None);
                     self.globals.insert(
@@ -727,18 +1052,39 @@ impl<'a> Lowerer<'a> {
                 }
                 CppTopItem::Include { .. }
                 | CppTopItem::Struct { .. }
+                | CppTopItem::Class { .. }
                 | CppTopItem::Enum { .. }
                 | CppTopItem::FunctionProto { .. }
+                | CppTopItem::NamespaceAlias { .. }
+                | CppTopItem::NamespaceBlock { .. }
+                | CppTopItem::UsingDirective { .. }
                 | CppTopItem::Function { .. }
                 | CppTopItem::ForeignDecl { .. } => {}
             }
         }
 
         // ------------------------------------------------------------------
-        // Pass D: Lower All POUs (setup -> OB_STARTUP, loop -> OB_MAIN, ISR -> OB_HW_INT, helpers -> FC)
+        // Pass D: Lower All POUs (FB classes + methods, setup -> OB_STARTUP,
+        // loop -> OB_MAIN, `int main() { init; while (true) { ... } }` ->
+        // OB_STARTUP + OB_MAIN, ISR -> OB_HW_INT, helpers -> FC)
         // ------------------------------------------------------------------
+        let has_explicit_setup_or_loop =
+            defined_fns.contains("setup") || defined_fns.contains("loop");
         let mut pous: Vec<Pou> = Vec::new();
-        for item in &unit.items {
+        for cls_item in &pending_classes {
+            if let CppTopItem::Class {
+                name,
+                fields,
+                methods,
+                span,
+                ..
+            } = cls_item
+            {
+                let mut cls_pous = self.lower_class_fb(name, fields, methods, *span);
+                pous.append(&mut cls_pous);
+            }
+        }
+        for item in &flat_items {
             if let CppTopItem::Function {
                 return_ty: _,
                 name,
@@ -755,8 +1101,85 @@ impl<'a> Lowerer<'a> {
                         format!("function `{name}` collides with hardware pin label `{name}`"),
                     );
                 }
+                if name == "main"
+                    && !has_explicit_setup_or_loop
+                    && let Some((prefix_stmts, loop_body)) = split_cpp_main_infinite_loop(body)
+                {
+                    let (startup_pou, main_pou) = self.lower_cpp_main_lifecycle(
+                        prefix_stmts,
+                        loop_body,
+                        *body_span,
+                        *span,
+                        &mut data,
+                    );
+                    if let Some(sp) = startup_pou {
+                        pous.push(sp);
+                    }
+                    pous.push(main_pou);
+                    continue;
+                }
                 let pou = self.lower_function(name, body, *body_span, *span);
                 pous.push(pou);
+            }
+        }
+
+        // Prepend global FB constructor `.init(...)` calls to `OB_STARTUP`
+        if !global_ctor_inits.is_empty() {
+            let empty_scopes: Vec<BTreeMap<String, SymbolInfo>> = Vec::new();
+            let mut init_stmts = Vec::with_capacity(global_ctor_inits.len());
+            for (var_name, cargs, cspan) in &global_ctor_inits {
+                let recv_expr = CppExpr {
+                    kind: CppExprKind::Ident(var_name.clone()),
+                    span: *cspan,
+                };
+                if let Some((_, call_args, _)) =
+                    self.lower_oop_method_call(&recv_expr, "init", cargs, *cspan, &empty_scopes)
+                {
+                    let id = self.fresh_id();
+                    self.record_anchor(&id, *cspan, false, None);
+                    init_stmts.push(Stmt::new(
+                        id,
+                        StmtKind::MethodCall {
+                            receiver: LValue::Var {
+                                name: var_name.clone(),
+                                span: *cspan,
+                            },
+                            method: "init".to_owned(),
+                            args: call_args,
+                        },
+                        *cspan,
+                    ));
+                }
+            }
+            if !init_stmts.is_empty() {
+                if let Some(startup) = pous.iter_mut().find(|p| {
+                    matches!(
+                        p.kind,
+                        PouKind::Ob {
+                            ob: ObKind::Startup
+                        }
+                    )
+                }) {
+                    if let PouBody::Statements(existing) = &mut startup.body {
+                        let mut combined = init_stmts;
+                        combined.append(existing);
+                        *existing = combined;
+                    }
+                } else {
+                    let sp_id = self.fresh_id();
+                    pous.push(Pou {
+                        id: sp_id,
+                        name: "OB_STARTUP".to_owned(),
+                        kind: PouKind::Ob {
+                            ob: ObKind::Startup,
+                        },
+                        preferred_view: None,
+                        params: Vec::new(),
+                        locals: Vec::new(),
+                        body: PouBody::Statements(init_stmts),
+                        span: Span::default(),
+                    });
+                }
             }
         }
 
@@ -775,6 +1198,147 @@ impl<'a> Lowerer<'a> {
             modules: Vec::new(),
             pous,
         }
+    }
+
+    fn flatten_namespace_items<'b>(
+        &mut self,
+        items: &'b [CppTopItem],
+        out: &mut Vec<&'b CppTopItem>,
+    ) {
+        for item in items {
+            if let CppTopItem::NamespaceBlock {
+                name, items: inner, ..
+            } = item
+            {
+                self.known_namespaces.insert(name.clone());
+                self.flatten_namespace_items(inner, out);
+            } else {
+                out.push(item);
+            }
+        }
+    }
+
+    fn lower_cpp_main_lifecycle(
+        &mut self,
+        prefix_stmts: &[CppStmt],
+        loop_body: &[CppStmt],
+        body_span: Span,
+        span: Span,
+        data: &mut Vec<DataDecl>,
+    ) -> (Option<Pou>, Pou) {
+        // Promote prefix local variables (e.g. `int32_t count = 0;` before `while (true)`) into
+        // global `data` so both `OB_STARTUP` and `OB_MAIN` share them deterministically.
+        let mut startup_body_stmts: Vec<CppStmt> = Vec::new();
+        for stmt in prefix_stmts {
+            if let CppStmtKind::LocalVar {
+                is_const,
+                ty,
+                name,
+                array_len,
+                initial,
+                ctor_args,
+                ..
+            } = &stmt.kind
+            {
+                if self.consumed_pin_consts.contains(name)
+                    || self.hardware_by_label.contains_key(name)
+                {
+                    continue;
+                }
+                let empty_locals = Vec::new();
+                let resolved_ty = if let Some(spec) = ty {
+                    self.resolve_decl_type(spec, array_len.as_ref(), false, stmt.span)
+                        .unwrap_or_else(|| TypeRef::scalar(self.ctx.c_int_asl_type()))
+                } else if let Some(init_e) = initial {
+                    let (_, inferred) = self.lower_expr(init_e, None, &empty_locals);
+                    inferred.unwrap_or_else(|| TypeRef::scalar(self.ctx.c_int_asl_type()))
+                } else {
+                    TypeRef::scalar(self.ctx.c_int_asl_type())
+                };
+                let scope = if *is_const {
+                    StorageScope::Const
+                } else {
+                    StorageScope::Var
+                };
+                let (init_asl, synth_ctor_args) = if let Some(cargs) = ctor_args {
+                    (None, Some(cargs.clone()))
+                } else if let Some(CppExpr {
+                    kind: CppExprKind::Call { callee, args },
+                    ..
+                }) = initial
+                    && matches!(
+                        &resolved_ty,
+                        TypeRef::Fb {
+                            fb_kind: FbKind::User { fb_name }
+                        } if fb_name == callee
+                    )
+                {
+                    (None, Some(args.clone()))
+                } else {
+                    (
+                        initial.as_ref().map(|e| {
+                            let (lowered, _) =
+                                self.lower_expr(e, Some(&resolved_ty), &empty_locals);
+                            lowered
+                        }),
+                        None,
+                    )
+                };
+                let id = self.fresh_id();
+                self.record_anchor(&id, stmt.span, false, None);
+                self.globals.insert(
+                    name.clone(),
+                    SymbolInfo::Data {
+                        ty: resolved_ty.clone(),
+                        scope,
+                    },
+                );
+                data.push(DataDecl {
+                    id,
+                    name: name.clone(),
+                    scope,
+                    ty: resolved_ty,
+                    initial: init_asl,
+                    span: stmt.span,
+                });
+                if let Some(cargs) = synth_ctor_args {
+                    startup_body_stmts.push(CppStmt {
+                        kind: CppStmtKind::ExprStmt {
+                            expr: CppExpr {
+                                kind: CppExprKind::MethodCall {
+                                    receiver: Box::new(CppExpr {
+                                        kind: CppExprKind::Ident(name.clone()),
+                                        span: stmt.span,
+                                    }),
+                                    method: "init".to_owned(),
+                                    args: cargs,
+                                },
+                                span: stmt.span,
+                            },
+                        },
+                        span: stmt.span,
+                    });
+                }
+            } else {
+                startup_body_stmts.push(stmt.clone());
+            }
+        }
+
+        let startup_pou = if startup_body_stmts.is_empty() {
+            None
+        } else {
+            let pou = self.lower_function("setup", &startup_body_stmts, body_span, span);
+            if let PouBody::Statements(ref s) = pou.body
+                && s.is_empty()
+                && pou.locals.is_empty()
+            {
+                None
+            } else {
+                Some(pou)
+            }
+        };
+        let main_pou = self.lower_function("loop", loop_body, body_span, span);
+        (startup_pou, main_pou)
     }
 
     fn extract_pin_candidate(&self, expr: &CppExpr, span: Span) -> Option<PinCandidate> {
@@ -800,6 +1364,12 @@ impl<'a> Lowerer<'a> {
                     self.pin_candidates.get(ident).cloned()
                 }
             }
+            CppExprKind::ScopedIdent { scope, member }
+                if self.namespace_aliases.contains_key(scope)
+                    || self.known_namespaces.contains(scope) =>
+            {
+                self.pin_candidates.get(member).cloned()
+            }
             CppExprKind::BoolLit(_)
             | CppExprKind::FloatLit { .. }
             | CppExprKind::CharLit(_)
@@ -808,6 +1378,7 @@ impl<'a> Lowerer<'a> {
             | CppExprKind::Index { .. }
             | CppExprKind::Field { .. }
             | CppExprKind::Call { .. }
+            | CppExprKind::ScopedCall(_)
             | CppExprKind::MethodCall { .. }
             | CppExprKind::DesignatedCall { .. }
             | CppExprKind::Unary { .. }
@@ -1009,6 +1580,11 @@ impl<'a> Lowerer<'a> {
                     _ => {}
                 }
                 for a in args {
+                    self.scan_expr_for_hardware(a);
+                }
+            }
+            CppExprKind::ScopedCall(sc) => {
+                for a in &sc.args {
                     self.scan_expr_for_hardware(a);
                 }
             }
@@ -1379,8 +1955,16 @@ impl<'a> Lowerer<'a> {
             if let Some(fb_kind) = builtin_fb_kind(single) {
                 return Some(TypeRef::Fb { fb_kind });
             }
+            if self.user_fbs.contains_key(single) {
+                return Some(TypeRef::Fb {
+                    fb_kind: FbKind::User {
+                        fb_name: single.clone(),
+                    },
+                });
+            }
             if self.structs.contains_key(single)
                 || self.enums.contains_key(single)
+                || self.interfaces.contains_key(single)
                 || self.foreign_types.contains(single)
             {
                 return Some(TypeRef::Named {
@@ -1564,6 +2148,7 @@ impl<'a> Lowerer<'a> {
                 name,
                 array_len,
                 initial,
+                ctor_args,
             } => {
                 // Check duplicate in current lexical scope (and parameter scope if at top block)
                 let dup_in_current = scopes.last().is_some_and(|s| s.contains_key(name));
@@ -1738,7 +2323,7 @@ impl<'a> Lowerer<'a> {
                 let decl_id = self.fresh_id();
                 self.record_anchor(&decl_id, stmt.span, false, None);
 
-                if keep_in_decl {
+                if keep_in_decl && ctor_args.is_none() {
                     pou_locals.push(DataDecl {
                         id: decl_id,
                         name: name.clone(),
@@ -1757,7 +2342,32 @@ impl<'a> Lowerer<'a> {
                         initial: None,
                         span: stmt.span,
                     });
-                    if let Some((init_val, _)) = init_lowered_and_ternary {
+                    if let Some(cargs) = ctor_args {
+                        let recv_expr = CppExpr {
+                            kind: CppExprKind::Ident(name.clone()),
+                            span: stmt.span,
+                        };
+                        if let Some((_, call_args, _)) =
+                            self.lower_oop_method_call(&recv_expr, "init", cargs, stmt.span, scopes)
+                        {
+                            let call_id = self.fresh_id();
+                            self.record_anchor(&call_id, stmt.span, false, None);
+                            fn_ctx.at_function_top = false;
+                            return vec![Stmt::new(
+                                call_id,
+                                StmtKind::MethodCall {
+                                    receiver: LValue::Var {
+                                        name: name.clone(),
+                                        span: stmt.span,
+                                    },
+                                    method: "init".to_owned(),
+                                    args: call_args,
+                                },
+                                stmt.span,
+                            )];
+                        }
+                        Vec::new()
+                    } else if let Some((init_val, _)) = init_lowered_and_ternary {
                         let assign_id = self.fresh_id();
                         self.record_anchor(&assign_id, stmt.span, false, None);
                         vec![Stmt::new(
@@ -3067,9 +3677,85 @@ impl<'a> Lowerer<'a> {
                     )];
                 }
 
+                // Bare method call inside a class method (`set_open(!is_open);` -> `THIS.set_open(...)`)
+                if let Some(owner) = self.current_fb_owner.clone()
+                    && self.fb_methods.contains_key(&(owner, callee.clone()))
+                {
+                    let this_expr = CppExpr {
+                        kind: CppExprKind::Ident("THIS".to_owned()),
+                        span: expr.span,
+                    };
+                    if let Some((_, call_args, _)) =
+                        self.lower_oop_method_call(&this_expr, callee, args, stmt_span, scopes)
+                    {
+                        let id = self.fresh_id();
+                        self.record_anchor(&id, stmt_span, false, None);
+                        return vec![Stmt::new(
+                            id,
+                            StmtKind::MethodCall {
+                                receiver: LValue::Var {
+                                    name: "THIS".to_owned(),
+                                    span: expr.span,
+                                },
+                                method: callee.clone(),
+                                args: call_args,
+                            },
+                            stmt_span,
+                        )];
+                    }
+                }
+
                 // Regular function / stdlib / DISPLAY_PRINT call statement
                 let (asl_callee, call_args, _) =
                     self.lower_and_check_call(callee, args, stmt_span, scopes);
+                let id = self.fresh_id();
+                self.record_anchor(&id, stmt_span, false, None);
+                vec![Stmt::new(
+                    id,
+                    StmtKind::Call {
+                        callee: asl_callee,
+                        args: call_args,
+                    },
+                    stmt_span,
+                )]
+            }
+            // Scoped call statement (`Base::method(...)` -> `SUPER.method(...)`, or `ns::fn(...)`)
+            CppExprKind::ScopedCall(sc) => {
+                let scope = &sc.scope;
+                let member = &sc.member;
+                let args = &sc.args;
+                fn_ctx.at_function_top = false;
+                if self
+                    .current_fb_owner
+                    .as_deref()
+                    .and_then(|owner| self.fb_extends.get(owner))
+                    .is_some_and(|base| base == scope)
+                {
+                    let super_expr = CppExpr {
+                        kind: CppExprKind::Ident("SUPER".to_owned()),
+                        span: expr.span,
+                    };
+                    if let Some((_, call_args, _)) =
+                        self.lower_oop_method_call(&super_expr, member, args, stmt_span, scopes)
+                    {
+                        let id = self.fresh_id();
+                        self.record_anchor(&id, stmt_span, false, None);
+                        return vec![Stmt::new(
+                            id,
+                            StmtKind::MethodCall {
+                                receiver: LValue::Var {
+                                    name: "SUPER".to_owned(),
+                                    span: expr.span,
+                                },
+                                method: member.clone(),
+                                args: call_args,
+                            },
+                            stmt_span,
+                        )];
+                    }
+                }
+                let (asl_callee, call_args, _) =
+                    self.lower_and_check_call(member, args, stmt_span, scopes);
                 let id = self.fresh_id();
                 self.record_anchor(&id, stmt_span, false, None);
                 vec![Stmt::new(
@@ -3097,33 +3783,51 @@ impl<'a> Lowerer<'a> {
             | CppExprKind::Cast { .. }
             | CppExprKind::Foreign { .. } => {
                 fn_ctx.at_function_top = false;
-                // Other method call in statement position -> check if foreign/pack object
+                // Native `asl-oop@1` FB/interface method call statement (`obj.method(...)`, `this->method(...)`)
                 if let CppExprKind::MethodCall {
                     receiver,
                     method,
                     args,
                 } = &expr.kind
-                    && let CppExprKind::Ident(obj_name) = &receiver.kind
                 {
-                    let (fidelity, pack_hint) = self.check_foreign_method_call(
-                        Some(obj_name.as_str()),
-                        Some(method.as_str()),
-                        args,
-                        stmt_span,
-                        scopes,
-                    );
-                    let id = self.fresh_id();
-                    self.record_anchor(&id, stmt_span, false, None);
-                    return vec![Stmt::new(
-                        id,
-                        StmtKind::Foreign {
-                            language: "cpp".to_owned(),
-                            fidelity,
-                            text: self.slice_span(stmt_span).trim().to_owned(),
-                            pack_hint,
-                        },
-                        stmt_span,
-                    )];
+                    if let Some((recv_asl, call_args, _)) =
+                        self.lower_oop_method_call(receiver, method, args, stmt_span, scopes)
+                        && let Some(recv_lv) = expr_to_lvalue(&recv_asl)
+                    {
+                        let id = self.fresh_id();
+                        self.record_anchor(&id, stmt_span, false, None);
+                        return vec![Stmt::new(
+                            id,
+                            StmtKind::MethodCall {
+                                receiver: recv_lv,
+                                method: method.clone(),
+                                args: call_args,
+                            },
+                            stmt_span,
+                        )];
+                    }
+                    // Otherwise check if foreign/pack object
+                    if let CppExprKind::Ident(obj_name) = &receiver.kind {
+                        let (fidelity, pack_hint) = self.check_foreign_method_call(
+                            Some(obj_name.as_str()),
+                            Some(method.as_str()),
+                            args,
+                            stmt_span,
+                            scopes,
+                        );
+                        let id = self.fresh_id();
+                        self.record_anchor(&id, stmt_span, false, None);
+                        return vec![Stmt::new(
+                            id,
+                            StmtKind::Foreign {
+                                language: "cpp".to_owned(),
+                                fidelity,
+                                text: self.slice_span(stmt_span).trim().to_owned(),
+                                pack_hint,
+                            },
+                            stmt_span,
+                        )];
+                    }
                 }
                 let _ = self.lower_expr(expr, None, scopes);
                 Vec::new()
@@ -3313,6 +4017,7 @@ impl<'a> Lowerer<'a> {
             | CppExprKind::StringLit(_)
             | CppExprKind::ScopedIdent { .. }
             | CppExprKind::Call { .. }
+            | CppExprKind::ScopedCall(_)
             | CppExprKind::MethodCall { .. }
             | CppExprKind::DesignatedCall { .. }
             | CppExprKind::Unary { .. }
@@ -3449,6 +4154,40 @@ impl<'a> Lowerer<'a> {
                         }),
                     );
                 }
+                if let Some((const_expr, const_ty)) = self
+                    .fb_const_inits
+                    .get(&(scope.clone(), member.clone()))
+                    .cloned()
+                {
+                    return (const_expr, Some(const_ty));
+                }
+                if self
+                    .current_fb_owner
+                    .as_deref()
+                    .is_some_and(|owner| owner == scope || self.fb_extends_base(owner, scope))
+                    && let Some(fields) = self.user_fb_all_fields.get(scope)
+                    && let Some(fty) = fields.get(member).cloned()
+                {
+                    return (
+                        Expr::new(
+                            ExprKind::Field {
+                                base: Box::new(Expr::new(
+                                    ExprKind::Ident("SUPER".to_owned()),
+                                    expr.span,
+                                )),
+                                field: member.clone(),
+                            },
+                            expr.span,
+                        ),
+                        Some(fty),
+                    );
+                }
+                if self.namespace_aliases.contains_key(scope)
+                    || self.known_namespaces.contains(scope)
+                {
+                    let ty = self.resolve_ident_type(member, expr.span, scopes);
+                    return (Expr::new(ExprKind::Ident(member.clone()), expr.span), ty);
+                }
                 self.push_err(
                     ErrorCode::ErrUndeclaredSymbol,
                     expr.span,
@@ -3499,8 +4238,74 @@ impl<'a> Lowerer<'a> {
                 )
             }
             CppExprKind::Call { callee, args } => {
+                if let Some(owner) = self.current_fb_owner.clone()
+                    && self.fb_methods.contains_key(&(owner, callee.clone()))
+                {
+                    let this_expr = CppExpr {
+                        kind: CppExprKind::Ident("THIS".to_owned()),
+                        span: expr.span,
+                    };
+                    if let Some((recv_asl, call_args, ret_ty)) =
+                        self.lower_oop_method_call(&this_expr, callee, args, expr.span, scopes)
+                    {
+                        return (
+                            Expr::new(
+                                ExprKind::MethodCall {
+                                    receiver: Box::new(recv_asl),
+                                    method: callee.clone(),
+                                    args: call_args,
+                                },
+                                expr.span,
+                            ),
+                            Some(ret_ty),
+                        );
+                    }
+                }
                 let (asl_callee, call_args, ret_ty) =
                     self.lower_and_check_call(callee, args, expr.span, scopes);
+                (
+                    Expr::new(
+                        ExprKind::Call {
+                            callee: asl_callee,
+                            args: call_args,
+                        },
+                        expr.span,
+                    ),
+                    ret_ty,
+                )
+            }
+            CppExprKind::ScopedCall(sc) => {
+                let scope = &sc.scope;
+                let member = &sc.member;
+                let args = &sc.args;
+                if self
+                    .current_fb_owner
+                    .as_deref()
+                    .and_then(|owner| self.fb_extends.get(owner))
+                    .is_some_and(|base| base == scope)
+                {
+                    let super_expr = CppExpr {
+                        kind: CppExprKind::Ident("SUPER".to_owned()),
+                        span: expr.span,
+                    };
+                    if let Some((recv_asl, call_args, ret_ty)) =
+                        self.lower_oop_method_call(&super_expr, member, args, expr.span, scopes)
+                    {
+                        return (
+                            Expr::new(
+                                ExprKind::MethodCall {
+                                    receiver: Box::new(recv_asl),
+                                    method: member.clone(),
+                                    args: call_args,
+                                },
+                                expr.span,
+                            ),
+                            Some(ret_ty),
+                        );
+                    }
+                }
+                let (asl_callee, call_args, ret_ty) =
+                    self.lower_and_check_call(member, args, expr.span, scopes);
                 (
                     Expr::new(
                         ExprKind::Call {
@@ -3548,6 +4353,23 @@ impl<'a> Lowerer<'a> {
                             expr.span,
                         ),
                         Some(TypeRef::scalar(self.ctx.c_int_asl_type())),
+                    );
+                }
+
+                // Native `asl-oop@1` method call on user FB / interface / `THIS` / `SUPER`
+                if let Some((recv_asl, call_args, ret_ty)) =
+                    self.lower_oop_method_call(receiver, method, args, expr.span, scopes)
+                {
+                    return (
+                        Expr::new(
+                            ExprKind::MethodCall {
+                                receiver: Box::new(recv_asl),
+                                method: method.clone(),
+                                args: call_args,
+                            },
+                            expr.span,
+                        ),
+                        Some(ret_ty),
                     );
                 }
 
@@ -4126,6 +4948,26 @@ impl<'a> Lowerer<'a> {
                     Some(TypeRef::scalar(ScalarType::Udint)),
                 );
             }
+            "time_diff" | "TIME_DIFF" => {
+                if args.len() != 2 {
+                    self.push_err(
+                        ErrorCode::ErrArityMismatch,
+                        span,
+                        format!("`TIME_DIFF` expects 2 arguments, found {}", args.len()),
+                    );
+                }
+                let udint_ty = TypeRef::scalar(ScalarType::Udint);
+                let mut asl_args = Vec::with_capacity(args.len());
+                for a in args {
+                    let (v, _) = self.lower_expr(a, Some(&udint_ty), scopes);
+                    asl_args.push(CallArg {
+                        name: None,
+                        value: v,
+                        span: a.span,
+                    });
+                }
+                return ("TIME_DIFF".to_owned(), asl_args, Some(udint_ty));
+            }
             "DISPLAY_PRINT" => {
                 if args.len() != 2 {
                     self.push_err(
@@ -4234,12 +5076,14 @@ impl<'a> Lowerer<'a> {
 
         // 4. User-defined FC POU
         if let Some((params, ret_ty)) = self.user_fcs.get(callee).cloned() {
-            if args.len() != params.len() {
+            let min_required = params.iter().filter(|p| p.default_value.is_none()).count();
+            if args.len() < min_required || args.len() > params.len() {
                 self.push_err(
                     ErrorCode::ErrArityMismatch,
                     span,
                     format!(
-                        "function `{callee}` expects {} argument(s), found {}",
+                        "function `{callee}` expects {}..={} argument(s), found {}",
+                        min_required,
                         params.len(),
                         args.len()
                     ),
@@ -4250,7 +5094,7 @@ impl<'a> Lowerer<'a> {
                 let expected = params.get(idx).map(|p| &p.ty);
                 let (v, actual) = self.lower_expr(arg, expected, scopes);
                 if let (Some(exp), Some(act)) = (expected, actual)
-                    && !types_compatible_cpp(exp, &act)
+                    && !self.types_compatible_oop(exp, &act)
                 {
                     self.push_err(
                         ErrorCode::ErrTypeMismatch,
@@ -4482,6 +5326,20 @@ impl<'a> Lowerer<'a> {
     }
 
     fn fb_all_fields(&self, fb_kind: &FbKind) -> BTreeMap<String, TypeRef> {
+        if let FbKind::User { fb_name } = fb_kind {
+            if self
+                .current_fb_owner
+                .as_deref()
+                .is_some_and(|owner| owner == fb_name || self.fb_extends_base(owner, fb_name))
+                && let Some(fields) = self.user_fb_all_fields.get(fb_name)
+            {
+                return fields.clone();
+            }
+            if let Some(fields) = self.user_fbs.get(fb_name) {
+                return fields.clone();
+            }
+            return BTreeMap::new();
+        }
         let Some(std_name) = fb_std_name(fb_kind) else {
             return BTreeMap::new();
         };
@@ -4494,6 +5352,521 @@ impl<'a> Lowerer<'a> {
             }
         }
         map
+    }
+
+    fn lower_cpp_params(&mut self, params: &[CppParam]) -> Vec<ParamDecl> {
+        let mut out = Vec::with_capacity(params.len());
+        for p in params {
+            let pty = self
+                .resolve_decl_type(&p.ty, p.array_len.as_ref(), true, p.span)
+                .unwrap_or(TypeRef::scalar(self.ctx.c_int_asl_type()));
+            let dir = if p.ty.is_ref {
+                ParamDirection::InOut
+            } else {
+                ParamDirection::In
+            };
+            let default_value = p
+                .default_value
+                .as_ref()
+                .and_then(extract_cpp_default_literal);
+            out.push(ParamDecl {
+                name: p.name.clone(),
+                direction: dir,
+                ty: pty,
+                default_value,
+            });
+        }
+        out
+    }
+
+    fn propagate_fb_inheritance(&mut self) {
+        let derived_fbs: Vec<String> = self.fb_extends.keys().cloned().collect();
+        for fb_name in &derived_fbs {
+            let mut ancestors = Vec::new();
+            let mut visited = BTreeSet::new();
+            visited.insert(fb_name.clone());
+            let mut cur = fb_name.as_str();
+            while let Some(base) = self.fb_extends.get(cur) {
+                if !visited.insert(base.clone()) {
+                    break;
+                }
+                ancestors.push(base.clone());
+                cur = base.as_str();
+            }
+            for ancestor in &ancestors {
+                if let Some(anc_pub) = self.user_fbs.get(ancestor).cloned()
+                    && let Some(dst_pub) = self.user_fbs.get_mut(fb_name)
+                {
+                    for (fname, fty) in anc_pub {
+                        dst_pub.entry(fname).or_insert(fty);
+                    }
+                }
+                if let Some(anc_all) = self.user_fb_all_fields.get(ancestor).cloned()
+                    && let Some(dst_all) = self.user_fb_all_fields.get_mut(fb_name)
+                {
+                    for (fname, fty) in anc_all {
+                        dst_all.entry(fname).or_insert(fty);
+                    }
+                }
+                let anc_methods: Vec<(String, CppMethodInfo)> = self
+                    .fb_methods
+                    .iter()
+                    .filter(|((owner, _), _)| owner == ancestor)
+                    .map(|((_, mname), info)| (mname.clone(), info.clone()))
+                    .collect();
+                for (mname, info) in anc_methods {
+                    self.fb_methods
+                        .entry((fb_name.clone(), mname))
+                        .or_insert(info);
+                }
+            }
+        }
+    }
+
+    fn fb_extends_base(&self, derived: &str, target_base: &str) -> bool {
+        let mut visited = BTreeSet::new();
+        let mut cur = derived;
+        while let Some(base) = self.fb_extends.get(cur) {
+            if base == target_base {
+                return true;
+            }
+            if !visited.insert(base.as_str()) {
+                break;
+            }
+            cur = base.as_str();
+        }
+        false
+    }
+
+    fn interface_extends_target(&self, iface: &str, target: &str) -> bool {
+        if iface == target {
+            return true;
+        }
+        let mut visited = BTreeSet::new();
+        let mut stack = vec![iface];
+        while let Some(cur) = stack.pop() {
+            if !visited.insert(cur) {
+                continue;
+            }
+            if cur == target {
+                return true;
+            }
+            if let Some(def) = self.interfaces.get(cur) {
+                for b in &def.extends {
+                    stack.push(b.as_str());
+                }
+            }
+        }
+        false
+    }
+
+    fn fb_implements_interface(&self, fb_name: &str, target_iface: &str) -> bool {
+        let mut visited = BTreeSet::new();
+        let mut cur = Some(fb_name);
+        while let Some(cls) = cur {
+            if !visited.insert(cls) {
+                break;
+            }
+            if let Some(ifaces) = self.fb_implements.get(cls)
+                && ifaces
+                    .iter()
+                    .any(|i| self.interface_extends_target(i, target_iface))
+            {
+                return true;
+            }
+            cur = self.fb_extends.get(cls).map(String::as_str);
+        }
+        false
+    }
+
+    fn collect_interface_methods(&self, iface_name: &str) -> BTreeMap<String, MethodSignature> {
+        let mut out = BTreeMap::new();
+        let mut visited = BTreeSet::new();
+        let mut stack = vec![iface_name];
+        while let Some(cur) = stack.pop() {
+            if !visited.insert(cur) {
+                continue;
+            }
+            if let Some(def) = self.interfaces.get(cur) {
+                for (mname, sig) in &def.methods {
+                    out.entry(mname.clone()).or_insert_with(|| sig.clone());
+                }
+                for b in &def.extends {
+                    stack.push(b.as_str());
+                }
+            }
+        }
+        out
+    }
+
+    fn types_compatible_oop(&self, expected: &TypeRef, actual: &TypeRef) -> bool {
+        if types_compatible_cpp(expected, actual) {
+            return true;
+        }
+        match (expected, actual) {
+            (
+                TypeRef::Named { name: iface },
+                TypeRef::Fb {
+                    fb_kind: FbKind::User { fb_name },
+                },
+            ) => {
+                self.interfaces.contains_key(iface) && self.fb_implements_interface(fb_name, iface)
+            }
+            (TypeRef::Named { name: exp_iface }, TypeRef::Named { name: act_iface }) => {
+                self.interfaces.contains_key(exp_iface)
+                    && self.interfaces.contains_key(act_iface)
+                    && self.interface_extends_target(act_iface, exp_iface)
+            }
+            (
+                TypeRef::Fb {
+                    fb_kind: FbKind::User { fb_name: base_fb },
+                },
+                TypeRef::Fb {
+                    fb_kind:
+                        FbKind::User {
+                            fb_name: derived_fb,
+                        },
+                },
+            ) => self.fb_extends_base(derived_fb, base_fb),
+            _ => false,
+        }
+    }
+
+    fn lower_class_fb(
+        &mut self,
+        class_name: &str,
+        fields: &[CppClassField],
+        methods: &[CppClassMethod],
+        span: Span,
+    ) -> Vec<Pou> {
+        let fb_id = self.fresh_id();
+        self.record_anchor(&fb_id, span, true, None);
+
+        let saved_owner = self.current_fb_owner.clone();
+        self.current_fb_owner = Some(class_name.to_owned());
+
+        let mut fb_locals = Vec::with_capacity(fields.len());
+        let empty_scopes: Vec<BTreeMap<String, SymbolInfo>> = Vec::new();
+        for f in fields {
+            let fty = self
+                .resolve_decl_type(&f.ty, f.array_len.as_ref(), false, f.span)
+                .unwrap_or(TypeRef::scalar(self.ctx.c_int_asl_type()));
+            let scope = if f.is_const {
+                StorageScope::Const
+            } else {
+                StorageScope::Var
+            };
+            let init_asl = f.initial.as_ref().map(|e| {
+                let (lowered, _) = self.lower_expr(e, Some(&fty), &empty_scopes);
+                lowered
+            });
+            if scope == StorageScope::Const
+                && let Some(ref init_e) = init_asl
+            {
+                self.fb_const_inits.insert(
+                    (class_name.to_owned(), f.name.clone()),
+                    (init_e.clone(), fty.clone()),
+                );
+            }
+            let fid = self.fresh_id();
+            self.record_anchor(&fid, f.span, false, None);
+            fb_locals.push(DataDecl {
+                id: fid,
+                name: f.name.clone(),
+                scope,
+                ty: fty,
+                initial: init_asl,
+                span: f.span,
+            });
+        }
+
+        // Build base scope for FB `operator()` and methods (fields + `THIS` + `SUPER`)
+        let mut fb_member_scope = BTreeMap::new();
+        if let Some(all_fields) = self.user_fb_all_fields.get(class_name).cloned() {
+            for (fname, fty) in all_fields {
+                fb_member_scope.insert(
+                    fname,
+                    SymbolInfo::Data {
+                        ty: fty,
+                        scope: StorageScope::Var,
+                    },
+                );
+            }
+        }
+        fb_member_scope.insert(
+            "THIS".to_owned(),
+            SymbolInfo::Param {
+                ty: TypeRef::Fb {
+                    fb_kind: FbKind::User {
+                        fb_name: class_name.to_owned(),
+                    },
+                },
+                writable: true,
+            },
+        );
+        if let Some(base_fb) = self.fb_extends.get(class_name) {
+            fb_member_scope.insert(
+                "SUPER".to_owned(),
+                SymbolInfo::Param {
+                    ty: TypeRef::Fb {
+                        fb_kind: FbKind::User {
+                            fb_name: base_fb.clone(),
+                        },
+                    },
+                    writable: true,
+                },
+            );
+        }
+
+        // Lower optional `void operator()()` into the FB POU's own statement body
+        let mut fb_body_stmts = Vec::new();
+        for m in methods {
+            if m.is_call_operator {
+                let mut scope_stack = vec![fb_member_scope.clone(), BTreeMap::new()];
+                let mut fn_ctx = FnLowerCtx {
+                    pou_name: class_name,
+                    expected_return: &TypeRef::Void,
+                    in_loop: false,
+                    in_isr: false,
+                    at_function_top: true,
+                };
+                fb_body_stmts =
+                    self.lower_stmts(&m.body, &mut fn_ctx, &mut scope_stack, &mut fb_locals);
+            }
+        }
+
+        let mut out = Vec::with_capacity(methods.len().saturating_add(1));
+        out.push(Pou {
+            id: fb_id,
+            name: class_name.to_owned(),
+            kind: PouKind::Fb,
+            preferred_view: None,
+            params: Vec::new(),
+            locals: fb_locals,
+            body: PouBody::Statements(fb_body_stmts),
+            span,
+        });
+
+        for m in methods {
+            if m.is_call_operator || m.is_pure_virtual {
+                continue;
+            }
+            let minfo = self
+                .fb_methods
+                .get(&(class_name.to_owned(), m.name.clone()))
+                .cloned();
+            let (params, return_type, access) = match minfo {
+                Some(info) => (info.params, info.return_type, info.access),
+                None => (
+                    self.lower_cpp_params(&m.params),
+                    self.resolve_type_spec(&m.return_ty)
+                        .unwrap_or(TypeRef::Void),
+                    m.access,
+                ),
+            };
+            let method_id = self.fresh_id();
+            self.record_anchor(&method_id, m.span, true, Some(m.body_span));
+
+            let mut param_scope = fb_member_scope.clone();
+            for p in &params {
+                param_scope.insert(
+                    p.name.clone(),
+                    SymbolInfo::Param {
+                        ty: p.ty.clone(),
+                        writable: !matches!(p.direction, ParamDirection::In),
+                    },
+                );
+            }
+            let mut scope_stack = vec![param_scope, BTreeMap::new()];
+            let mut method_locals = Vec::new();
+            let mut method_stmts = Vec::new();
+
+            // Lower C++ constructor member initializer list (`: Base(a), _x(b)`)
+            if m.is_constructor {
+                for (target, init_args, init_sp) in &m.ctor_inits {
+                    if self.fb_extends.get(class_name).is_some_and(|b| b == target) {
+                        let super_expr = CppExpr {
+                            kind: CppExprKind::Ident("SUPER".to_owned()),
+                            span: *init_sp,
+                        };
+                        if let Some((_, call_args, _)) = self.lower_oop_method_call(
+                            &super_expr,
+                            "init",
+                            init_args,
+                            *init_sp,
+                            &scope_stack,
+                        ) {
+                            let sid = self.fresh_id();
+                            self.record_anchor(&sid, *init_sp, false, None);
+                            method_stmts.push(Stmt::new(
+                                sid,
+                                StmtKind::MethodCall {
+                                    receiver: LValue::Var {
+                                        name: "SUPER".to_owned(),
+                                        span: *init_sp,
+                                    },
+                                    method: "init".to_owned(),
+                                    args: call_args,
+                                },
+                                *init_sp,
+                            ));
+                        }
+                    } else if let Some(arg0) = init_args.first() {
+                        let expected_ty = self
+                            .user_fb_all_fields
+                            .get(class_name)
+                            .and_then(|fs| fs.get(target))
+                            .cloned();
+                        let (val_asl, _) =
+                            self.lower_expr(arg0, expected_ty.as_ref(), &scope_stack);
+                        let sid = self.fresh_id();
+                        self.record_anchor(&sid, *init_sp, false, None);
+                        method_stmts.push(Stmt::new(
+                            sid,
+                            StmtKind::Assign {
+                                target: LValue::Field {
+                                    base: Box::new(LValue::Var {
+                                        name: "THIS".to_owned(),
+                                        span: *init_sp,
+                                    }),
+                                    field: target.clone(),
+                                    span: *init_sp,
+                                },
+                                value: val_asl,
+                            },
+                            *init_sp,
+                        ));
+                    }
+                }
+            }
+
+            let mut fn_ctx = FnLowerCtx {
+                pou_name: &m.name,
+                expected_return: &return_type,
+                in_loop: false,
+                in_isr: false,
+                at_function_top: true,
+            };
+            let mut body_stmts =
+                self.lower_stmts(&m.body, &mut fn_ctx, &mut scope_stack, &mut method_locals);
+            method_stmts.append(&mut body_stmts);
+
+            out.push(Pou {
+                id: method_id,
+                name: m.name.clone(),
+                kind: PouKind::Method {
+                    owner_fb: class_name.to_owned(),
+                    access,
+                    return_type,
+                },
+                preferred_view: None,
+                params,
+                locals: method_locals,
+                body: PouBody::Statements(method_stmts),
+                span: m.span,
+            });
+        }
+
+        self.current_fb_owner = saved_owner;
+        out
+    }
+
+    fn lower_oop_method_call(
+        &mut self,
+        receiver: &CppExpr,
+        method: &str,
+        args: &[CppExpr],
+        span: Span,
+        scopes: &[BTreeMap<String, SymbolInfo>],
+    ) -> Option<(Expr, Vec<CallArg>, TypeRef)> {
+        let is_known_foreign_obj =
+            matches!(&receiver.kind, CppExprKind::Ident(n) if self.foreign_objects.contains_key(n));
+        if is_known_foreign_obj {
+            return None;
+        }
+        let saved_errs = self.errors.len();
+        let (recv_asl, recv_ty_opt) = self.lower_expr(receiver, None, scopes);
+        let Some(recv_ty) = recv_ty_opt else {
+            self.errors.truncate(saved_errs);
+            return None;
+        };
+
+        let (params, ret_ty) = match &recv_ty {
+            TypeRef::Fb {
+                fb_kind: FbKind::User { fb_name },
+            } => {
+                let Some(minfo) = self
+                    .fb_methods
+                    .get(&(fb_name.clone(), method.to_owned()))
+                    .cloned()
+                else {
+                    self.push_err(
+                        ErrorCode::ErrUnresolvedFunction,
+                        span,
+                        format!("Function Block `{fb_name}` has no method `{method}`"),
+                    );
+                    return Some((recv_asl, Vec::new(), TypeRef::Void));
+                };
+                (minfo.params, minfo.return_type)
+            }
+            TypeRef::Named { name } if self.interfaces.contains_key(name) => {
+                let imethods = self.collect_interface_methods(name);
+                let Some(sig) = imethods.get(method).cloned() else {
+                    self.push_err(
+                        ErrorCode::ErrUnresolvedFunction,
+                        span,
+                        format!("interface `{name}` has no method `{method}`"),
+                    );
+                    return Some((recv_asl, Vec::new(), TypeRef::Void));
+                };
+                (sig.params, sig.return_type)
+            }
+            TypeRef::Void
+            | TypeRef::Scalar { .. }
+            | TypeRef::Array { .. }
+            | TypeRef::Named { .. }
+            | TypeRef::Fb { .. } => {
+                self.errors.truncate(saved_errs);
+                return None;
+            }
+        };
+
+        let min_required = params.iter().filter(|p| p.default_value.is_none()).count();
+        if args.len() < min_required || args.len() > params.len() {
+            self.push_err(
+                ErrorCode::ErrArityMismatch,
+                span,
+                format!(
+                    "method `{method}` expects {}..={} argument(s), found {}",
+                    min_required,
+                    params.len(),
+                    args.len()
+                ),
+            );
+        }
+        let mut call_args = Vec::with_capacity(args.len());
+        for (idx, arg) in args.iter().enumerate() {
+            let expected = params.get(idx).map(|p| &p.ty);
+            let (v, actual) = self.lower_expr(arg, expected, scopes);
+            if let (Some(exp), Some(act)) = (expected, actual)
+                && !self.types_compatible_oop(exp, &act)
+            {
+                self.push_err(
+                    ErrorCode::ErrTypeMismatch,
+                    arg.span,
+                    format!(
+                        "argument {} to `.{method}` has type `{act}`, expected `{exp}`",
+                        idx.saturating_add(1)
+                    ),
+                );
+            }
+            call_args.push(CallArg {
+                name: None,
+                value: v,
+                span: arg.span,
+            });
+        }
+        Some((recv_asl, call_args, ret_ty))
     }
 
     fn fb_input_fields_ordered(&self, fb_kind: &FbKind) -> Vec<(String, TypeRef)> {
@@ -4788,13 +6161,61 @@ fn map_include_to_asl_import(header: &str, is_angle: bool) -> Option<String> {
     }
     match header {
         "Arduino.h" => Some("std.arduino.*".to_owned()),
-        "stdint.h" | "cstdint" => Some("std.iec.*".to_owned()),
+        "stdint.h" | "cstdint" | "stdbool.h" | "cstdbool" | "stddef.h" | "cstddef" => {
+            Some("std.iec.*".to_owned())
+        }
         "math.h" | "cmath" => Some("std.iec.math".to_owned()),
         other => other
             .strip_prefix("std/")
             .and_then(|s| s.strip_suffix(".h"))
             .map(|rest| format!("std.{}", rest.replace('/', "."))),
     }
+}
+
+fn is_always_true_cpp_expr(expr: &CppExpr) -> bool {
+    matches!(
+        expr.kind,
+        CppExprKind::BoolLit(true) | CppExprKind::IntLit { value: 1, .. }
+    )
+}
+
+fn split_cpp_main_infinite_loop(body: &[CppStmt]) -> Option<(&[CppStmt], &[CppStmt])> {
+    let mut end = body.len();
+    while end > 0
+        && body
+            .get(end.saturating_sub(1))
+            .is_some_and(|s| matches!(s.kind, CppStmtKind::Return { .. }))
+    {
+        end = end.saturating_sub(1);
+    }
+    let last_idx = end.checked_sub(1)?;
+    let last = body.get(last_idx)?;
+    let loop_body = match &last.kind {
+        CppStmtKind::While { condition, body } if is_always_true_cpp_expr(condition) => {
+            body.as_slice()
+        }
+        CppStmtKind::For {
+            init: None,
+            condition,
+            step: None,
+            body,
+        } if condition.as_ref().is_none_or(is_always_true_cpp_expr) => body.as_slice(),
+        CppStmtKind::LocalVar { .. }
+        | CppStmtKind::Block { .. }
+        | CppStmtKind::Assign { .. }
+        | CppStmtKind::IncDec { .. }
+        | CppStmtKind::ExprStmt { .. }
+        | CppStmtKind::If { .. }
+        | CppStmtKind::Switch { .. }
+        | CppStmtKind::While { .. }
+        | CppStmtKind::DoWhile { .. }
+        | CppStmtKind::For { .. }
+        | CppStmtKind::Break
+        | CppStmtKind::Continue
+        | CppStmtKind::Return { .. }
+        | CppStmtKind::Foreign { .. } => return None,
+    };
+    Some((body.get(..last_idx)?, loop_body))
 }
 
 fn pack_hint_for_header(header: &str) -> Option<String> {
@@ -4888,6 +6309,7 @@ fn eval_const_cpp_int(
         | CppExprKind::Index { .. }
         | CppExprKind::Field { .. }
         | CppExprKind::Call { .. }
+        | CppExprKind::ScopedCall(_)
         | CppExprKind::MethodCall { .. }
         | CppExprKind::DesignatedCall { .. }
         | CppExprKind::Unary {
@@ -5022,4 +6444,79 @@ fn arduino_builtin_int_constant(name: &str) -> Option<i128> {
 /// HD44780 A00 ROM printable character set (ASCII `0x20..=0x7E` plus `°`, `µ`).
 fn is_hd44780_printable(ch: char) -> bool {
     matches!(ch, ' '..='~' | '°' | 'µ' | 'μ')
+}
+
+fn extract_cpp_default_literal(expr: &CppExpr) -> Option<String> {
+    let lit = match &expr.kind {
+        CppExprKind::BoolLit(b) => Literal::Bool(*b),
+        CppExprKind::IntLit { value, .. } => Literal::Int(*value),
+        CppExprKind::FloatLit { value, .. } => Literal::Float(*value),
+        CppExprKind::StringLit(s) => Literal::String(s.clone()),
+        CppExprKind::Unary {
+            op: UnaryOp::Neg,
+            operand,
+        } => match &operand.kind {
+            CppExprKind::IntLit { value, .. } => Literal::Int(value.saturating_neg()),
+            CppExprKind::FloatLit { value, .. } => Literal::Float(-value),
+            CppExprKind::BoolLit(_)
+            | CppExprKind::CharLit(_)
+            | CppExprKind::StringLit(_)
+            | CppExprKind::Ident(_)
+            | CppExprKind::ScopedIdent { .. }
+            | CppExprKind::Index { .. }
+            | CppExprKind::Field { .. }
+            | CppExprKind::Call { .. }
+            | CppExprKind::ScopedCall(_)
+            | CppExprKind::MethodCall { .. }
+            | CppExprKind::DesignatedCall { .. }
+            | CppExprKind::Unary { .. }
+            | CppExprKind::Binary { .. }
+            | CppExprKind::Ternary { .. }
+            | CppExprKind::Cast { .. }
+            | CppExprKind::Foreign { .. } => return None,
+        },
+        CppExprKind::CharLit(_)
+        | CppExprKind::Ident(_)
+        | CppExprKind::ScopedIdent { .. }
+        | CppExprKind::Index { .. }
+        | CppExprKind::Field { .. }
+        | CppExprKind::Call { .. }
+        | CppExprKind::ScopedCall(_)
+        | CppExprKind::MethodCall { .. }
+        | CppExprKind::DesignatedCall { .. }
+        | CppExprKind::Unary {
+            op: UnaryOp::Pos | UnaryOp::Not | UnaryOp::BitNot,
+            ..
+        }
+        | CppExprKind::Binary { .. }
+        | CppExprKind::Ternary { .. }
+        | CppExprKind::Cast { .. }
+        | CppExprKind::Foreign { .. } => return None,
+    };
+    ParamDecl::format_default_literal(&lit)
+}
+
+fn expr_to_lvalue(expr: &Expr) -> Option<LValue> {
+    match &expr.kind {
+        ExprKind::Ident(name) => Some(LValue::Var {
+            name: name.clone(),
+            span: expr.span,
+        }),
+        ExprKind::Index { base, index } => Some(LValue::Index {
+            base: Box::new(expr_to_lvalue(base)?),
+            index: index.clone(),
+            span: expr.span,
+        }),
+        ExprKind::Field { base, field } => Some(LValue::Field {
+            base: Box::new(expr_to_lvalue(base)?),
+            field: field.clone(),
+            span: expr.span,
+        }),
+        ExprKind::Literal(_)
+        | ExprKind::Call { .. }
+        | ExprKind::MethodCall { .. }
+        | ExprKind::Unary { .. }
+        | ExprKind::Binary { .. }
+        | ExprKind::Foreign { .. } => None,
+    }
 }

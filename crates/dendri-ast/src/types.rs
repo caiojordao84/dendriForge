@@ -257,6 +257,14 @@ pub enum TypeDecl {
         #[serde(skip)]
         span: Span,
     },
+    /// Declares IEC 61131-3 3rd-edition single inheritance: `FUNCTION_BLOCK fb_name EXTENDS base_fb` (`asl-oop@1`).
+    Extends {
+        id: NodeId,
+        fb_name: String,
+        base_fb: String,
+        #[serde(skip)]
+        span: Span,
+    },
     /// Declaration-level foreign construct (`Decl::Foreign`, e.g., `Servo s;`).
     Foreign {
         id: NodeId,

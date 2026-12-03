@@ -623,6 +623,7 @@ impl<'a> LadderParser<'a> {
                 name,
                 direction,
                 ty,
+                default_value: None,
             });
         }
         Ok(params)

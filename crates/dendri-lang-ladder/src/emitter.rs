@@ -88,6 +88,7 @@ fn check_types_foreign(types: &[TypeDecl], ctx: &BoardContext, out: &mut Vec<Dia
             TypeDecl::Struct { .. }
             | TypeDecl::Enum { .. }
             | TypeDecl::Interface { .. }
+            | TypeDecl::Extends { .. }
             | TypeDecl::Implements { .. } => {}
             TypeDecl::Foreign {
                 id,
@@ -687,6 +688,20 @@ impl<'a> LadderEmitter<'a> {
                     self.out.push_str(&inner);
                     self.out.push_str("// INTERFACE ");
                     self.out.push_str(name);
+                    self.out.push('\n');
+                }
+                TypeDecl::Extends {
+                    id,
+                    fb_name,
+                    base_fb,
+                    ..
+                } => {
+                    self.emit_leading_for(id, &inner);
+                    self.out.push_str(&inner);
+                    self.out.push_str("// EXTENDS ");
+                    self.out.push_str(fb_name);
+                    self.out.push_str(" : ");
+                    self.out.push_str(base_fb);
                     self.out.push('\n');
                 }
                 TypeDecl::Implements {

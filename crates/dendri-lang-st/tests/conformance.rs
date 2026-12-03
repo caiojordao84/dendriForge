@@ -988,6 +988,9 @@ TYPE
     IntPtr : POINTER TO INT;
 END_TYPE
 
+FUNCTION_BLOCK BaseObj
+END_FUNCTION_BLOCK
+
 FUNCTION_BLOCK ServoBase EXTENDS BaseObj
     VAR
         pos : DINT;
@@ -1021,7 +1024,7 @@ END_PROGRAM
         &parsed.value.program.types[0],
         TypeDecl::Foreign { language, .. } if language == "st"
     ));
-    // `INTERFACE IMotor` is now first-class `asl-oop@1` (`DEF-004` closed in wave-2-gate).
+    // `INTERFACE IMotor` is first-class `asl-oop@1`.
     assert!(matches!(
         &parsed.value.program.types[1],
         TypeDecl::Interface { name, methods, .. } if name == "IMotor" && methods.len() == 1
@@ -1030,12 +1033,20 @@ END_PROGRAM
         &parsed.value.program.types[2],
         TypeDecl::Foreign { language, .. } if language == "st"
     ));
+    // `FUNCTION_BLOCK ServoBase EXTENDS BaseObj` is now first-class `asl-oop@1` single inheritance!
     assert!(matches!(
         &parsed.value.program.types[3],
-        TypeDecl::Foreign { language, .. } if language == "st"
+        TypeDecl::Extends { fb_name, base_fb, .. } if fb_name == "ServoBase" && base_fb == "BaseObj"
     ));
 
-    if let PouBody::Statements(stmts) = &parsed.value.program.pous[0].body {
+    let main_pou = parsed
+        .value
+        .program
+        .pous
+        .iter()
+        .find(|p| p.name == "OB_MAIN")
+        .expect("OB_MAIN POU");
+    if let PouBody::Statements(stmts) = &main_pou.body {
         assert!(matches!(
             stmts[0].kind,
             StmtKind::Foreign { ref language, fidelity: ForeignFidelity::F0, .. } if language == "st"
@@ -3518,4 +3529,120 @@ END_PROGRAM
     // IN_OUT writeback persisted mutations to both concrete FB globals!
     assert_eq!(vm.get_global("after1"), Some(&Value::Dint(100)));
     assert_eq!(vm.get_global("after2"), Some(&Value::Dint(70)));
+}
+
+#[test]
+fn st_fb_extends_super_defaults_and_vm_execution() {
+    let ctx = plc_ctx();
+    let frontend = StFrontend::new();
+
+    let src = r#"
+FUNCTION_BLOCK Valve
+    VAR CONSTANT
+        BASE_OFFSET : DINT := 7;
+    END_VAR
+    VAR
+        is_open : BOOL := FALSE;
+    END_VAR
+
+    METHOD PUBLIC set_open
+        VAR_INPUT
+            opened : BOOL;
+        END_VAR
+        THIS^.is_open := opened;
+    END_METHOD
+
+    METHOD PUBLIC toggle
+        THIS^.set_open(NOT THIS^.is_open);
+    END_METHOD
+END_FUNCTION_BLOCK
+
+FUNCTION_BLOCK ServoValve EXTENDS Valve
+    VAR
+        angle : DINT := 0;
+    END_VAR
+
+    METHOD PUBLIC set_open
+        VAR_INPUT
+            opened : BOOL;
+            step : DINT := 90;
+        END_VAR
+        SUPER^.set_open(opened);
+        IF opened THEN
+            THIS^.angle := step;
+        ELSE
+            THIS^.angle := 0;
+        END_IF;
+    END_METHOD
+END_FUNCTION_BLOCK
+
+VAR_GLOBAL
+    valve : ServoValve;
+    open_out : BOOL;
+    angle_out : DINT;
+    total_out : DINT;
+END_VAR
+
+PROGRAM OB_MAIN
+    valve.toggle();
+    open_out := valve.is_open;
+    angle_out := valve.angle;
+    total_out := valve.angle + valve.BASE_OFFSET;
+END_PROGRAM
+"#;
+
+    let parsed = frontend
+        .parse(src, &ctx)
+        .expect("ST EXTENDS + SUPER^. + default params must parse cleanly");
+    let _reparsed = verify_frontend_roundtrip(&frontend, &parsed.value, &ctx)
+        .expect("ST EXTENDS roundtrip must be lossless");
+
+    use dendri_ast::{AuthoringLanguage, Board, BoardLayout, ExecutionKind, Project, ProjectMeta};
+    use dendri_validate::{MemoryProfileCatalog, ValidateOptions, validate_project};
+    use dendri_vm::{BoardVm, MemoryBoardIo, Value, VmConfig};
+
+    let board = Board {
+        id: "plc_ext".to_owned(),
+        profile: "plc-1200-open-1214".to_owned(),
+        authoring_language: AuthoringLanguage::St,
+        execution: ExecutionKind::PlcScan,
+        scan_period_us: Some(10_000),
+        layout: BoardLayout::default(),
+        program: parsed.value.program,
+        comments: parsed.value.comments,
+        assumptions: parsed.value.assumptions,
+        presentation: parsed.value.presentation,
+        span: Span::default(),
+    };
+    let project = Project {
+        meta: ProjectMeta {
+            schema_version: "2.0".to_owned(),
+            asl_version: "0.1.0".to_owned(),
+            requires: vec!["asl-core@1".to_owned(), "asl-oop@1".to_owned()],
+            name: "StExtendsSuper".to_owned(),
+            author: "Test".to_owned(),
+            description: "ST EXTENDS + SUPER + default param test".to_owned(),
+        },
+        libraries: Vec::new(),
+        packs: Vec::new(),
+        boards: vec![board.clone()],
+        components: Vec::new(),
+        wires: Vec::new(),
+        comments: Vec::new(),
+    };
+    let cat = MemoryProfileCatalog::builtin_reference();
+    let diag_bag = validate_project(&project, &cat, &ValidateOptions::default());
+    assert!(
+        !diag_bag.has_errors(),
+        "expected zero validation errors for ST EXTENDS project, got: {:?}",
+        diag_bag.all()
+    );
+
+    let mut vm = BoardVm::new(&board, VmConfig::default()).expect("BoardVm compile");
+    let mut io = MemoryBoardIo::default();
+    vm.run_plc_scan(10_000, &mut io).expect("PLC scan");
+
+    assert_eq!(vm.get_global("open_out"), Some(&Value::Bool(true)));
+    assert_eq!(vm.get_global("angle_out"), Some(&Value::Dint(90)));
+    assert_eq!(vm.get_global("total_out"), Some(&Value::Dint(97)));
 }

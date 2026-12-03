@@ -568,7 +568,7 @@ fn mpy_three_level_foreign_and_export_guard() {
     let mut ctx = BoardContext::esp32_devkitc_v4("esp32_foreign");
 
     let src = "\
-import utime
+import neopixel
 from machine import Pin
 
 led = Pin(2, Pin.OUT)
@@ -589,12 +589,12 @@ def loop() -> None:
             .types
             .iter()
             .any(|t| matches!(t, dendri_ast::TypeDecl::Foreign { .. })),
-        "`import utime` must be preserved as Decl::Foreign(F0)"
+        "`import neopixel` must be preserved as Decl::Foreign(F0)"
     );
 
     // Same-language roundtrip NEVER blocks Foreign(F0)
     let emitted_same = fe.emit(&parsed.value, &ctx).expect("same-lang emit ok");
-    assert!(emitted_same.value.contains("import utime"));
+    assert!(emitted_same.value.contains("import neopixel"));
 
     // Cross-language foreign (e.g. C++ Foreign inside MicroPython bundle) MUST be blocked unless allow_foreign_export
     let mut cross_bundle = parsed.value.clone();
@@ -1213,13 +1213,246 @@ while True:
         dyn_vdiag
     );
 
+    // Zero Foreign import cascade in root `main.py`!
+    assert!(
+        parsed_dyn
+            .value
+            .program
+            .types
+            .iter()
+            .all(|t| !matches!(t, dendri_ast::TypeDecl::Foreign { .. })),
+        "main.py must not emit Foreign decls for resolved imports/lifecycle: {:?}",
+        parsed_dyn.value.program.types
+    );
+    assert!(
+        parsed_dyn
+            .value
+            .program
+            .pous
+            .iter()
+            .any(|p| p.name == "OB_STARTUP"),
+        "main.py top-level init must lower to OB_STARTUP"
+    );
+    assert!(
+        parsed_dyn
+            .value
+            .program
+            .pous
+            .iter()
+            .any(|p| p.name == "OB_MAIN"),
+        "main.py `while True:` must lower to OB_MAIN"
+    );
+
     let emitted_dyn =
         emit_multi_file_project(&parsed_dyn.value, &pico_ctx).expect("emit dynamic project");
-    assert!(emitted_dyn.value["main.py"].contains("while True:"));
-    assert!(emitted_dyn.value["main.py"].contains("import config as c"));
+    assert!(emitted_dyn.value["main.py"].contains("def setup() -> None:"));
+    assert!(emitted_dyn.value["main.py"].contains("def loop() -> None:"));
+    assert!(emitted_dyn.value["main.py"].contains("time.sleep_ms(500)"));
+    assert!(emitted_dyn.value["main.py"].contains("from config import "));
     assert!(emitted_dyn.value["config.py"].contains("I2C_FREQ"));
-    assert!(emitted_dyn.value["drivers/pico_i2c_lcd.py"].contains("from lcd_api import LcdApi"));
+    assert!(emitted_dyn.value["drivers/pico_i2c_lcd.py"].contains("from drivers.lcd_api import"));
+    assert!(emitted_dyn.value["drivers/pico_i2c_lcd.py"].contains("from time import sleep_ms"));
     assert!(emitted_dyn.value["drivers/pico_i2c_lcd.py"].contains("class I2cLcd(LcdApi):"));
     assert!(emitted_dyn.value.contains_key("actuators/__init__.py"));
     assert!(emitted_dyn.value.contains_key("drivers/__init__.py"));
+}
+
+#[test]
+fn mpy_extends_super_const_defaults_tuples_and_static_wiring() {
+    use dendri_frontend_core::collect_foreign_sites;
+    use dendri_lang_micropython::parse_multi_file_project;
+    use dendri_vm::Value;
+
+    let fe = MicropythonFrontend::new();
+    let ctx = BoardContext::raspberry_pi_pico("pico_p2");
+    let catalog = MemoryProfileCatalog::builtin_reference();
+
+    // 1. Single-file OOP Phase 2: EXTENDS, super(), class constants, const(), defaults,
+    //    abstract stub base FB, tuple destructuring, parameterized constructor, LOSSLESS_ASL, VM!
+    let src = "\
+from micropython import const
+
+MAX_ANGLE = const(180)
+
+class Valve:
+    BASE_OFFSET = 7
+    is_open = False
+
+    def set_open(self, opened):
+        raise NotImplementedError
+
+    def toggle(self):
+        self.set_open(not self.is_open)
+
+class ServoValve(Valve):
+    def __init__(self, initial_bias: int = 5) -> None:
+        self.bias: int = initial_bias
+        self.angle: int = 0
+        self.lo, self.hi = 0, MAX_ANGLE
+
+    def set_open(self, opened: bool, step: int = 90) -> None:
+        super().set_open(opened)
+        self.is_open = opened
+        if opened:
+            self.angle = step + self.bias
+        else:
+            self.angle = self.lo
+
+open_out, angle_out = False, 0
+sum_out: int = 0
+valve = ServoValve(5)
+
+def setup() -> None:
+    valve.toggle()
+
+def loop() -> None:
+    global open_out, angle_out, sum_out
+    open_out = valve.is_open
+    angle_out = valve.angle
+    sum_out = valve.angle + Valve.BASE_OFFSET
+";
+    let parsed = fe.parse(src, &ctx).expect("parse Phase 2 MicroPython");
+    assert!(
+        collect_foreign_sites(&parsed.value.program).is_empty(),
+        "expected 0 Foreign sites in Phase 2 MicroPython, got: {:#?}",
+        collect_foreign_sites(&parsed.value.program)
+    );
+    assert!(parsed.value.program.types.iter().any(|t| matches!(
+        t,
+        dendri_ast::TypeDecl::Extends { fb_name, base_fb, .. }
+            if fb_name == "ServoValve" && base_fb == "Valve"
+    )));
+
+    let project = wrap_in_project(
+        "pico_p2",
+        "raspberry-pi-pico",
+        &parsed.value,
+        vec!["asl-core@1".to_owned(), "asl-oop@1".to_owned()],
+    );
+    let bag = validate_project(&project, &catalog, &ValidateOptions::default());
+    assert!(
+        !bag.has_errors(),
+        "Phase 2 MicroPython program must validate with 0 errors: {:#?}",
+        bag.all()
+    );
+
+    // Lossless ASL round-trip (`parse(emit(M)) == M`)
+    verify_frontend_roundtrip(&fe, &parsed.value, &ctx).expect("Phase 2 MicroPython LOSSLESS_ASL");
+
+    // Execute directly in dendri-vm!
+    let mut vm = BoardVm::new(&project.boards[0], VmConfig::default()).expect("compile VM");
+    let mut io = MemoryBoardIo::default();
+    vm.boot(&mut io).expect("run OB_STARTUP");
+    let _ = vm.step_cooperative(1_000, &mut io).expect("run OB_MAIN");
+    assert_eq!(vm.get_global("open_out"), Some(&Value::Bool(true)));
+    assert_eq!(vm.get_global("angle_out"), Some(&Value::Dint(95)));
+    assert_eq!(vm.get_global("sum_out"), Some(&Value::Dint(102)));
+
+    // 2. Multi-file static wiring (`board.build()` + `hw["valve"]` + `hw["ctrl"]`) with 0 Foreign!
+    let wired_files: Vec<(&str, &str)> = vec![
+        ("config.py", "BIAS = 5\nMIN_LEVEL = 20\n"),
+        (
+            "actuators/base.py",
+            "\
+class Valve:
+    BASE_OFFSET = 7
+    is_open = False
+    def set_open(self, opened):
+        raise NotImplementedError
+    def toggle(self):
+        self.set_open(not self.is_open)
+",
+        ),
+        (
+            "actuators/sim_valve.py",
+            "\
+from actuators.base import Valve
+
+class SimValve(Valve):
+    def __init__(self, initial_bias: int = 1) -> None:
+        self.bias: int = initial_bias
+        self.angle: int = 0
+
+    def set_open(self, opened: bool, step: int = 90) -> None:
+        super().set_open(opened)
+        self.is_open = opened
+        self.angle = (step + self.bias) if opened else 0
+",
+        ),
+        (
+            "control/controller.py",
+            "\
+class Controller:
+    def __init__(self, min_level):
+        self.min_level = min_level
+
+    def should_open(self, is_open, level):
+        if not is_open:
+            return level <= self.min_level
+        return True
+",
+        ),
+        (
+            "board.py",
+            "\
+import config as c
+from actuators.sim_valve import SimValve
+from control.controller import Controller
+
+def build():
+    return {
+        \"valve\": SimValve(c.BIAS),
+        \"ctrl\": Controller(c.MIN_LEVEL),
+    }
+",
+        ),
+        (
+            "main.py",
+            "\
+import config as c
+import board
+
+hw = board.build()
+valve, ctrl = hw[\"valve\"], hw[\"ctrl\"]
+
+open_out: bool = False
+angle_out: int = 0
+
+valve.set_open(False)
+
+while True:
+    valve.set_open(ctrl.should_open(valve.is_open, 15))
+    open_out = valve.is_open
+    angle_out = valve.angle
+",
+        ),
+    ];
+
+    let wired = parse_multi_file_project(&wired_files, &ctx).expect("parse wired multi-file");
+    assert!(
+        collect_foreign_sites(&wired.value.program).is_empty(),
+        "expected ZERO Foreign sites across all modules in statically wired pure-OOP project, got: {:#?}",
+        collect_foreign_sites(&wired.value.program)
+    );
+    let wired_proj = wrap_in_project(
+        "pico_p2",
+        "raspberry-pi-pico",
+        &wired.value,
+        vec!["asl-core@1".to_owned(), "asl-oop@1".to_owned()],
+    );
+    let wbag = validate_project(&wired_proj, &catalog, &ValidateOptions::default());
+    assert!(
+        !wbag.has_errors(),
+        "statically wired modular project must validate with 0 errors: {:#?}",
+        wbag.all()
+    );
+    let mut wvm =
+        BoardVm::new(&wired_proj.boards[0], VmConfig::default()).expect("compile wired VM");
+    let mut wio = MemoryBoardIo::default();
+    wvm.boot(&mut wio).expect("boot wired VM");
+    let _ = wvm
+        .step_cooperative(1_000, &mut wio)
+        .expect("step wired VM");
+    assert_eq!(wvm.get_global("open_out"), Some(&Value::Bool(true)));
+    assert_eq!(wvm.get_global("angle_out"), Some(&Value::Dint(95)));
 }

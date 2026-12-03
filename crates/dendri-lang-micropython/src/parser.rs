@@ -41,13 +41,43 @@ struct ParsedMethod {
     id: NodeId,
 }
 
-/// Cross-module type names made visible when parsing multi-file MicroPython projects.
+#[derive(Debug, Clone)]
+struct TopLevelBindingPlan {
+    ty: TypeRef,
+    initial: Option<Expr>,
+    init_args: Option<Vec<CallArg>>,
+    end_span: Span,
+}
+
+/// Static wiring entry harvested from a module factory such as `def build(): return { "valve": ServoValve(...) }`.
+#[derive(Debug, Clone)]
+pub(crate) struct WiringEntry {
+    pub class_name: String,
+    pub args: Vec<CallArg>,
+}
+
+/// Cross-module symbols made visible when parsing multi-file MicroPython projects.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ExternalMpyTypes {
     pub ifaces: BTreeSet<String>,
     pub fbs: BTreeSet<String>,
     pub structs: BTreeSet<String>,
     pub enums: BTreeSet<String>,
+    pub globals: BTreeSet<String>,
+    pub funcs: BTreeSet<String>,
+    /// Declared (and inherited) field names + types per FB so derived `__init__` never re-declares
+    /// an inherited field and can infer untyped parameter types from inherited field assignments.
+    pub fb_fields: BTreeMap<String, BTreeMap<String, TypeRef>>,
+    /// Class-level `Const` initializers (`(fb_name, const_name) -> Expr`) for `ClassName.CONST` reads.
+    pub fb_const_inits: BTreeMap<(String, String), Expr>,
+    /// FBs that expose a parameterized/imperative `init` method (`PouKind::Method { name: "init" }`).
+    pub fb_has_init: BTreeSet<String>,
+    /// Single-inheritance map (`derived_fb -> base_fb`).
+    pub fb_extends: BTreeMap<String, String>,
+    /// Method return types (`(owner_fb_or_iface, method_name) -> TypeRef`).
+    pub method_returns: BTreeMap<(String, String), TypeRef>,
+    /// Static wiring factory dicts (`(module_name, fn_name) -> { key -> WiringEntry }`).
+    pub wiring_factories: BTreeMap<(String, String), BTreeMap<String, WiringEntry>>,
 }
 
 /// Parses MicroPython source text into a validated [`BoardProgramBundle`] (ASL IR + verbatim comments).
@@ -105,15 +135,29 @@ struct MpyParser<'a> {
     diagnostics: Vec<Diagnostic>,
 
     imports: BTreeSet<String>,
-    /// Raw import lines recorded in case the file contains `TypeDecl::Foreign` blocks
-    /// that rely on exact Python imports (`from machine import I2C, Pin`, `import board`, etc.).
-    deferred_imports: Vec<(String, String, Span)>,
+    /// Module-name aliases (`import config as c`, `import utime`, `import board`) mapped
+    /// to canonical module targets (`"config"`, `"time"`, `"math"`, `"board"`, etc.).
+    module_aliases: BTreeMap<String, String>,
+    /// Imported symbol aliases (`from config import MIN_LEVEL as MIN`, `from utime import sleep_ms as ms`).
+    symbol_aliases: BTreeMap<String, String>,
+    external_globals: BTreeSet<String>,
+    external_funcs: BTreeSet<String>,
+    startup_stmts: Vec<Stmt>,
+    startup_locals: Vec<DataDecl>,
+    has_top_level_main_loop: bool,
     hardware: Vec<HardwareBinding>,
     hw_by_label: BTreeMap<String, HardwareKind>,
     hw_pin_by_label: BTreeMap<String, String>,
     used_pins: BTreeMap<String, Span>,
     types: Vec<TypeDecl>,
     fb_names: BTreeSet<String>,
+    fb_fields: BTreeMap<String, BTreeMap<String, TypeRef>>,
+    fb_const_inits: BTreeMap<(String, String), Expr>,
+    fb_has_init: BTreeSet<String>,
+    fb_extends: BTreeMap<String, String>,
+    method_returns: BTreeMap<(String, String), TypeRef>,
+    wiring_factories: BTreeMap<(String, String), BTreeMap<String, WiringEntry>>,
+    wiring_dicts: BTreeMap<String, BTreeMap<String, WiringEntry>>,
     struct_names: BTreeSet<String>,
     enum_names: BTreeSet<String>,
     iface_names: BTreeSet<String>,
@@ -147,13 +191,26 @@ impl<'a> MpyParser<'a> {
             next_id: 1,
             diagnostics: Vec::new(),
             imports,
-            deferred_imports: Vec::new(),
+            module_aliases: BTreeMap::new(),
+            symbol_aliases: BTreeMap::new(),
+            external_globals: external_types.globals.clone(),
+            external_funcs: external_types.funcs.clone(),
+            startup_stmts: Vec::new(),
+            startup_locals: Vec::new(),
+            has_top_level_main_loop: false,
             hardware: Vec::new(),
             hw_by_label: BTreeMap::new(),
             hw_pin_by_label: BTreeMap::new(),
             used_pins: BTreeMap::new(),
             types: Vec::new(),
             fb_names: external_types.fbs.clone(),
+            fb_fields: external_types.fb_fields.clone(),
+            fb_const_inits: external_types.fb_const_inits.clone(),
+            fb_has_init: external_types.fb_has_init.clone(),
+            fb_extends: external_types.fb_extends.clone(),
+            method_returns: external_types.method_returns.clone(),
+            wiring_factories: external_types.wiring_factories.clone(),
+            wiring_dicts: BTreeMap::new(),
             struct_names: external_types.structs.clone(),
             enum_names: external_types.enums.clone(),
             iface_names: external_types.ifaces.clone(),
@@ -328,6 +385,7 @@ impl<'a> MpyParser<'a> {
     fn parse_program(&mut self) -> BoardProgramBundle {
         // Pre-scan class declarations so type annotations referencing FBs/Structs/Enums/Interfaces resolve cleanly.
         self.prescan_top_level_types();
+        self.has_top_level_main_loop = self.prescan_has_top_level_main_loop();
 
         self.skip_newlines();
         let board_anchor = CommentAnchor::Board {
@@ -371,15 +429,33 @@ impl<'a> MpyParser<'a> {
                 self.parse_class_decl(false);
             } else if matches!(start_tok.kind, TokenKind::KwDef) {
                 self.parse_top_level_def();
+            } else if self.is_top_level_main_loop_start() {
+                self.parse_top_level_main_loop();
+            } else if self.is_if_main_guard() {
+                // Unwrap `if __name__ == "__main__":` body as top-level script statements
+                while !self.is_eof() && !matches!(self.peek().kind, TokenKind::Colon) {
+                    let _ = self.bump();
+                }
+                let _ = self.eat(&TokenKind::Colon);
+                let _ = self.eat(&TokenKind::Newline);
+                let _ = self.eat(&TokenKind::Indent);
             } else if matches!(
                 start_tok.kind,
                 TokenKind::KwWhile | TokenKind::KwIf | TokenKind::KwFor
             ) {
-                self.parse_top_level_compound_foreign();
+                if self.has_top_level_main_loop {
+                    self.parse_top_level_startup_stmt();
+                } else {
+                    self.parse_top_level_compound_foreign();
+                }
             } else if let TokenKind::Ident(ref kw) = start_tok.kind
                 && matches!(kw.as_str(), "try" | "with")
             {
-                self.parse_top_level_compound_foreign();
+                if self.has_top_level_main_loop {
+                    self.parse_top_level_startup_stmt();
+                } else {
+                    self.parse_top_level_compound_foreign();
+                }
             } else if matches!(start_tok.kind, TokenKind::Ident(_)) {
                 self.parse_top_level_ident_stmt();
             } else if matches!(start_tok.kind, TokenKind::KwPass) {
@@ -416,41 +492,52 @@ impl<'a> MpyParser<'a> {
             }
         }
 
-        // If the module/file relies on verbatim MicroPython `Foreign` declarations
-        // (e.g., driver classes, I2C/PWM inside `__init__`, `while True:` scripts),
-        // prepend any deferred original `import` / `from ... import ...` lines so
-        // re-emitting produces immediately runnable MicroPython without dropping imports.
-        let has_foreign_types = self
-            .types
-            .iter()
-            .any(|td| matches!(td, TypeDecl::Foreign { .. }));
-        if has_foreign_types && !self.deferred_imports.is_empty() {
-            let has_top_hw = !self.hardware.is_empty();
-            let deferred = std::mem::take(&mut self.deferred_imports);
-            let mut prefix_types = Vec::with_capacity(deferred.len());
-            for (name, text, span) in deferred {
-                // Avoid duplicating `from machine import Pin/ADC/PWM` when top-level
-                // hardware bindings already cause the emitter to synthesize it.
-                if has_top_hw
-                    && name == "import_machine"
-                    && !text.contains("I2C")
-                    && !text.contains("time_pulse_us")
-                {
-                    continue;
+        // Synthesize `OB_STARTUP` from collected top-level imperative statements (or prepend them
+        // into an explicit `def setup()`), placing synthesized `OB_STARTUP` ahead of `OB_MAIN`.
+        if !self.startup_stmts.is_empty() {
+            let mut stmts = std::mem::take(&mut self.startup_stmts);
+            let locals = std::mem::take(&mut self.startup_locals);
+            if let Some(existing_startup) = self.pous.iter_mut().find(|p| {
+                matches!(
+                    p.kind,
+                    PouKind::Ob {
+                        ob: ObKind::Startup
+                    }
+                )
+            }) {
+                existing_startup.locals.extend(locals);
+                if let PouBody::Statements(existing_stmts) = &mut existing_startup.body {
+                    stmts.append(existing_stmts);
+                    *existing_stmts = stmts;
                 }
+            } else {
+                let span = match (stmts.first(), stmts.last()) {
+                    (Some(first), Some(last)) => first.span.merge(last.span),
+                    _ => Span::default(),
+                };
                 let id = self.fresh_id();
-                prefix_types.push(TypeDecl::Foreign {
+                let startup_pou = Pou {
                     id,
-                    name: Some(name),
-                    language: LanguageId::Micropython.as_str().to_owned(),
-                    fidelity: ForeignFidelity::F0,
-                    text,
-                    pack_hint: None,
+                    name: "OB_STARTUP".to_owned(),
+                    kind: PouKind::Ob {
+                        ob: ObKind::Startup,
+                    },
+                    preferred_view: Some(dendri_ast::AuthoringLanguage::Micropython),
+                    params: Vec::new(),
+                    locals,
+                    body: PouBody::Statements(stmts),
                     span,
-                });
+                };
+                let main_pos = self
+                    .pous
+                    .iter()
+                    .position(|p| matches!(p.kind, PouKind::Ob { ob: ObKind::Main }));
+                if let Some(idx) = main_pos {
+                    self.pous.insert(idx, startup_pou);
+                } else {
+                    self.pous.push(startup_pou);
+                }
             }
-            prefix_types.append(&mut self.types);
-            self.types = prefix_types;
         }
 
         self.apply_pending_irqs();
@@ -553,6 +640,430 @@ impl<'a> MpyParser<'a> {
         (name, span)
     }
 
+    /// Returns `true` if the file contains a top-level `while True:` / `while 1:` main loop
+    /// (at indent depth 0, or directly inside `if __name__ == "__main__":`).
+    fn prescan_has_top_level_main_loop(&self) -> bool {
+        let mut indent_depth = 0usize;
+        let mut idx = 0usize;
+        while idx < self.tokens.len() {
+            match self.tokens.get(idx).map(|t| &t.kind) {
+                Some(TokenKind::Indent) => indent_depth = indent_depth.saturating_add(1),
+                Some(TokenKind::Dedent) => indent_depth = indent_depth.saturating_sub(1),
+                Some(TokenKind::KwWhile) if indent_depth <= 1 => {
+                    let cond_ok = matches!(
+                        self.tokens.get(idx.saturating_add(1)).map(|t| &t.kind),
+                        Some(TokenKind::KwTrue | TokenKind::IntLit(1))
+                    );
+                    let colon_ok = matches!(
+                        self.tokens.get(idx.saturating_add(2)).map(|t| &t.kind),
+                        Some(TokenKind::Colon)
+                    );
+                    if cond_ok && colon_ok {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+            idx = idx.saturating_add(1);
+        }
+        false
+    }
+
+    fn is_top_level_main_loop_start(&self) -> bool {
+        matches!(self.peek().kind, TokenKind::KwWhile)
+            && matches!(
+                self.peek_n(1).kind,
+                TokenKind::KwTrue | TokenKind::IntLit(1)
+            )
+            && matches!(self.peek_n(2).kind, TokenKind::Colon)
+    }
+
+    fn is_if_main_guard(&self) -> bool {
+        matches!(self.peek().kind, TokenKind::KwIf)
+            && matches!(&self.peek_n(1).kind, TokenKind::Ident(n) if n == "__name__")
+            && matches!(self.peek_n(2).kind, TokenKind::EqEq)
+            && matches!(&self.peek_n(3).kind, TokenKind::StrLit(s) if s == "__main__")
+            && matches!(self.peek_n(4).kind, TokenKind::Colon)
+    }
+
+    fn parse_top_level_main_loop(&mut self) {
+        let while_tok = self.bump(); // `while`
+        let _ = self.bump(); // `True` or `1`
+        let _ = self.expect(&TokenKind::Colon, "`:`");
+        let _ = self.expect(&TokenKind::Newline, "newline after `while True:`");
+        let id = self.fresh_id();
+        self.attach_leading_comments(while_tok.span.start, CommentAnchor::Node { id: id.clone() });
+        self.attach_trailing_comment(while_tok.line, CommentAnchor::Node { id: id.clone() });
+        let saved_diag_len = self.diagnostics.len();
+        let (mut locals, raw_stmts, end_sp) = self.parse_indented_body(true);
+        // Any parse errors on non-ASL syntax inside `while True:` shouldn't fail the file;
+        // granular sanitization isolates unsupported statements as `StmtKind::Foreign`.
+        self.diagnostics.truncate(saved_diag_len);
+        let stmts = self.sanitize_stmts_for_asl(raw_stmts, &mut locals);
+        self.pous.push(Pou {
+            id,
+            name: "OB_MAIN".to_owned(),
+            kind: PouKind::Ob { ob: ObKind::Main },
+            preferred_view: Some(dendri_ast::AuthoringLanguage::Micropython),
+            params: Vec::new(),
+            locals,
+            body: PouBody::Statements(stmts),
+            span: while_tok.span.merge(end_sp),
+        });
+    }
+
+    fn parse_top_level_startup_stmt(&mut self) {
+        let saved_pos = self.pos;
+        let saved_diag_len = self.diagnostics.len();
+        let start_tok = self.peek().clone();
+        let line = start_tok.line;
+        if let Some(stmt) = self.parse_stmt()
+            && self.diagnostics.len() == saved_diag_len
+            && (self.peek().line != line
+                || matches!(
+                    self.peek().kind,
+                    TokenKind::Newline | TokenKind::Dedent | TokenKind::Eof
+                ))
+        {
+            let mut locals = std::mem::take(&mut self.startup_locals);
+            let sanitized = self.sanitize_stmts_for_asl(vec![stmt], &mut locals);
+            self.startup_locals = locals;
+            self.startup_stmts.extend(sanitized);
+            return;
+        }
+        self.pos = saved_pos;
+        self.diagnostics.truncate(saved_diag_len);
+        let (text, span) = if matches!(
+            start_tok.kind,
+            TokenKind::KwIf | TokenKind::KwWhile | TokenKind::KwFor
+        ) || matches!(&start_tok.kind, TokenKind::Ident(k) if matches!(k.as_str(), "try" | "with"))
+        {
+            let end_sp = self.skip_block_and_get_end_span();
+            let sp = start_tok.span.merge(end_sp);
+            let raw = self
+                .src
+                .get(usize::try_from(sp.start).unwrap_or(0)..usize::try_from(sp.end).unwrap_or(0))
+                .unwrap_or("")
+                .trim_end();
+            (dedent_foreign_block(raw), sp)
+        } else {
+            let text = self.consume_line_as_foreign_text();
+            (text, start_tok.span)
+        };
+        let id = self.fresh_id();
+        self.attach_leading_comments(start_tok.span.start, CommentAnchor::Node { id: id.clone() });
+        self.attach_trailing_comment(line, CommentAnchor::Node { id: id.clone() });
+        self.startup_stmts.push(Stmt::new(
+            id,
+            StmtKind::Foreign {
+                language: LanguageId::Micropython.as_str().to_owned(),
+                fidelity: ForeignFidelity::F0,
+                text,
+                pack_hint: None,
+            },
+            span,
+        ));
+    }
+
+    fn build_known_asl_symbols(&self, locals: &[DataDecl]) -> (BTreeSet<String>, BTreeSet<String>) {
+        let mut vars: BTreeSet<String> = BTreeSet::new();
+        for d in &self.data {
+            vars.insert(d.name.clone());
+        }
+        for h in &self.hardware {
+            vars.insert(h.label.clone());
+        }
+        for l in locals {
+            vars.insert(l.name.clone());
+        }
+        for g in &self.external_globals {
+            vars.insert(g.clone());
+        }
+        for n in &self.fb_names {
+            vars.insert(n.clone());
+        }
+        for n in &self.struct_names {
+            vars.insert(n.clone());
+        }
+        for n in &self.enum_names {
+            vars.insert(n.clone());
+        }
+        for n in &self.iface_names {
+            vars.insert(n.clone());
+        }
+        vars.insert("THIS".to_owned());
+        vars.insert("SUPER".to_owned());
+
+        let mut fns: BTreeSet<String> = BTreeSet::new();
+        for p in &self.pous {
+            if !matches!(p.kind, PouKind::Method { .. }) {
+                fns.insert(p.name.clone());
+            }
+        }
+        for f in &self.external_funcs {
+            fns.insert(f.clone());
+        }
+        for std_fn in [
+            "WAIT_TIME",
+            "WAIT_TIME_US",
+            "MILLIS",
+            "MICROS",
+            "TIME_DIFF",
+            "DIGITAL_READ",
+            "DIGITAL_WRITE",
+            "ADC_CODE",
+            "PWM_WRITE",
+            "ANALOG_TO_CODE",
+            "CODE_TO_ANALOG",
+            "ANALOG_TO_DUTY",
+            "ABS",
+            "MIN",
+            "MAX",
+            "LIMIT",
+            "CLAMP",
+            "MAP_RANGE",
+            "SEL",
+            "SIN",
+            "COS",
+            "TAN",
+            "SQRT",
+            "EXP",
+            "LN",
+            "FLOOR",
+            "CEIL",
+            "BOOL_TO_INT",
+            "INT_TO_DINT",
+            "DINT_TO_REAL",
+            "REAL_TO_DINT",
+            "Serial.begin",
+            "Serial.print",
+            "Serial.println",
+            "Serial.write",
+            "Serial.flush",
+            "Serial.end",
+            "Serial.available",
+            "Serial.read",
+            "DISPLAY_PRINT",
+        ] {
+            fns.insert(std_fn.to_owned());
+        }
+        (vars, fns)
+    }
+
+    fn sanitize_stmts_for_asl(
+        &mut self,
+        stmts: Vec<Stmt>,
+        locals: &mut Vec<DataDecl>,
+    ) -> Vec<Stmt> {
+        let (mut known_vars, known_fns) = self.build_known_asl_symbols(locals);
+        let mut out = Vec::with_capacity(stmts.len());
+        for stmt in stmts {
+            out.push(self.sanitize_one_stmt_for_asl(stmt, locals, &mut known_vars, &known_fns));
+        }
+        out
+    }
+
+    fn sanitize_one_stmt_for_asl(
+        &mut self,
+        stmt: Stmt,
+        locals: &mut Vec<DataDecl>,
+        known_vars: &mut BTreeSet<String>,
+        known_fns: &BTreeSet<String>,
+    ) -> Stmt {
+        let span = stmt.span;
+        let id = stmt.id.clone();
+        match stmt.kind {
+            StmtKind::Foreign { .. } | StmtKind::Break | StmtKind::Continue => stmt,
+            StmtKind::Assign { target, value } => {
+                if expr_uses_only_known(&value, known_vars, known_fns) {
+                    match &target {
+                        LValue::Var { name, span: vsp } => {
+                            if !known_vars.contains(name) {
+                                let ty = self.infer_expr_type(&value, locals);
+                                let lid = self.fresh_id();
+                                locals.push(DataDecl {
+                                    id: lid,
+                                    name: name.clone(),
+                                    scope: StorageScope::Var,
+                                    ty,
+                                    initial: None,
+                                    span: *vsp,
+                                });
+                                known_vars.insert(name.clone());
+                            }
+                            return Stmt::new(id, StmtKind::Assign { target, value }, span);
+                        }
+                        LValue::Index { .. } | LValue::Field { .. }
+                            if lvalue_uses_only_known(&target, known_vars, known_fns) =>
+                        {
+                            return Stmt::new(id, StmtKind::Assign { target, value }, span);
+                        }
+                        LValue::Index { .. } | LValue::Field { .. } => {}
+                    }
+                }
+                self.make_foreign_stmt_from_span(id, span)
+            }
+            StmtKind::Call { callee, args } => {
+                if known_fns.contains(&callee)
+                    && args
+                        .iter()
+                        .all(|a| expr_uses_only_known(&a.value, known_vars, known_fns))
+                {
+                    Stmt::new(id, StmtKind::Call { callee, args }, span)
+                } else {
+                    self.make_foreign_stmt_from_span(id, span)
+                }
+            }
+            StmtKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } => {
+                if lvalue_uses_only_known(&receiver, known_vars, known_fns)
+                    && args
+                        .iter()
+                        .all(|a| expr_uses_only_known(&a.value, known_vars, known_fns))
+                {
+                    Stmt::new(
+                        id,
+                        StmtKind::MethodCall {
+                            receiver,
+                            method,
+                            args,
+                        },
+                        span,
+                    )
+                } else {
+                    self.make_foreign_stmt_from_span(id, span)
+                }
+            }
+            StmtKind::FbInvoke { instance, inputs } => {
+                if lvalue_uses_only_known(&instance, known_vars, known_fns)
+                    && inputs
+                        .iter()
+                        .all(|(_, e)| expr_uses_only_known(e, known_vars, known_fns))
+                {
+                    Stmt::new(id, StmtKind::FbInvoke { instance, inputs }, span)
+                } else {
+                    self.make_foreign_stmt_from_span(id, span)
+                }
+            }
+            StmtKind::If {
+                condition,
+                then_body,
+                elif_arms,
+                else_body,
+            } => {
+                let conds_ok = expr_uses_only_known(&condition, known_vars, known_fns)
+                    && elif_arms
+                        .iter()
+                        .all(|a| expr_uses_only_known(&a.condition, known_vars, known_fns));
+                if !conds_ok {
+                    return self.make_foreign_stmt_from_span(id, span);
+                }
+                let then_clean = then_body
+                    .into_iter()
+                    .map(|s| self.sanitize_one_stmt_for_asl(s, locals, known_vars, known_fns))
+                    .collect();
+                let elif_clean = elif_arms
+                    .into_iter()
+                    .map(|arm| ElifArm {
+                        condition: arm.condition,
+                        body: arm
+                            .body
+                            .into_iter()
+                            .map(|s| {
+                                self.sanitize_one_stmt_for_asl(s, locals, known_vars, known_fns)
+                            })
+                            .collect(),
+                    })
+                    .collect();
+                let else_clean = else_body
+                    .into_iter()
+                    .map(|s| self.sanitize_one_stmt_for_asl(s, locals, known_vars, known_fns))
+                    .collect();
+                Stmt::new(
+                    id,
+                    StmtKind::If {
+                        condition,
+                        then_body: then_clean,
+                        elif_arms: elif_clean,
+                        else_body: else_clean,
+                    },
+                    span,
+                )
+            }
+            StmtKind::While { condition, body } => {
+                if !expr_uses_only_known(&condition, known_vars, known_fns) {
+                    return self.make_foreign_stmt_from_span(id, span);
+                }
+                let body_clean = body
+                    .into_iter()
+                    .map(|s| self.sanitize_one_stmt_for_asl(s, locals, known_vars, known_fns))
+                    .collect();
+                Stmt::new(
+                    id,
+                    StmtKind::While {
+                        condition,
+                        body: body_clean,
+                    },
+                    span,
+                )
+            }
+            StmtKind::For {
+                counter,
+                from,
+                to,
+                step,
+                inclusive,
+                body,
+            } => {
+                if !expr_uses_only_known(&from, known_vars, known_fns)
+                    || !expr_uses_only_known(&to, known_vars, known_fns)
+                    || !expr_uses_only_known(&step, known_vars, known_fns)
+                {
+                    return self.make_foreign_stmt_from_span(id, span);
+                }
+                known_vars.insert(counter.clone());
+                let body_clean = body
+                    .into_iter()
+                    .map(|s| self.sanitize_one_stmt_for_asl(s, locals, known_vars, known_fns))
+                    .collect();
+                Stmt::new(
+                    id,
+                    StmtKind::For {
+                        counter,
+                        from,
+                        to,
+                        step,
+                        inclusive,
+                        body: body_clean,
+                    },
+                    span,
+                )
+            }
+            StmtKind::Switch { .. } | StmtKind::Return { .. } | StmtKind::Wait { .. } => stmt,
+        }
+    }
+
+    fn make_foreign_stmt_from_span(&self, id: NodeId, span: Span) -> Stmt {
+        let raw = self
+            .src
+            .get(usize::try_from(span.start).unwrap_or(0)..usize::try_from(span.end).unwrap_or(0))
+            .unwrap_or("")
+            .trim_end();
+        Stmt::new(
+            id,
+            StmtKind::Foreign {
+                language: LanguageId::Micropython.as_str().to_owned(),
+                fidelity: ForeignFidelity::F0,
+                text: dedent_foreign_block(raw),
+                pack_hint: None,
+            },
+            span,
+        )
+    }
+
     fn parse_top_level_compound_foreign(&mut self) {
         let start_tok = self.peek().clone();
         let kw_is_if = matches!(start_tok.kind, TokenKind::KwIf);
@@ -593,7 +1104,7 @@ impl<'a> MpyParser<'a> {
         let start_tok = self.peek().clone();
         let line = start_tok.line;
         if self.eat(&TokenKind::KwFrom) {
-            // Optional leading relative dots (`from .base import Valve`)
+            // Optional leading relative dots (`from .base import Valve`, `from ..config import X`)
             let mut leading_dots = 0usize;
             while self.eat(&TokenKind::Dot) {
                 leading_dots = leading_dots.saturating_add(1);
@@ -605,7 +1116,7 @@ impl<'a> MpyParser<'a> {
             };
             let _ = self.expect(&TokenKind::KwImport, "`import`");
             let has_parens = self.eat(&TokenKind::LParen);
-            let mut has_alias = false;
+            let mut imported_aliases: Vec<(String, String)> = Vec::new();
             if self.eat(&TokenKind::Star) {
                 last_span = self
                     .tokens
@@ -618,11 +1129,12 @@ impl<'a> MpyParser<'a> {
                     }
                     let (sym, sym_sp) = self.expect_ident("imported symbol");
                     last_span = sym_sp;
-                    let _ = sym;
                     if self.eat(&TokenKind::KwAs) {
-                        has_alias = true;
-                        let (_, alias_sp) = self.expect_ident("alias");
+                        let (alias, alias_sp) = self.expect_ident("alias");
                         last_span = alias_sp;
+                        if !alias.is_empty() && !sym.is_empty() {
+                            imported_aliases.push((alias, sym));
+                        }
                     }
                     if !self.eat(&TokenKind::Comma) {
                         break;
@@ -646,38 +1158,36 @@ impl<'a> MpyParser<'a> {
             let foreign_name = format!("import_{}", module.replace('.', "_"));
             if leading_dots == 0 {
                 match module.as_str() {
-                    "machine" | "time" => {
+                    "machine" | "time" | "utime" => {
                         self.imports.insert("std.mpy.*".to_owned());
-                        self.deferred_imports.push((foreign_name, raw_text, span));
+                        for (alias, sym) in imported_aliases {
+                            self.symbol_aliases.insert(alias, sym);
+                        }
                         return;
                     }
-                    "math" | "typing" | "dataclasses" | "enum" => {
-                        self.deferred_imports.push((foreign_name, raw_text, span));
+                    "math" | "typing" | "dataclasses" | "enum" | "micropython" => {
+                        for (alias, sym) in imported_aliases {
+                            self.symbol_aliases.insert(alias, sym);
+                        }
                         return;
                     }
                     _ => {}
                 }
             }
-            if let Some(resolved_mod) = self.local_modules.get(&module).cloned() {
+            let lookup_key = if leading_dots > 0 {
+                format!("{}{module}", ".".repeat(leading_dots))
+            } else {
+                module.clone()
+            };
+            if let Some(resolved_mod) = self
+                .local_modules
+                .get(&lookup_key)
+                .or_else(|| self.local_modules.get(&module))
+                .cloned()
+            {
                 self.imports.insert(format!("project.{resolved_mod}"));
-                if has_alias {
-                    let id = self.fresh_id();
-                    self.attach_leading_comments(
-                        start_tok.span.start,
-                        CommentAnchor::Node { id: id.clone() },
-                    );
-                    self.attach_trailing_comment(line, CommentAnchor::Node { id: id.clone() });
-                    self.types.push(TypeDecl::Foreign {
-                        id,
-                        name: Some(foreign_name),
-                        language: LanguageId::Micropython.as_str().to_owned(),
-                        fidelity: ForeignFidelity::F0,
-                        text: raw_text,
-                        pack_hint: None,
-                        span,
-                    });
-                } else {
-                    self.deferred_imports.push((foreign_name, raw_text, span));
+                for (alias, sym) in imported_aliases {
+                    self.symbol_aliases.insert(alias, sym);
                 }
                 return;
             }
@@ -698,11 +1208,13 @@ impl<'a> MpyParser<'a> {
             });
         } else if self.eat(&TokenKind::KwImport) {
             let (module, mut last_span) = self.parse_dotted_ident("module");
-            let mut has_alias = false;
+            let mut alias_name: Option<String> = None;
             if self.eat(&TokenKind::KwAs) {
-                has_alias = true;
-                let (_, alias_sp) = self.expect_ident("alias");
+                let (alias, alias_sp) = self.expect_ident("alias");
                 last_span = alias_sp;
+                if !alias.is_empty() {
+                    alias_name = Some(alias);
+                }
             }
             let _ = self.eat(&TokenKind::Newline);
             let span = start_tok.span.merge(last_span);
@@ -716,39 +1228,23 @@ impl<'a> MpyParser<'a> {
                 .trim_end()
                 .to_owned();
             let foreign_name = format!("import_{}", module.replace('.', "_"));
+            let bound_name = alias_name.unwrap_or_else(|| module.clone());
             match module.as_str() {
-                "machine" | "time" => {
+                "machine" | "time" | "utime" => {
                     self.imports.insert("std.mpy.*".to_owned());
-                    self.deferred_imports.push((foreign_name, raw_text, span));
+                    let canonical = if module == "utime" { "time" } else { &module };
+                    self.module_aliases.insert(bound_name, canonical.to_owned());
                     return;
                 }
-                "math" | "typing" | "dataclasses" | "enum" => {
-                    self.deferred_imports.push((foreign_name, raw_text, span));
+                "math" | "typing" | "dataclasses" | "enum" | "micropython" => {
+                    self.module_aliases.insert(bound_name, module);
                     return;
                 }
                 _ => {}
             }
             if let Some(resolved_mod) = self.local_modules.get(&module).cloned() {
                 self.imports.insert(format!("project.{resolved_mod}"));
-                if has_alias {
-                    let id = self.fresh_id();
-                    self.attach_leading_comments(
-                        start_tok.span.start,
-                        CommentAnchor::Node { id: id.clone() },
-                    );
-                    self.attach_trailing_comment(line, CommentAnchor::Node { id: id.clone() });
-                    self.types.push(TypeDecl::Foreign {
-                        id,
-                        name: Some(foreign_name),
-                        language: LanguageId::Micropython.as_str().to_owned(),
-                        fidelity: ForeignFidelity::F0,
-                        text: raw_text,
-                        pack_hint: None,
-                        span,
-                    });
-                } else {
-                    self.deferred_imports.push((foreign_name, raw_text, span));
-                }
+                self.module_aliases.insert(bound_name, resolved_mod);
                 return;
             }
             let id = self.fresh_id();
@@ -922,6 +1418,10 @@ impl<'a> MpyParser<'a> {
                 }
             }
             let end_span = self.expect(&TokenKind::Dedent, "dedent");
+            for m in &methods {
+                self.method_returns
+                    .insert((name.clone(), m.name.clone()), m.return_type.clone());
+            }
             self.types.push(TypeDecl::Interface {
                 id,
                 name,
@@ -1002,8 +1502,26 @@ impl<'a> MpyParser<'a> {
             return;
         }
 
-        // Function Block class (`asl-oop@1`): fields from `__init__` or class annotations,
-        // methods from `def m(self, ...)`, optional `def __call__(self, ...)` as FB body.
+        // Function Block class (`asl-oop@1`): single FB base (`EXTENDS`), interface bases
+        // (`IMPLEMENTS`), fields & constants from class body or `__init__`, methods from
+        // `def m(self, ...)`, optional `def __call__(self, ...)` as FB body.
+        let mut base_fb: Option<String> = None;
+        let mut iface_bases: Vec<String> = Vec::new();
+        for b in bases {
+            if self.iface_names.contains(b.as_str()) {
+                iface_bases.push(b);
+            } else if self.fb_names.contains(b.as_str()) && base_fb.is_none() {
+                base_fb = Some(b);
+            } else {
+                iface_bases.push(b);
+            }
+        }
+        let mut inherited_fields: BTreeMap<String, TypeRef> = BTreeMap::new();
+        if let Some(ref bfb) = base_fb {
+            self.fb_extends.insert(name.clone(), bfb.clone());
+            self.collect_inherited_fb_fields(bfb, &mut inherited_fields);
+        }
+
         let mut fb_locals: Vec<DataDecl> = Vec::new();
         let mut fb_params: Vec<ParamDecl> = Vec::new();
         let mut fb_body: Vec<Stmt> = Vec::new();
@@ -1020,22 +1538,12 @@ impl<'a> MpyParser<'a> {
                     TokenKind::Newline | TokenKind::Dedent | TokenKind::Eof
                 )
             {
-                // Skip standalone docstring inside function / method body
+                // Skip standalone docstring inside class body
                 let _ = self.bump();
                 let _ = self.eat(&TokenKind::Newline);
                 continue;
             }
             if self.eat(&TokenKind::KwPass) {
-                let _ = self.eat(&TokenKind::Newline);
-                continue;
-            }
-            if matches!(self.peek().kind, TokenKind::StrLit(_))
-                && matches!(
-                    self.peek_n(1).kind,
-                    TokenKind::Newline | TokenKind::Dedent | TokenKind::Eof
-                )
-            {
-                let _ = self.bump();
                 let _ = self.eat(&TokenKind::Newline);
                 continue;
             }
@@ -1047,24 +1555,29 @@ impl<'a> MpyParser<'a> {
                     String::new()
                 };
                 if method_name == "__init__" {
-                    if let Some(init_method) = self.parse_fb_init_into_locals(&name, &mut fb_locals)
-                    {
+                    if let Some(init_method) = self.parse_fb_init_into_locals(
+                        &name,
+                        base_fb.as_deref(),
+                        &inherited_fields,
+                        &mut fb_locals,
+                    ) {
                         parsed_methods.push(init_method);
                     }
                 } else if method_name == "__call__" {
-                    let m = self.parse_method(&name, def_tok.line, &fb_locals);
+                    let m = self.parse_method(&name, def_tok.line, &fb_locals, &inherited_fields);
                     fb_params = m.params;
                     fb_body = m.body;
                 } else {
-                    let m = self.parse_method(&name, def_tok.line, &fb_locals);
+                    let m = self.parse_method(&name, def_tok.line, &fb_locals, &inherited_fields);
                     parsed_methods.push(m);
                 }
             } else if matches!(self.peek().kind, TokenKind::Ident(_)) {
-                // Class-level typed field declaration `speed: int = 0`
+                // Class-level field or constant declaration: `speed: int = 0`, `OFFSET: Final[int] = 7`,
+                // `is_open = False`, or `LCD_CLR = 0x01`.
                 let ftok = self.peek().clone();
                 let (fname, fspan) = self.expect_ident("field");
                 if self.eat(&TokenKind::Colon) {
-                    let fty = self.parse_type_annotation();
+                    let (fty, is_const) = self.parse_type_annotation_with_final();
                     let initial = if self.eat(&TokenKind::Assign) {
                         Some(self.parse_expr())
                     } else {
@@ -1076,13 +1589,56 @@ impl<'a> MpyParser<'a> {
                         ftok.span.start,
                         CommentAnchor::Node { id: fid.clone() },
                     );
+                    self.attach_trailing_comment(
+                        ftok.line,
+                        CommentAnchor::Node { id: fid.clone() },
+                    );
+                    if is_const && let Some(ref init_e) = initial {
+                        self.fb_const_inits
+                            .insert((name.clone(), fname.clone()), init_e.clone());
+                    }
                     fb_locals.push(DataDecl {
                         id: fid,
                         name: fname,
-                        scope: StorageScope::Var,
+                        scope: if is_const {
+                            StorageScope::Const
+                        } else {
+                            StorageScope::Var
+                        },
                         ty: fty,
                         initial,
                         span: fspan,
+                    });
+                } else if self.eat(&TokenKind::Assign) {
+                    let init_expr = self.parse_expr();
+                    let end_sp = init_expr.span;
+                    let _ = self.eat(&TokenKind::Newline);
+                    let fty = self.infer_expr_type(&init_expr, &[]);
+                    let is_const = is_all_caps_const_name(&fname);
+                    let fid = self.fresh_id();
+                    self.attach_leading_comments(
+                        ftok.span.start,
+                        CommentAnchor::Node { id: fid.clone() },
+                    );
+                    self.attach_trailing_comment(
+                        ftok.line,
+                        CommentAnchor::Node { id: fid.clone() },
+                    );
+                    if is_const {
+                        self.fb_const_inits
+                            .insert((name.clone(), fname.clone()), init_expr.clone());
+                    }
+                    fb_locals.push(DataDecl {
+                        id: fid,
+                        name: fname,
+                        scope: if is_const {
+                            StorageScope::Const
+                        } else {
+                            StorageScope::Var
+                        },
+                        ty: fty,
+                        initial: Some(init_expr),
+                        span: fspan.merge(end_sp),
                     });
                 } else {
                     let _ = self.consume_line_as_foreign_text();
@@ -1094,14 +1650,36 @@ impl<'a> MpyParser<'a> {
         let end_span = self.expect(&TokenKind::Dedent, "dedent");
         let full_span = start_tok.span.merge(end_span);
 
-        if !bases.is_empty() {
+        if let Some(bfb) = base_fb {
+            let ext_id = self.fresh_id();
+            self.types.push(TypeDecl::Extends {
+                id: ext_id,
+                fb_name: name.clone(),
+                base_fb: bfb,
+                span: name_span,
+            });
+        }
+        if !iface_bases.is_empty() {
             let impl_id = self.fresh_id();
             self.types.push(TypeDecl::Implements {
                 id: impl_id,
                 fb_name: name.clone(),
-                interfaces: bases,
+                interfaces: iface_bases,
                 span: name_span,
             });
+        }
+
+        let mut all_fields = inherited_fields;
+        for l in &fb_locals {
+            all_fields.insert(l.name.clone(), l.ty.clone());
+        }
+        self.fb_fields.insert(name.clone(), all_fields);
+        if parsed_methods.iter().any(|m| m.name == "init") {
+            self.fb_has_init.insert(name.clone());
+        }
+        for m in &parsed_methods {
+            self.method_returns
+                .insert((name.clone(), m.name.clone()), m.return_type.clone());
         }
 
         self.pous.push(Pou {
@@ -1133,6 +1711,44 @@ impl<'a> MpyParser<'a> {
         }
     }
 
+    fn collect_inherited_fb_fields(&self, base_fb: &str, out: &mut BTreeMap<String, TypeRef>) {
+        let mut visited = BTreeSet::new();
+        let mut chain = Vec::new();
+        let mut cur = Some(base_fb.to_owned());
+        while let Some(fb) = cur {
+            if !visited.insert(fb.clone()) {
+                break;
+            }
+            chain.push(fb.clone());
+            cur = self.fb_extends.get(&fb).cloned();
+        }
+        for fb in chain.into_iter().rev() {
+            if let Some(fields) = self.fb_fields.get(&fb) {
+                for (k, v) in fields {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    }
+
+    fn lookup_fb_const_init(&self, fb_name: &str, const_name: &str) -> Option<Expr> {
+        let mut visited = BTreeSet::new();
+        let mut cur = Some(fb_name.to_owned());
+        while let Some(fb) = cur {
+            if !visited.insert(fb.clone()) {
+                break;
+            }
+            if let Some(expr) = self
+                .fb_const_inits
+                .get(&(fb.clone(), const_name.to_owned()))
+            {
+                return Some(expr.clone());
+            }
+            cur = self.fb_extends.get(&fb).cloned();
+        }
+        None
+    }
+
     fn parse_protocol_method_sig(&mut self, infer_abstract_hints: bool) -> MethodSignature {
         let start = self.bump().span; // `def`
         let (name, _) = self.expect_ident("protocol method");
@@ -1140,12 +1756,9 @@ impl<'a> MpyParser<'a> {
         if infer_abstract_hints {
             for p in &mut params {
                 if !annotated_params.contains(&p.name)
-                    && matches!(
-                        p.name.as_str(),
-                        "text" | "msg" | "message" | "label" | "name" | "title"
-                    )
+                    && let Some(hint) = infer_param_type_from_name(&p.name)
                 {
-                    p.ty = TypeRef::scalar(ScalarType::String { max_len: 128 });
+                    p.ty = hint;
                 }
             }
         }
@@ -1188,11 +1801,13 @@ impl<'a> MpyParser<'a> {
     fn parse_fb_init_into_locals(
         &mut self,
         owner_fb: &str,
+        base_fb: Option<&str>,
+        inherited_fields: &BTreeMap<String, TypeRef>,
         locals: &mut Vec<DataDecl>,
     ) -> Option<ParsedMethod> {
         let def_tok = self.bump(); // `def`
         let _ = self.expect_ident("__init__");
-        let (init_params, _annotated) = self.parse_param_list_with_annotated(true);
+        let (mut init_params, annotated_params) = self.parse_param_list_with_annotated(true);
         if self.eat(&TokenKind::Arrow) {
             let _ = self.parse_type_annotation();
         }
@@ -1200,12 +1815,14 @@ impl<'a> MpyParser<'a> {
         let _ = self.expect(&TokenKind::Newline, "newline");
         let _ = self.expect(&TokenKind::Indent, "indent");
 
-        let param_types: BTreeMap<String, TypeRef> = init_params
+        let mut param_types: BTreeMap<String, TypeRef> = init_params
             .iter()
             .map(|p| (p.name.clone(), p.ty.clone()))
             .collect();
         let has_params = !init_params.is_empty();
+        let mut has_imperative_stmts = false;
         let mut init_stmts: Vec<Stmt> = Vec::new();
+        let base_has_init = base_fb.is_some_and(|b| self.fb_has_init.contains(b));
         let prev_owner = self.in_method_owner.replace(owner_fb.to_owned());
 
         while !self.is_eof() && !matches!(self.peek().kind, TokenKind::Dedent) {
@@ -1219,7 +1836,6 @@ impl<'a> MpyParser<'a> {
                     TokenKind::Newline | TokenKind::Dedent | TokenKind::Eof
                 )
             {
-                // Skip standalone docstring inside function / method body
                 let _ = self.bump();
                 let _ = self.eat(&TokenKind::Newline);
                 continue;
@@ -1228,20 +1844,106 @@ impl<'a> MpyParser<'a> {
                 let _ = self.eat(&TokenKind::Newline);
                 continue;
             }
-            if matches!(self.peek().kind, TokenKind::StrLit(_))
-                && matches!(
-                    self.peek_n(1).kind,
-                    TokenKind::Newline | TokenKind::Dedent | TokenKind::Eof
-                )
-            {
-                let _ = self.bump();
-                let _ = self.eat(&TokenKind::Newline);
-                continue;
-            }
             let start_tok = self.peek().clone();
+            // Case 1: Tuple unpack onto `self` fields (`self._min, self._max = min_duty, max_duty`)
             if matches!(&start_tok.kind, TokenKind::Ident(s) if s == "self")
                 && matches!(self.peek_n(1).kind, TokenKind::Dot)
+                && matches!(self.peek_n(2).kind, TokenKind::Ident(_))
+                && matches!(self.peek_n(3).kind, TokenKind::Comma)
             {
+                let mut fields: Vec<(String, Span)> = Vec::new();
+                while matches!(&self.peek().kind, TokenKind::Ident(s) if s == "self")
+                    && matches!(self.peek_n(1).kind, TokenKind::Dot)
+                {
+                    let st_sp = self.bump().span; // `self`
+                    let _ = self.bump(); // `.`
+                    let (fname, fspan) = self.expect_ident("field");
+                    fields.push((fname, st_sp.merge(fspan)));
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                let _ = self.expect(&TokenKind::Assign, "`=`");
+                let mut rhs_exprs: Vec<Expr> = Vec::new();
+                while !self.is_eof()
+                    && !matches!(self.peek().kind, TokenKind::Newline | TokenKind::Dedent)
+                {
+                    rhs_exprs.push(self.parse_expr());
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                let _ = self.eat(&TokenKind::Newline);
+                for ((fname, fspan), val) in fields.into_iter().zip(rhs_exprs) {
+                    let known_field_ty = inherited_fields
+                        .get(&fname)
+                        .or_else(|| locals.iter().find(|l| l.name == fname).map(|l| &l.ty))
+                        .cloned();
+                    if let (Some(kty), ExprKind::Ident(pn)) = (&known_field_ty, &val.kind)
+                        && !annotated_params.contains(pn)
+                    {
+                        param_types.insert(pn.clone(), kty.clone());
+                        if let Some(p) = init_params.iter_mut().find(|p| p.name == *pn) {
+                            p.ty = kty.clone();
+                        }
+                    }
+                    let ty = known_field_ty.clone().unwrap_or_else(|| {
+                        if let ExprKind::Ident(pn) = &val.kind
+                            && let Some(pt) = param_types.get(pn)
+                        {
+                            pt.clone()
+                        } else {
+                            self.infer_expr_type(&val, &[])
+                        }
+                    });
+                    let already_declared = inherited_fields.contains_key(&fname)
+                        || locals.iter().any(|l| l.name == fname);
+                    if !already_declared {
+                        let field_initial = if has_params {
+                            if matches!(val.kind, ExprKind::Literal(_)) {
+                                Some(val.clone())
+                            } else {
+                                default_literal_expr_for_type(&ty, fspan)
+                            }
+                        } else {
+                            Some(val.clone())
+                        };
+                        let fid = self.fresh_id();
+                        locals.push(DataDecl {
+                            id: fid,
+                            name: fname.clone(),
+                            scope: StorageScope::Var,
+                            ty,
+                            initial: field_initial,
+                            span: fspan,
+                        });
+                    } else if !has_params {
+                        has_imperative_stmts = true;
+                    }
+                    let st_id = self.fresh_id();
+                    let st_span = fspan.merge(val.span);
+                    init_stmts.push(Stmt::new(
+                        st_id,
+                        StmtKind::Assign {
+                            target: LValue::Field {
+                                base: Box::new(LValue::Var {
+                                    name: "THIS".to_owned(),
+                                    span: start_tok.span,
+                                }),
+                                field: fname,
+                                span: fspan,
+                            },
+                            value: val,
+                        },
+                        st_span,
+                    ));
+                }
+            } else if matches!(&start_tok.kind, TokenKind::Ident(s) if s == "self")
+                && matches!(self.peek_n(1).kind, TokenKind::Dot)
+                && matches!(self.peek_n(2).kind, TokenKind::Ident(_))
+                && matches!(self.peek_n(3).kind, TokenKind::Assign | TokenKind::Colon)
+            {
+                // Case 2: Single field declaration/assignment (`self.x[: ty] = expr`)
                 let _ = self.bump(); // `self`
                 let _ = self.bump(); // `.`
                 let (fname, fspan) = self.expect_ident("field");
@@ -1256,46 +1958,73 @@ impl<'a> MpyParser<'a> {
                     None
                 };
                 let _ = self.eat(&TokenKind::Newline);
-                let ty = explicit_ty.unwrap_or_else(|| {
-                    rhs_expr.as_ref().map_or_else(
-                        || TypeRef::scalar(self.ctx.c_int_asl_type()),
-                        |e| {
-                            if let ExprKind::Ident(pn) = &e.kind
-                                && let Some(pt) = param_types.get(pn)
-                            {
-                                pt.clone()
-                            } else {
-                                self.infer_expr_type(e)
-                            }
-                        },
-                    )
-                });
-                let field_initial = if has_params {
-                    rhs_expr
-                        .as_ref()
-                        .filter(|e| matches!(e.kind, ExprKind::Literal(_)))
-                        .cloned()
-                } else {
-                    rhs_expr.clone()
-                };
-                let fid = self.fresh_id();
-                self.attach_leading_comments(
-                    start_tok.span.start,
-                    CommentAnchor::Node { id: fid.clone() },
-                );
-                self.attach_trailing_comment(
-                    start_tok.line,
-                    CommentAnchor::Node { id: fid.clone() },
-                );
-                locals.push(DataDecl {
-                    id: fid,
-                    name: fname.clone(),
-                    scope: StorageScope::Var,
-                    ty,
-                    initial: field_initial,
-                    span: start_tok.span.merge(fspan),
-                });
-                if has_params && let Some(val) = rhs_expr {
+                let known_field_ty = inherited_fields
+                    .get(&fname)
+                    .or_else(|| locals.iter().find(|l| l.name == fname).map(|l| &l.ty))
+                    .cloned();
+                if let (
+                    Some(kty),
+                    Some(Expr {
+                        kind: ExprKind::Ident(pn),
+                        ..
+                    }),
+                ) = (&known_field_ty, &rhs_expr)
+                    && !annotated_params.contains(pn)
+                {
+                    param_types.insert(pn.clone(), kty.clone());
+                    if let Some(p) = init_params.iter_mut().find(|p| p.name == *pn) {
+                        p.ty = kty.clone();
+                    }
+                }
+                let ty = explicit_ty
+                    .or_else(|| known_field_ty.clone())
+                    .unwrap_or_else(|| {
+                        rhs_expr.as_ref().map_or_else(
+                            || TypeRef::scalar(self.ctx.c_int_asl_type()),
+                            |e| {
+                                if let ExprKind::Ident(pn) = &e.kind
+                                    && let Some(pt) = param_types.get(pn)
+                                {
+                                    pt.clone()
+                                } else {
+                                    self.infer_expr_type(e, &[])
+                                }
+                            },
+                        )
+                    });
+                let already_declared =
+                    inherited_fields.contains_key(&fname) || locals.iter().any(|l| l.name == fname);
+                if !already_declared {
+                    let field_initial = if has_params {
+                        rhs_expr
+                            .as_ref()
+                            .filter(|e| matches!(e.kind, ExprKind::Literal(_)))
+                            .cloned()
+                            .or_else(|| default_literal_expr_for_type(&ty, fspan))
+                    } else {
+                        rhs_expr.clone()
+                    };
+                    let fid = self.fresh_id();
+                    self.attach_leading_comments(
+                        start_tok.span.start,
+                        CommentAnchor::Node { id: fid.clone() },
+                    );
+                    self.attach_trailing_comment(
+                        start_tok.line,
+                        CommentAnchor::Node { id: fid.clone() },
+                    );
+                    locals.push(DataDecl {
+                        id: fid,
+                        name: fname.clone(),
+                        scope: StorageScope::Var,
+                        ty,
+                        initial: field_initial,
+                        span: start_tok.span.merge(fspan),
+                    });
+                } else if !has_params {
+                    has_imperative_stmts = true;
+                }
+                if let Some(val) = rhs_expr {
                     let st_id = self.fresh_id();
                     let st_span = start_tok.span.merge(val.span);
                     init_stmts.push(Stmt::new(
@@ -1315,12 +2044,26 @@ impl<'a> MpyParser<'a> {
                     ));
                 }
             } else {
-                let _ = self.consume_line_as_foreign_text();
+                // Case 3: Imperative call inside `__init__` (`super().__init__(...)`,
+                // `Base.__init__(self, ...)`, `self.set_open(False)`, etc.)
+                let stmt = self.parse_simple_stmt();
+                let is_implicit_empty_super_init = matches!(
+                    &stmt.kind,
+                    StmtKind::MethodCall {
+                        receiver: LValue::Var { name, .. },
+                        method,
+                        args,
+                    } if name == "SUPER" && method == "init" && args.is_empty() && (!has_params || !base_has_init)
+                );
+                if !is_implicit_empty_super_init {
+                    has_imperative_stmts = true;
+                    init_stmts.push(stmt);
+                }
             }
         }
         self.in_method_owner = prev_owner;
         let end_span = self.expect(&TokenKind::Dedent, "dedent");
-        if has_params {
+        if has_params || has_imperative_stmts {
             let mid = self.fresh_id();
             Some(ParsedMethod {
                 name: "init".to_owned(),
@@ -1342,6 +2085,7 @@ impl<'a> MpyParser<'a> {
         owner_fb: &str,
         start_line: u32,
         fb_locals: &[DataDecl],
+        inherited_fields: &BTreeMap<String, TypeRef>,
     ) -> ParsedMethod {
         let def_tok = self.bump(); // `def`
         let (name, _) = self.expect_ident("method");
@@ -1377,6 +2121,7 @@ impl<'a> MpyParser<'a> {
                 annotated_params: &annotated_params,
                 has_explicit_ret,
                 fb_locals,
+                inherited_fields,
                 locals: &locals,
                 body: &body,
             },
@@ -1558,11 +2303,23 @@ impl<'a> MpyParser<'a> {
     }
 
     /// Read-only lookahead classifying whether a class body (positioned right after `Indent`)
-    /// fits the native `asl-oop@1` Function Block subset (including pure-logic classes with
-    /// parameterized `__init__` and inferable untyped methods) or requires verbatim `Foreign(F0)`.
+    /// fits the native `asl-oop@1` Function Block subset (including single-inheritance FB bases,
+    /// class-level fields/constants, `raise NotImplementedError` stubs, `super()` calls,
+    /// parameterized `__init__`, and inferable untyped methods) or requires verbatim `Foreign(F0)`.
     fn class_body_is_strict_asl_fb(&self, bases: &[String]) -> bool {
-        // Every base class of a native ASL FB must be a declared `Protocol` / abstract interface.
-        if bases.iter().any(|b| !self.iface_names.contains(b.as_str())) {
+        // Every base class must be a declared interface or at most one base Function Block.
+        let mut fb_base_count = 0usize;
+        for b in bases {
+            if self.iface_names.contains(b.as_str()) {
+                continue;
+            }
+            if self.fb_names.contains(b.as_str()) {
+                fb_base_count = fb_base_count.saturating_add(1);
+                continue;
+            }
+            return false;
+        }
+        if fb_base_count > 1 {
             return false;
         }
         let mut idx = self.pos;
@@ -1591,29 +2348,28 @@ impl<'a> MpyParser<'a> {
                 if !is_range {
                     return false;
                 }
-            } else if depth == 1
-                && matches!(tok.kind, TokenKind::Ident(_))
-                && matches!(
-                    self.tokens.get(idx.saturating_add(1)).map(|t| &t.kind),
-                    Some(TokenKind::Assign)
-                )
-            {
-                // Untyped class-level attribute `LCD_CLR = 0x01` or `is_open = False` -> Foreign
-                return false;
             } else if let TokenKind::Ident(s) = &tok.kind {
-                if matches!(
+                if s == "raise" {
+                    // Allow `raise NotImplementedError` abstract method stubs on base FBs;
+                    // reject arbitrary runtime exception raising (`raise OSError(...)`, `raise ex`).
+                    let is_not_impl = matches!(
+                        self.tokens.get(idx.saturating_add(1)).map(|t| &t.kind),
+                        Some(TokenKind::Ident(exc)) if exc == "NotImplementedError"
+                    );
+                    if !is_not_impl {
+                        return false;
+                    }
+                } else if matches!(
                     s.as_str(),
                     "try"
                         | "except"
                         | "finally"
-                        | "raise"
                         | "with"
                         | "yield"
                         | "I2C"
                         | "time_pulse_us"
                         | "bytearray"
                         | "bytes"
-                        | "super"
                 ) {
                     return false;
                 }
@@ -1634,7 +2390,8 @@ impl<'a> MpyParser<'a> {
                     ""
                 };
                 if mname == "__init__" {
-                    // Verify `__init__` body only contains docstrings, `pass`, and `self.<field> = <expr>`
+                    // Verify `__init__` body contains only docstrings, `pass`, `self.*` field
+                    // assignments/unpacks/method calls, `super().__init__`/`super().*`, or `Base.__init__(self, ...)`
                     let mut k = idx.saturating_add(2);
                     let mut pdepth = 0usize;
                     while let Some(pt) = self.tokens.get(k) {
@@ -1682,7 +2439,7 @@ impl<'a> MpyParser<'a> {
                                     Some(TokenKind::Newline | TokenKind::Dedent | TokenKind::Eof)
                                 );
                             let is_pass = matches!(it.kind, TokenKind::KwPass);
-                            let is_self_assign = matches!(&it.kind, TokenKind::Ident(s) if s == "self")
+                            let is_self_stmt = matches!(&it.kind, TokenKind::Ident(s) if s == "self")
                                 && matches!(
                                     self.tokens.get(k.saturating_add(1)).map(|t| &t.kind),
                                     Some(TokenKind::Dot)
@@ -1693,9 +2450,29 @@ impl<'a> MpyParser<'a> {
                                 )
                                 && matches!(
                                     self.tokens.get(k.saturating_add(3)).map(|t| &t.kind),
-                                    Some(TokenKind::Assign | TokenKind::Colon)
+                                    Some(
+                                        TokenKind::Assign
+                                            | TokenKind::Colon
+                                            | TokenKind::Comma
+                                            | TokenKind::LParen
+                                    )
                                 );
-                            if !is_doc && !is_pass && !is_self_assign {
+                            let is_super_call = matches!(&it.kind, TokenKind::Ident(s) if s == "super")
+                                && matches!(
+                                    self.tokens.get(k.saturating_add(1)).map(|t| &t.kind),
+                                    Some(TokenKind::LParen)
+                                );
+                            let is_base_call = matches!(&it.kind, TokenKind::Ident(cls) if self.fb_names.contains(cls.as_str()))
+                                && matches!(
+                                    self.tokens.get(k.saturating_add(1)).map(|t| &t.kind),
+                                    Some(TokenKind::Dot)
+                                );
+                            if !is_doc
+                                && !is_pass
+                                && !is_self_stmt
+                                && !is_super_call
+                                && !is_base_call
+                            {
                                 return false;
                             }
                         }
@@ -1835,6 +2612,7 @@ impl<'a> MpyParser<'a> {
         let (locals, body, end_span) = self.parse_indented_body(true);
 
         if name != "setup" && name != "loop" {
+            let empty_inherited = BTreeMap::new();
             self.infer_untyped_pou_types(
                 &mut params,
                 &mut return_type,
@@ -1842,6 +2620,7 @@ impl<'a> MpyParser<'a> {
                     annotated_params: &annotated_params,
                     has_explicit_ret,
                     fb_locals: &[],
+                    inherited_fields: &empty_inherited,
                     locals: &locals,
                     body: &body,
                 },
@@ -1882,14 +2661,22 @@ impl<'a> MpyParser<'a> {
         let mut annotated = BTreeSet::new();
         while !self.is_eof() && !matches!(self.peek().kind, TokenKind::RParen) {
             let (pname, _pspan) = self.expect_ident("parameter");
-            let ty = if self.eat(&TokenKind::Colon) {
+            let mut ty = if self.eat(&TokenKind::Colon) {
                 annotated.insert(pname.clone());
                 self.parse_type_annotation()
             } else {
                 TypeRef::scalar(self.ctx.c_int_asl_type())
             };
+            let mut default_value: Option<String> = None;
             if self.eat(&TokenKind::Assign) {
-                let _ = self.parse_expr();
+                let def_expr = self.parse_expr();
+                if let Some(lit) = extract_const_default_literal(&def_expr) {
+                    if !annotated.contains(&pname) {
+                        ty = type_from_literal(&lit, self.ctx.c_int_asl_type());
+                        annotated.insert(pname.clone());
+                    }
+                    default_value = ParamDecl::format_default_literal(&lit);
+                }
             }
             if !(skip_self && pname == "self" && params.is_empty()) && !pname.is_empty() {
                 let dir = if let TypeRef::Named { name } = &ty {
@@ -1907,6 +2694,7 @@ impl<'a> MpyParser<'a> {
                     name: pname,
                     direction: dir,
                     ty,
+                    default_value,
                 });
             }
             if !self.eat(&TokenKind::Comma) {
@@ -1926,12 +2714,24 @@ impl<'a> MpyParser<'a> {
         let mut bool_params = BTreeSet::new();
         let mut float_params = BTreeSet::new();
         collect_inferred_param_hints(ictx.body, &mut bool_params, &mut float_params);
+        let mut field_types: BTreeMap<String, TypeRef> = ictx.inherited_fields.clone();
+        for d in ictx.fb_locals {
+            field_types.insert(d.name.clone(), d.ty.clone());
+        }
+        let mut assigned_param_types: BTreeMap<String, TypeRef> = BTreeMap::new();
+        collect_field_assigned_param_types(ictx.body, &field_types, &mut assigned_param_types);
         for p in params.iter_mut() {
             if !ictx.annotated_params.contains(&p.name) {
-                if bool_params.contains(&p.name) {
+                if let Some(fty) = assigned_param_types.get(&p.name) {
+                    p.ty = fty.clone();
+                } else if bool_params.contains(&p.name) {
                     p.ty = TypeRef::scalar(ScalarType::Bool);
                 } else if float_params.contains(&p.name) {
                     p.ty = TypeRef::scalar(ScalarType::Real);
+                } else if ictx.body.is_empty()
+                    && let Some(hint) = infer_param_type_from_name(&p.name)
+                {
+                    p.ty = hint;
                 }
             }
         }
@@ -1940,8 +2740,8 @@ impl<'a> MpyParser<'a> {
             for d in &self.data {
                 env.insert(d.name.clone(), d.ty.clone());
             }
-            for d in ictx.fb_locals {
-                env.insert(format!("THIS.{}", d.name), d.ty.clone());
+            for (fname, fty) in &field_types {
+                env.insert(format!("THIS.{fname}"), fty.clone());
             }
             for d in ictx.locals {
                 env.insert(d.name.clone(), d.ty.clone());
@@ -2021,18 +2821,32 @@ impl<'a> MpyParser<'a> {
             return;
         }
 
-        // Case 2: Typed global declaration `x: int = 0` or `MAX_V: Final[int] = 10`
+        // Case 2: Typed global declaration `x: int = 0`, `MAX_V: Final[int] = 10`,
+        // or parameterized FB constructor `ctrl: LevelController = LevelController(a, b)`
         if matches!(self.peek_n(1).kind, TokenKind::Colon) {
             let _ = self.bump(); // ident
             let _ = self.bump(); // `:`
             let (ty, is_const) = self.parse_type_annotation_with_final();
-            let (resolved_ty, initial) = if self.eat(&TokenKind::Assign) {
+            let (resolved_ty, mut initial) = if self.eat(&TokenKind::Assign) {
                 self.parse_decl_initializer(ty)
             } else {
                 (ty, None)
             };
             let end_span = self.peek().span;
             let _ = self.eat(&TokenKind::Newline);
+            let mut ctor_init_args: Option<(Vec<CallArg>, Span)> = None;
+            if let Some(Expr {
+                kind: ExprKind::Call { callee, args },
+                span: call_sp,
+            }) = &initial
+                && self.fb_names.contains(callee)
+                && !args.is_empty()
+            {
+                if self.fb_has_init.contains(callee) {
+                    ctor_init_args = Some((args.clone(), *call_sp));
+                }
+                initial = None;
+            }
             let id = self.fresh_id();
             self.attach_leading_comments(
                 start_tok.span.start,
@@ -2041,7 +2855,7 @@ impl<'a> MpyParser<'a> {
             self.attach_trailing_comment(line, CommentAnchor::Node { id: id.clone() });
             self.data.push(DataDecl {
                 id,
-                name: ident,
+                name: ident.clone(),
                 scope: if is_const {
                     StorageScope::Const
                 } else {
@@ -2051,10 +2865,26 @@ impl<'a> MpyParser<'a> {
                 initial,
                 span: start_tok.span.merge(end_span),
             });
+            if let Some((args, call_sp)) = ctor_init_args {
+                let st_id = self.fresh_id();
+                self.startup_stmts.push(Stmt::new(
+                    st_id,
+                    StmtKind::MethodCall {
+                        receiver: LValue::Var {
+                            name: ident,
+                            span: start_tok.span,
+                        },
+                        method: "init".to_owned(),
+                        args,
+                    },
+                    start_tok.span.merge(call_sp),
+                ));
+            }
             return;
         }
 
-        // Case 2b: Top-level tuple unpacking (`I2C_ID, I2C_SDA = 0, 0` or `a, b = hw["a"], hw["b"]`)
+        // Case 2b: Top-level tuple unpacking (`I2C_ID, I2C_SDA = 0, 0`, `a, b = Foo(1), Bar(2)`,
+        // or static wiring unpack `valve, alarm = hw["valve"], hw["alarm"]`)
         if matches!(self.peek_n(1).kind, TokenKind::Comma) {
             let saved_pos = self.pos;
             let saved_diag_len = self.diagnostics.len();
@@ -2082,18 +2912,32 @@ impl<'a> MpyParser<'a> {
                         break;
                     }
                 }
-                let ok_clean = self.diagnostics.len() == saved_diag_len
+                let at_eol = matches!(
+                    self.peek().kind,
+                    TokenKind::Newline | TokenKind::Dedent | TokenKind::Eof
+                );
+                let mut resolved_items: Vec<TopLevelBindingPlan> = Vec::new();
+                let mut all_ok = self.diagnostics.len() == saved_diag_len
+                    && at_eol
                     && names.len() == exprs.len()
-                    && exprs.iter().all(|e| self.expr_is_pure_asl_init(e))
                     && !names
                         .iter()
                         .any(|(n, _)| n.starts_with("__") && n.ends_with("__"));
-                if ok_clean {
+                if all_ok {
+                    for expr in &exprs {
+                        if let Some(plan) = self.classify_top_level_binding(expr) {
+                            resolved_items.push(plan);
+                        } else {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if all_ok {
                     let _ = self.eat(&TokenKind::Newline);
                     let last_idx = names.len().saturating_sub(1);
-                    for (idx, ((n, nsp), expr)) in names.into_iter().zip(exprs).enumerate() {
-                        let ty = self.infer_expr_type(&expr);
-                        let end_sp = expr.span;
+                    for (idx, ((n, nsp), plan)) in names.into_iter().zip(resolved_items).enumerate()
+                    {
                         let id = self.fresh_id();
                         if idx == 0 {
                             self.attach_leading_comments(
@@ -2107,24 +2951,22 @@ impl<'a> MpyParser<'a> {
                                 CommentAnchor::Node { id: id.clone() },
                             );
                         }
-                        self.data.push(DataDecl {
-                            id,
-                            name: n,
-                            scope: StorageScope::Var,
-                            ty,
-                            initial: Some(expr),
-                            span: nsp.merge(end_sp),
-                        });
+                        self.commit_top_level_binding(id, n, nsp, plan);
                     }
                     return;
                 }
             }
             self.pos = saved_pos;
             self.diagnostics.truncate(saved_diag_len);
+            if self.has_top_level_main_loop {
+                self.parse_top_level_startup_stmt();
+                return;
+            }
         }
 
-        // Case 3: Hardware binding `led = Pin(2, Pin.OUT)` / `pot = ADC(Pin(32))` / `pwm = PWM(Pin(4))`
-        // or untyped global assignment `x = 0`
+        // Case 3: Hardware binding `led = Pin(2, Pin.OUT)` / `pot = ADC(Pin(32))` / `pwm = PWM(Pin(4))`,
+        // static wiring factory `hw = board.build()`, wiring lookup `valve = hw["valve"]`,
+        // parameterized FB constructor `ctrl = LevelController(...)`, or untyped global `x = 0`.
         if matches!(self.peek_n(1).kind, TokenKind::Assign) {
             // Preserve Python dunder metadata (`__version__`, `__author__`, `__license__`)
             // as verbatim `Foreign(F0)` so multiple drivers never collide on `ErrDuplicateDecl`.
@@ -2158,19 +3000,23 @@ impl<'a> MpyParser<'a> {
                 self.parse_hardware_binding(ident, start_tok.span, line);
                 return;
             }
-            let (ty, initial, end_span) = self.parse_untyped_decl_initializer();
-            let at_eol = matches!(
-                self.peek().kind,
-                TokenKind::Newline | TokenKind::Dedent | TokenKind::Eof
-            );
-            let is_clean_asl = self.diagnostics.len() == saved_diag_len
-                && at_eol
-                && initial
-                    .as_ref()
-                    .is_none_or(|e| self.expr_is_pure_asl_init(e));
-            if !is_clean_asl {
+
+            // Static wiring factory call: `hw = board.build()` or `hw = build()`
+            if let Some(factory_entries) = self.try_parse_wiring_factory_call() {
+                self.wiring_dicts
+                    .insert(ident.clone(), factory_entries.clone());
+                if self.wiring_var_fully_resolvable(&ident, &factory_entries) {
+                    let _ = self.eat(&TokenKind::Newline);
+                    return;
+                }
+                // Some entries reference classes still lowered as Foreign (awaiting Phase 3/4):
+                // keep `hw = board.build()` as a granular Foreign statement so MicroPython stays runnable.
                 self.pos = saved_pos;
                 self.diagnostics.truncate(saved_diag_len);
+                if self.has_top_level_main_loop {
+                    self.parse_top_level_startup_stmt();
+                    return;
+                }
                 let text = self.consume_line_as_foreign_text();
                 let id = self.fresh_id();
                 self.attach_leading_comments(
@@ -2189,21 +3035,87 @@ impl<'a> MpyParser<'a> {
                 });
                 return;
             }
-            let _ = self.eat(&TokenKind::Newline);
+
+            if matches!(self.peek().kind, TokenKind::LBracket)
+                && !self.is_list_comprehension_ahead()
+            {
+                let (ty, initial, end_span) = self.parse_untyped_decl_initializer();
+                let at_eol = matches!(
+                    self.peek().kind,
+                    TokenKind::Newline | TokenKind::Dedent | TokenKind::Eof
+                );
+                if self.diagnostics.len() == saved_diag_len && at_eol {
+                    let _ = self.eat(&TokenKind::Newline);
+                    let id = self.fresh_id();
+                    self.attach_leading_comments(
+                        start_tok.span.start,
+                        CommentAnchor::Node { id: id.clone() },
+                    );
+                    self.attach_trailing_comment(line, CommentAnchor::Node { id: id.clone() });
+                    self.data.push(DataDecl {
+                        id,
+                        name: ident,
+                        scope: StorageScope::Var,
+                        ty,
+                        initial,
+                        span: start_tok.span.merge(end_span),
+                    });
+                    return;
+                }
+            } else {
+                let expr = self.parse_expr();
+                let at_eol = matches!(
+                    self.peek().kind,
+                    TokenKind::Newline | TokenKind::Dedent | TokenKind::Eof
+                );
+                if self.diagnostics.len() == saved_diag_len
+                    && at_eol
+                    && let Some(plan) = self.classify_top_level_binding(&expr)
+                {
+                    let _ = self.eat(&TokenKind::Newline);
+                    let id = self.fresh_id();
+                    self.attach_leading_comments(
+                        start_tok.span.start,
+                        CommentAnchor::Node { id: id.clone() },
+                    );
+                    self.attach_trailing_comment(line, CommentAnchor::Node { id: id.clone() });
+                    self.commit_top_level_binding(id, ident, start_tok.span, plan);
+                    return;
+                }
+            }
+
+            self.pos = saved_pos;
+            self.diagnostics.truncate(saved_diag_len);
+            if self.has_top_level_main_loop {
+                self.parse_top_level_startup_stmt();
+                return;
+            }
+            let text = self.consume_line_as_foreign_text();
             let id = self.fresh_id();
             self.attach_leading_comments(
                 start_tok.span.start,
                 CommentAnchor::Node { id: id.clone() },
             );
             self.attach_trailing_comment(line, CommentAnchor::Node { id: id.clone() });
-            self.data.push(DataDecl {
+            self.types.push(TypeDecl::Foreign {
                 id,
-                name: ident,
-                scope: StorageScope::Var,
-                ty,
-                initial,
-                span: start_tok.span.merge(end_span),
+                name: Some(ident),
+                language: LanguageId::Micropython.as_str().to_owned(),
+                fidelity: ForeignFidelity::F0,
+                text,
+                pack_hint: None,
+                span: start_tok.span,
             });
+            return;
+        }
+
+        // Case 4: Top-level imperative statement (e.g. `utime.sleep(2)`, `led.on()`, `valve.set_open(False)`)
+        // Lower into `OB_STARTUP` (with granular fallback for any unsupported line) when inside an
+        // executable script or when it's a direct top-level call.
+        if self.has_top_level_main_loop
+            || matches!(self.peek_n(1).kind, TokenKind::Dot | TokenKind::LParen)
+        {
+            self.parse_top_level_startup_stmt();
             return;
         }
 
@@ -2221,6 +3133,212 @@ impl<'a> MpyParser<'a> {
             pack_hint: None,
             span: start_tok.span,
         });
+    }
+
+    fn classify_top_level_binding(&self, expr: &Expr) -> Option<TopLevelBindingPlan> {
+        let (known_vars, known_fns) = self.build_known_asl_symbols(&[]);
+        // 1. Static wiring dict lookup: `hw["valve"]` -> concrete FB + optional `.init(args...)`
+        if let ExprKind::Index { base, index } = &expr.kind
+            && let ExprKind::Ident(dict_name) = &base.kind
+            && let ExprKind::Literal(Literal::String(key)) = &index.kind
+            && let Some(entries) = self.wiring_dicts.get(dict_name)
+            && let Some(entry) = entries.get(key)
+            && self.fb_names.contains(&entry.class_name)
+        {
+            let init_args =
+                if self.fb_has_init.contains(&entry.class_name) && !entry.args.is_empty() {
+                    if entry
+                        .args
+                        .iter()
+                        .all(|a| expr_uses_only_known(&a.value, &known_vars, &known_fns))
+                    {
+                        Some(entry.args.clone())
+                    } else {
+                        return None;
+                    }
+                } else {
+                    None
+                };
+            return Some(TopLevelBindingPlan {
+                ty: TypeRef::Fb {
+                    fb_kind: FbKind::User {
+                        fb_name: entry.class_name.clone(),
+                    },
+                },
+                initial: None,
+                init_args,
+                end_span: expr.span,
+            });
+        }
+
+        // 2. Parameterized FB constructor: `LevelController(c.MIN_LEVEL, ...)`
+        if let ExprKind::Call { callee, args } = &expr.kind
+            && self.fb_names.contains(callee)
+            && !args.is_empty()
+            && args
+                .iter()
+                .all(|a| expr_uses_only_known(&a.value, &known_vars, &known_fns))
+        {
+            let init_args = if self.fb_has_init.contains(callee) {
+                Some(args.clone())
+            } else {
+                None
+            };
+            return Some(TopLevelBindingPlan {
+                ty: TypeRef::Fb {
+                    fb_kind: FbKind::User {
+                        fb_name: callee.clone(),
+                    },
+                },
+                initial: None,
+                init_args,
+                end_span: expr.span,
+            });
+        }
+
+        // 3. Zero-arg FB/Struct constructor or pure ASL initializer expression
+        if self.expr_is_pure_asl_init(expr) {
+            let ty = self.infer_expr_type(expr, &[]);
+            let initial = if self.is_zero_arg_type_ctor(expr) {
+                None
+            } else {
+                Some(expr.clone())
+            };
+            return Some(TopLevelBindingPlan {
+                ty,
+                initial,
+                init_args: None,
+                end_span: expr.span,
+            });
+        }
+
+        None
+    }
+
+    fn commit_top_level_binding(
+        &mut self,
+        id: NodeId,
+        name: String,
+        name_span: Span,
+        plan: TopLevelBindingPlan,
+    ) {
+        self.data.push(DataDecl {
+            id,
+            name: name.clone(),
+            scope: StorageScope::Var,
+            ty: plan.ty,
+            initial: plan.initial,
+            span: name_span.merge(plan.end_span),
+        });
+        if let Some(args) = plan.init_args {
+            let st_id = self.fresh_id();
+            self.startup_stmts.push(Stmt::new(
+                st_id,
+                StmtKind::MethodCall {
+                    receiver: LValue::Var {
+                        name,
+                        span: name_span,
+                    },
+                    method: "init".to_owned(),
+                    args,
+                },
+                name_span.merge(plan.end_span),
+            ));
+        }
+    }
+
+    fn try_parse_wiring_factory_call(&mut self) -> Option<BTreeMap<String, WiringEntry>> {
+        let saved = self.pos;
+        // Pattern A: `mod_alias.fn()`
+        if let TokenKind::Ident(first) = self.peek().kind.clone()
+            && matches!(self.peek_n(1).kind, TokenKind::Dot)
+            && let TokenKind::Ident(fn_name) = self.peek_n(2).kind.clone()
+            && matches!(self.peek_n(3).kind, TokenKind::LParen)
+            && matches!(self.peek_n(4).kind, TokenKind::RParen)
+            && let Some(mod_name) = self.module_aliases.get(&first).cloned()
+            && let Some(entries) = self.wiring_factories.get(&(mod_name, fn_name)).cloned()
+        {
+            for _ in 0..5 {
+                let _ = self.bump();
+            }
+            return Some(entries);
+        }
+        // Pattern B: `fn()` imported directly via `from board import build`
+        if let TokenKind::Ident(fn_name) = self.peek().kind.clone()
+            && matches!(self.peek_n(1).kind, TokenKind::LParen)
+            && matches!(self.peek_n(2).kind, TokenKind::RParen)
+        {
+            let resolved_fn = self
+                .symbol_aliases
+                .get(&fn_name)
+                .cloned()
+                .unwrap_or(fn_name);
+            let found = self
+                .wiring_factories
+                .iter()
+                .find(|((_, f), _)| *f == resolved_fn)
+                .map(|(_, entries)| entries.clone());
+            if let Some(entries) = found {
+                for _ in 0..3 {
+                    let _ = self.bump();
+                }
+                return Some(entries);
+            }
+        }
+        self.pos = saved;
+        None
+    }
+
+    /// Returns `true` when every `<dict_var>["<key>"]` lookup following the current position
+    /// resolves to a concrete native ASL Function Block in `self.fb_names` (so the wiring dict
+    /// variable itself does not need to survive as a `StmtKind::Foreign`).
+    fn wiring_var_fully_resolvable(
+        &self,
+        dict_var: &str,
+        entries: &BTreeMap<String, WiringEntry>,
+    ) -> bool {
+        let (known_vars, known_fns) = self.build_known_asl_symbols(&[]);
+        let mut saw_any_lookup = false;
+        let mut idx = self.pos;
+        while let Some(tok) = self.tokens.get(idx) {
+            if matches!(&tok.kind, TokenKind::Ident(n) if n == dict_var) {
+                if matches!(
+                    self.tokens.get(idx.saturating_add(1)).map(|t| &t.kind),
+                    Some(TokenKind::LBracket)
+                ) && let Some(TokenKind::StrLit(key)) =
+                    self.tokens.get(idx.saturating_add(2)).map(|t| &t.kind)
+                    && matches!(
+                        self.tokens.get(idx.saturating_add(3)).map(|t| &t.kind),
+                        Some(TokenKind::RBracket)
+                    )
+                {
+                    saw_any_lookup = true;
+                    let Some(entry) = entries.get(key) else {
+                        return false;
+                    };
+                    if !self.fb_names.contains(&entry.class_name) {
+                        return false;
+                    }
+                    if self.fb_has_init.contains(&entry.class_name)
+                        && !entry
+                            .args
+                            .iter()
+                            .all(|a| expr_uses_only_known(&a.value, &known_vars, &known_fns))
+                    {
+                        return false;
+                    }
+                    idx = idx.saturating_add(4);
+                    continue;
+                }
+                // Used in a non-subscript dynamic context (e.g. passed to a function)
+                return false;
+            }
+            idx = idx.saturating_add(1);
+        }
+        saw_any_lookup
+            || entries
+                .values()
+                .all(|e| self.fb_names.contains(&e.class_name))
     }
 
     fn parse_hardware_binding(&mut self, label: String, label_span: Span, line: u32) {
@@ -2471,12 +3589,14 @@ impl<'a> MpyParser<'a> {
     fn reconcile_loop_vars_and_code_types(&mut self) {
         let int_ty = TypeRef::scalar(self.ctx.c_int_asl_type());
 
-        // 1. Collect global variables assigned from `ANALOG_TO_CODE(_, codec_id)` & mutated globals
+        // 1. Collect global variables assigned from `ANALOG_TO_CODE(_, codec_id)`, `MILLIS`/`MICROS`/`TIME_DIFF`, & mutated globals
         let mut assigned_code_globals: BTreeMap<String, String> = BTreeMap::new();
+        let mut assigned_udint_globals: BTreeSet<String> = BTreeSet::new();
         let mut mutated_globals: BTreeSet<String> = BTreeSet::new();
         for pou in &self.pous {
             if let PouBody::Statements(stmts) = &pou.body {
                 collect_code_assigned_vars(stmts, &mut assigned_code_globals);
+                collect_udint_assigned_vars(stmts, &mut assigned_udint_globals);
                 collect_assigned_var_names(stmts, &mut mutated_globals);
             }
         }
@@ -2489,6 +3609,11 @@ impl<'a> MpyParser<'a> {
                     .or_else(|| assigned_code_globals.get(&decl.name).cloned())
             {
                 decl.ty = TypeRef::scalar(ScalarType::Code { codec_id });
+            } else if decl.ty == int_ty
+                && (decl.initial.as_ref().is_some_and(is_udint_time_expr)
+                    || assigned_udint_globals.contains(&decl.name))
+            {
+                decl.ty = TypeRef::scalar(ScalarType::Udint);
             }
             // Promote unmutated ALL_CAPS pure-literal constants (e.g. `MIN_LEVEL = 20`) to Const
             if decl.scope == StorageScope::Var
@@ -2507,9 +3632,11 @@ impl<'a> MpyParser<'a> {
         let mut next_id = self.next_id;
         for pou in &mut self.pous {
             let mut local_code_vars: BTreeMap<String, String> = BTreeMap::new();
+            let mut local_udint_vars: BTreeSet<String> = BTreeSet::new();
             let mut loop_counters: Vec<(String, Span)> = Vec::new();
             if let PouBody::Statements(stmts) = &pou.body {
                 collect_code_assigned_vars(stmts, &mut local_code_vars);
+                collect_udint_assigned_vars(stmts, &mut local_udint_vars);
                 collect_for_counters(stmts, &mut loop_counters);
             }
             for local in &mut pou.locals {
@@ -2521,6 +3648,11 @@ impl<'a> MpyParser<'a> {
                         .or_else(|| local_code_vars.get(&local.name).cloned())
                 {
                     local.ty = TypeRef::scalar(ScalarType::Code { codec_id });
+                } else if local.ty == int_ty
+                    && (local.initial.as_ref().is_some_and(is_udint_time_expr)
+                        || local_udint_vars.contains(&local.name))
+                {
+                    local.ty = TypeRef::scalar(ScalarType::Udint);
                 }
             }
             let mut declared: BTreeSet<String> = pou
@@ -2580,13 +3712,26 @@ impl<'a> MpyParser<'a> {
                 let (name, _) = self.expect_ident("local variable");
                 let _ = self.bump(); // `:`
                 let (ty, is_const) = self.parse_type_annotation_with_final();
-                let (resolved_ty, initial) = if self.eat(&TokenKind::Assign) {
+                let (resolved_ty, mut initial) = if self.eat(&TokenKind::Assign) {
                     self.parse_decl_initializer(ty)
                 } else {
                     (ty, None)
                 };
                 let end_span = self.peek().span;
                 let _ = self.eat(&TokenKind::Newline);
+                let mut ctor_init_args: Option<(Vec<CallArg>, Span)> = None;
+                if let Some(Expr {
+                    kind: ExprKind::Call { callee, args },
+                    span: call_sp,
+                }) = &initial
+                    && self.fb_names.contains(callee)
+                    && !args.is_empty()
+                {
+                    if self.fb_has_init.contains(callee) {
+                        ctor_init_args = Some((args.clone(), *call_sp));
+                    }
+                    initial = None;
+                }
                 let id = self.fresh_id();
                 self.attach_leading_comments(
                     start_tok.span.start,
@@ -2598,7 +3743,7 @@ impl<'a> MpyParser<'a> {
                 );
                 locals.push(DataDecl {
                     id,
-                    name,
+                    name: name.clone(),
                     scope: if is_const {
                         StorageScope::Const
                     } else {
@@ -2608,14 +3753,125 @@ impl<'a> MpyParser<'a> {
                     initial,
                     span: start_tok.span.merge(end_span),
                 });
+                if let Some((args, call_sp)) = ctor_init_args {
+                    let st_id = self.fresh_id();
+                    stmts.push(Stmt::new(
+                        st_id,
+                        StmtKind::MethodCall {
+                            receiver: LValue::Var {
+                                name,
+                                span: start_tok.span,
+                            },
+                            method: "init".to_owned(),
+                            args,
+                        },
+                        start_tok.span.merge(call_sp),
+                    ));
+                }
                 continue;
             }
-            if let Some(stmt) = self.parse_stmt() {
-                stmts.push(stmt);
-            }
+            self.parse_stmt_into(&mut stmts);
         }
         let end_span = self.expect(&TokenKind::Dedent, "dedent");
         (locals, stmts, end_span)
+    }
+
+    fn parse_stmt_into(&mut self, out: &mut Vec<Stmt>) {
+        // Tuple assignment inside a block: `a, b = e1, e2` or `self.a, self.b = x, y`
+        if self.try_parse_tuple_assign_stmts(out) {
+            return;
+        }
+        if let Some(stmt) = self.parse_stmt() {
+            out.push(stmt);
+        }
+    }
+
+    fn try_parse_tuple_assign_stmts(&mut self, out: &mut Vec<Stmt>) -> bool {
+        if !matches!(self.peek().kind, TokenKind::Ident(_)) {
+            return false;
+        }
+        let saved_pos = self.pos;
+        let saved_diag_len = self.diagnostics.len();
+        let saved_id = self.next_id;
+        let saved_comments_len = self.comments.len();
+        let saved_next_comment = self.next_comment;
+        let start_tok = self.peek().clone();
+        let line = start_tok.line;
+
+        let first = self.parse_expr();
+        if !matches!(self.peek().kind, TokenKind::Comma) {
+            self.pos = saved_pos;
+            self.diagnostics.truncate(saved_diag_len);
+            self.next_id = saved_id;
+            self.comments.truncate(saved_comments_len);
+            self.next_comment = saved_next_comment;
+            return false;
+        }
+        let mut lhs_exprs = vec![first];
+        while self.eat(&TokenKind::Comma) {
+            if matches!(self.peek().kind, TokenKind::Assign) {
+                break;
+            }
+            lhs_exprs.push(self.parse_expr());
+        }
+        if !self.eat(&TokenKind::Assign) {
+            self.pos = saved_pos;
+            self.diagnostics.truncate(saved_diag_len);
+            self.next_id = saved_id;
+            self.comments.truncate(saved_comments_len);
+            self.next_comment = saved_next_comment;
+            return false;
+        }
+        let mut rhs_exprs = Vec::new();
+        while !self.is_eof() && !matches!(self.peek().kind, TokenKind::Newline | TokenKind::Dedent)
+        {
+            rhs_exprs.push(self.parse_expr());
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        let targets: Option<Vec<LValue>> = lhs_exprs.iter().map(expr_to_lvalue).collect();
+        let at_eol = matches!(
+            self.peek().kind,
+            TokenKind::Newline | TokenKind::Dedent | TokenKind::Eof
+        );
+        if self.diagnostics.len() == saved_diag_len
+            && at_eol
+            && let Some(lvs) = targets
+            && lvs.len() == rhs_exprs.len()
+            && lvs.len() >= 2
+        {
+            let _ = self.eat(&TokenKind::Newline);
+            let last_idx = lvs.len().saturating_sub(1);
+            for (idx, (lv, rhs)) in lvs.into_iter().zip(rhs_exprs).enumerate() {
+                let sp = start_tok.span.merge(rhs.span);
+                let id = self.fresh_id();
+                if idx == 0 {
+                    self.attach_leading_comments(
+                        start_tok.span.start,
+                        CommentAnchor::Node { id: id.clone() },
+                    );
+                }
+                if idx == last_idx {
+                    self.attach_trailing_comment(line, CommentAnchor::Node { id: id.clone() });
+                }
+                out.push(Stmt::new(
+                    id,
+                    StmtKind::Assign {
+                        target: lv,
+                        value: rhs,
+                    },
+                    sp,
+                ));
+            }
+            return true;
+        }
+        self.pos = saved_pos;
+        self.diagnostics.truncate(saved_diag_len);
+        self.next_id = saved_id;
+        self.comments.truncate(saved_comments_len);
+        self.next_comment = saved_next_comment;
+        false
     }
 
     fn parse_stmt(&mut self) -> Option<Stmt> {
@@ -2623,6 +3879,26 @@ impl<'a> MpyParser<'a> {
         let line = start_tok.line;
         if matches!(start_tok.kind, TokenKind::KwPass) {
             let _ = self.bump();
+            let _ = self.eat(&TokenKind::Newline);
+            None
+        } else if self.in_method_owner.is_some()
+            && matches!(&start_tok.kind, TokenKind::Ident(kw) if kw == "raise")
+            && matches!(&self.peek_n(1).kind, TokenKind::Ident(exc) if exc == "NotImplementedError")
+        {
+            // Abstract stub method body inside a base FB (`raise NotImplementedError(...)`)
+            let _ = self.bump(); // `raise`
+            let _ = self.bump(); // `NotImplementedError`
+            if self.eat(&TokenKind::LParen) {
+                let mut depth = 1usize;
+                while !self.is_eof() && depth > 0 {
+                    let t = self.bump();
+                    if matches!(t.kind, TokenKind::LParen) {
+                        depth = depth.saturating_add(1);
+                    } else if matches!(t.kind, TokenKind::RParen) {
+                        depth = depth.saturating_sub(1);
+                    }
+                }
+            }
             let _ = self.eat(&TokenKind::Newline);
             None
         } else if matches!(start_tok.kind, TokenKind::KwGlobal) {
@@ -3148,6 +4424,39 @@ impl<'a> MpyParser<'a> {
                     span,
                 ))
             }
+            (HardwareKind::DigitalOut | HardwareKind::DigitalBidirectional, "toggle")
+                if args.is_empty() =>
+            {
+                let read_pin = Expr::new(
+                    ExprKind::Call {
+                        callee: "DIGITAL_READ".to_owned(),
+                        args: vec![pin_arg.clone()],
+                    },
+                    span,
+                );
+                let inverted = Expr::new(
+                    ExprKind::Unary {
+                        op: UnaryOp::Not,
+                        operand: Box::new(read_pin),
+                    },
+                    span,
+                );
+                Some(Stmt::new(
+                    id,
+                    StmtKind::Call {
+                        callee: "DIGITAL_WRITE".to_owned(),
+                        args: vec![
+                            pin_arg,
+                            CallArg {
+                                name: None,
+                                value: inverted,
+                                span,
+                            },
+                        ],
+                    },
+                    span,
+                ))
+            }
             (HardwareKind::DigitalOut | HardwareKind::DigitalBidirectional, "value")
                 if args.len() == 1 =>
             {
@@ -3331,13 +4640,41 @@ impl<'a> MpyParser<'a> {
                     lhs = self.lower_method_call_expr(lhs, field, args, sp);
                 } else {
                     let sp = lhs.span.merge(fspan);
-                    lhs = Expr::new(
-                        ExprKind::Field {
-                            base: Box::new(lhs),
-                            field,
-                        },
-                        sp,
-                    );
+                    // Rewrite `super().field` -> `SUPER.field` inside methods
+                    if self.in_method_owner.is_some()
+                        && matches!(&lhs.kind, ExprKind::Call { callee, args } if callee == "super" && args.is_empty())
+                    {
+                        lhs = Expr::new(
+                            ExprKind::Field {
+                                base: Box::new(Expr::new(
+                                    ExprKind::Ident("SUPER".to_owned()),
+                                    lhs.span,
+                                )),
+                                field,
+                            },
+                            sp,
+                        );
+                    } else if let ExprKind::Ident(ref cls) = lhs.kind
+                        && self.fb_names.contains(cls)
+                        && let Some(const_expr) = self.lookup_fb_const_init(cls, &field)
+                    {
+                        // Resolve class-level constant access (`Valve.BASE_OFFSET` -> `7`)
+                        lhs = Expr::new(const_expr.kind, sp);
+                    } else if let ExprKind::Ident(ref alias) = lhs.kind
+                        && let Some(target_mod) = self.module_aliases.get(alias)
+                        && !matches!(target_mod.as_str(), "time" | "math" | "machine")
+                    {
+                        // Resolve module-qualified symbol access (`c.MIN_LEVEL`, `config.LOOP_MS`)
+                        lhs = Expr::new(ExprKind::Ident(field), sp);
+                    } else {
+                        lhs = Expr::new(
+                            ExprKind::Field {
+                                base: Box::new(lhs),
+                                field,
+                            },
+                            sp,
+                        );
+                    }
                 }
                 last_was_cmp = false;
                 continue;
@@ -3422,6 +4759,8 @@ impl<'a> MpyParser<'a> {
             let _ = self.bump();
             let mapped = if name == "self" && self.in_method_owner.is_some() {
                 "THIS".to_owned()
+            } else if let Some(orig) = self.symbol_aliases.get(&name) {
+                orig.clone()
             } else {
                 name
             };
@@ -3612,12 +4951,30 @@ impl<'a> MpyParser<'a> {
             );
         };
         match callee.as_str() {
+            "const" if args.len() == 1 => {
+                if let Some(first) = args.into_iter().next() {
+                    Expr::new(first.value.kind, span)
+                } else {
+                    Expr::new(ExprKind::Literal(Literal::Int(0)), span)
+                }
+            }
             "print" => {
                 self.imports.insert("std.mpy.*".to_owned());
                 Expr::new(
                     ExprKind::Call {
                         callee: "Serial.println".to_owned(),
                         args,
+                    },
+                    span,
+                )
+            }
+            "sleep" if args.len() == 1 => {
+                self.imports.insert("std.mpy.*".to_owned());
+                let ms_arg = scale_seconds_arg_to_ms(args, span);
+                Expr::new(
+                    ExprKind::Call {
+                        callee: "WAIT_TIME".to_owned(),
+                        args: vec![ms_arg],
                     },
                     span,
                 )
@@ -3637,6 +4994,36 @@ impl<'a> MpyParser<'a> {
                 Expr::new(
                     ExprKind::Call {
                         callee: "WAIT_TIME_US".to_owned(),
+                        args,
+                    },
+                    span,
+                )
+            }
+            "ticks_ms" if args.is_empty() => {
+                self.imports.insert("std.mpy.*".to_owned());
+                Expr::new(
+                    ExprKind::Call {
+                        callee: "MILLIS".to_owned(),
+                        args,
+                    },
+                    span,
+                )
+            }
+            "ticks_us" if args.is_empty() => {
+                self.imports.insert("std.mpy.*".to_owned());
+                Expr::new(
+                    ExprKind::Call {
+                        callee: "MICROS".to_owned(),
+                        args,
+                    },
+                    span,
+                )
+            }
+            "ticks_diff" if args.len() == 2 => {
+                self.imports.insert("std.mpy.*".to_owned());
+                Expr::new(
+                    ExprKind::Call {
+                        callee: "TIME_DIFF".to_owned(),
                         args,
                     },
                     span,
@@ -3702,11 +5089,78 @@ impl<'a> MpyParser<'a> {
         args: Vec<CallArg>,
         span: Span,
     ) -> Expr {
-        // `time.*` and MicroPython `utime.*` calls
-        if let ExprKind::Ident(ref rname) = receiver.kind
-            && matches!(rname.as_str(), "time" | "utime")
+        // `super().method(args)` inside an FB method -> `SUPER.method(args)` (`__init__` -> `init`)
+        if self.in_method_owner.is_some()
+            && matches!(&receiver.kind, ExprKind::Call { callee, args: sargs } if callee == "super" && sargs.is_empty())
         {
+            let mapped = if method == "__init__" {
+                "init".to_owned()
+            } else {
+                method
+            };
+            return Expr::new(
+                ExprKind::MethodCall {
+                    receiver: Box::new(Expr::new(
+                        ExprKind::Ident("SUPER".to_owned()),
+                        receiver.span,
+                    )),
+                    method: mapped,
+                    args,
+                },
+                span,
+            );
+        }
+
+        // Explicit base-class dispatch `BaseClass.method(self, args...)` -> `SUPER.method(args...)`
+        if self.in_method_owner.is_some()
+            && let ExprKind::Ident(ref cls) = receiver.kind
+            && self.fb_names.contains(cls)
+            && args
+                .first()
+                .is_some_and(|a| matches!(&a.value.kind, ExprKind::Ident(n) if n == "THIS"))
+        {
+            let mapped = if method == "__init__" {
+                "init".to_owned()
+            } else {
+                method
+            };
+            let rest: Vec<CallArg> = args.into_iter().skip(1).collect();
+            return Expr::new(
+                ExprKind::MethodCall {
+                    receiver: Box::new(Expr::new(
+                        ExprKind::Ident("SUPER".to_owned()),
+                        receiver.span,
+                    )),
+                    method: mapped,
+                    args: rest,
+                },
+                span,
+            );
+        }
+
+        // Resolve module aliases (`import utime`, `import time as t`, `import math as m`, `import board`)
+        let resolved_mod = if let ExprKind::Ident(ref rname) = receiver.kind {
+            self.module_aliases
+                .get(rname)
+                .map(String::as_str)
+                .or(Some(rname.as_str()))
+        } else {
+            None
+        };
+
+        // `time.*` and MicroPython `utime.*` calls
+        if matches!(resolved_mod, Some("time" | "utime")) {
             self.imports.insert("std.mpy.*".to_owned());
+            if method == "sleep" && args.len() == 1 {
+                let ms_arg = scale_seconds_arg_to_ms(args, span);
+                return Expr::new(
+                    ExprKind::Call {
+                        callee: "WAIT_TIME".to_owned(),
+                        args: vec![ms_arg],
+                    },
+                    span,
+                );
+            }
             let mapped = match method.as_str() {
                 "sleep_ms" => Some("WAIT_TIME"),
                 "sleep_us" => Some("WAIT_TIME_US"),
@@ -3727,9 +5181,7 @@ impl<'a> MpyParser<'a> {
         }
 
         // `math.*` calls
-        if let ExprKind::Ident(ref rname) = receiver.kind
-            && rname == "math"
-        {
+        if matches!(resolved_mod, Some("math")) {
             let mapped = match method.as_str() {
                 "sin" => Some("SIN"),
                 "cos" => Some("COS"),
@@ -3751,6 +5203,14 @@ impl<'a> MpyParser<'a> {
                     span,
                 );
             }
+        }
+
+        // Local project module function calls (`mod_alias.helper(x)`)
+        if let ExprKind::Ident(ref rname) = receiver.kind
+            && let Some(target_mod) = self.module_aliases.get(rname)
+            && !matches!(target_mod.as_str(), "time" | "math" | "machine")
+        {
+            return self.lower_call_expr(Expr::new(ExprKind::Ident(method), span), args, span);
         }
 
         // Hardware Pin/ADC read calls (`btn.value()`, `pot.read_u16()`, `pot.read()`)
@@ -3940,7 +5400,7 @@ impl<'a> MpyParser<'a> {
             let end = self.peek().span;
             let elem_ty = elems.first().map_or_else(
                 || TypeRef::scalar(self.ctx.c_int_asl_type()),
-                |e| self.infer_expr_type(e),
+                |e| self.infer_expr_type(e, &[]),
             );
             return (
                 TypeRef::Array {
@@ -3953,7 +5413,7 @@ impl<'a> MpyParser<'a> {
         }
         let expr = self.parse_expr();
         let sp = expr.span;
-        let ty = self.infer_expr_type(&expr);
+        let ty = self.infer_expr_type(&expr, &[]);
         if self.is_zero_arg_type_ctor(&expr) {
             (ty, None, sp)
         } else {
@@ -4022,7 +5482,39 @@ impl<'a> MpyParser<'a> {
         elems
     }
 
-    fn infer_expr_type(&self, expr: &Expr) -> TypeRef {
+    fn lookup_method_return_type(&self, owner: &str, method: &str) -> Option<TypeRef> {
+        let mut visited = BTreeSet::new();
+        let mut cur = Some(owner.to_owned());
+        while let Some(name) = cur {
+            if !visited.insert(name.clone()) {
+                break;
+            }
+            if let Some(ty) = self.method_returns.get(&(name.clone(), method.to_owned())) {
+                return Some(ty.clone());
+            }
+            cur = self.fb_extends.get(&name).cloned();
+        }
+        None
+    }
+
+    fn lookup_field_type(&self, owner: &str, field: &str) -> Option<TypeRef> {
+        let mut visited = BTreeSet::new();
+        let mut cur = Some(owner.to_owned());
+        while let Some(name) = cur {
+            if !visited.insert(name.clone()) {
+                break;
+            }
+            if let Some(fields) = self.fb_fields.get(&name)
+                && let Some(ty) = fields.get(field)
+            {
+                return Some(ty.clone());
+            }
+            cur = self.fb_extends.get(&name).cloned();
+        }
+        None
+    }
+
+    fn infer_expr_type(&self, expr: &Expr, locals: &[DataDecl]) -> TypeRef {
         match &expr.kind {
             ExprKind::Literal(Literal::Bool(_)) => TypeRef::scalar(ScalarType::Bool),
             ExprKind::Literal(Literal::Int(_)) => TypeRef::scalar(self.ctx.c_int_asl_type()),
@@ -4030,22 +5522,145 @@ impl<'a> MpyParser<'a> {
             ExprKind::Literal(Literal::String(_)) => {
                 TypeRef::scalar(ScalarType::String { max_len: 128 })
             }
-            ExprKind::Call { callee, .. } if self.fb_names.contains(callee) => TypeRef::Fb {
-                fb_kind: FbKind::User {
-                    fb_name: callee.clone(),
-                },
+            ExprKind::Ident(name) => {
+                if name == "THIS"
+                    && let Some(ref owner) = self.in_method_owner
+                {
+                    return TypeRef::Fb {
+                        fb_kind: FbKind::User {
+                            fb_name: owner.clone(),
+                        },
+                    };
+                }
+                if name == "SUPER"
+                    && let Some(ref owner) = self.in_method_owner
+                    && let Some(base) = self.fb_extends.get(owner)
+                {
+                    return TypeRef::Fb {
+                        fb_kind: FbKind::User {
+                            fb_name: base.clone(),
+                        },
+                    };
+                }
+                if let Some(l) = locals.iter().find(|l| l.name == *name) {
+                    return l.ty.clone();
+                }
+                if let Some(d) = self.data.iter().find(|d| d.name == *name) {
+                    return d.ty.clone();
+                }
+                TypeRef::scalar(self.ctx.c_int_asl_type())
+            }
+            ExprKind::Field { base, field } => {
+                let base_ty = self.infer_expr_type(base, locals);
+                let owner_name = match &base_ty {
+                    TypeRef::Fb {
+                        fb_kind: FbKind::User { fb_name },
+                    } => Some(fb_name.as_str()),
+                    TypeRef::Named { name } => Some(name.as_str()),
+                    TypeRef::Void
+                    | TypeRef::Scalar { .. }
+                    | TypeRef::Array { .. }
+                    | TypeRef::Fb { .. } => None,
+                };
+                if let Some(owner) = owner_name
+                    && let Some(fty) = self.lookup_field_type(owner, field)
+                {
+                    return fty;
+                }
+                TypeRef::scalar(self.ctx.c_int_asl_type())
+            }
+            ExprKind::Unary {
+                op: UnaryOp::Not, ..
+            } => TypeRef::scalar(ScalarType::Bool),
+            ExprKind::Unary { operand, .. } => self.infer_expr_type(operand, locals),
+            ExprKind::Binary { op, left, right } => match op {
+                BinaryOp::Eq
+                | BinaryOp::Ne
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge
+                | BinaryOp::And
+                | BinaryOp::Or
+                | BinaryOp::Xor => TypeRef::scalar(ScalarType::Bool),
+                BinaryOp::Add
+                | BinaryOp::Sub
+                | BinaryOp::Mul
+                | BinaryOp::Div
+                | BinaryOp::Mod
+                | BinaryOp::BitAnd
+                | BinaryOp::BitOr
+                | BinaryOp::BitXor
+                | BinaryOp::Shl
+                | BinaryOp::Shr => {
+                    let lt = self.infer_expr_type(left, locals);
+                    if matches!(
+                        lt,
+                        TypeRef::Scalar {
+                            ty: ScalarType::Real | ScalarType::Lreal
+                        }
+                    ) {
+                        lt
+                    } else {
+                        self.infer_expr_type(right, locals)
+                    }
+                }
             },
-            ExprKind::Call { callee, .. } if self.struct_names.contains(callee) => TypeRef::Named {
-                name: callee.clone(),
-            },
+            ExprKind::Call { callee, args } => {
+                if matches!(callee.as_str(), "MILLIS" | "MICROS" | "TIME_DIFF") {
+                    return TypeRef::scalar(ScalarType::Udint);
+                }
+                if callee == "DIGITAL_READ" {
+                    return TypeRef::scalar(ScalarType::Bool);
+                }
+                if callee == "SEL"
+                    && let Some(branch) = args.get(2).or_else(|| args.get(1))
+                {
+                    return self.infer_expr_type(&branch.value, locals);
+                }
+                if matches!(
+                    callee.as_str(),
+                    "SIN" | "COS" | "TAN" | "SQRT" | "EXP" | "LN" | "DINT_TO_REAL"
+                ) {
+                    return TypeRef::scalar(ScalarType::Real);
+                }
+                if self.fb_names.contains(callee) {
+                    return TypeRef::Fb {
+                        fb_kind: FbKind::User {
+                            fb_name: callee.clone(),
+                        },
+                    };
+                }
+                if self.struct_names.contains(callee) {
+                    return TypeRef::Named {
+                        name: callee.clone(),
+                    };
+                }
+                TypeRef::scalar(self.ctx.c_int_asl_type())
+            }
+            ExprKind::MethodCall {
+                receiver, method, ..
+            } => {
+                let recv_ty = self.infer_expr_type(receiver, locals);
+                let owner_name = match &recv_ty {
+                    TypeRef::Fb {
+                        fb_kind: FbKind::User { fb_name },
+                    } => Some(fb_name.as_str()),
+                    TypeRef::Named { name } => Some(name.as_str()),
+                    TypeRef::Void
+                    | TypeRef::Scalar { .. }
+                    | TypeRef::Array { .. }
+                    | TypeRef::Fb { .. } => None,
+                };
+                if let Some(owner) = owner_name
+                    && let Some(ret) = self.lookup_method_return_type(owner, method)
+                {
+                    return ret;
+                }
+                TypeRef::scalar(self.ctx.c_int_asl_type())
+            }
             ExprKind::Literal(Literal::TimeUs(_))
-            | ExprKind::Ident(_)
             | ExprKind::Index { .. }
-            | ExprKind::Field { .. }
-            | ExprKind::Call { .. }
-            | ExprKind::MethodCall { .. }
-            | ExprKind::Unary { .. }
-            | ExprKind::Binary { .. }
             | ExprKind::Foreign { .. } => TypeRef::scalar(self.ctx.c_int_asl_type()),
         }
     }
@@ -4184,7 +5799,40 @@ fn eval_const_int(expr: &Expr) -> Option<i128> {
         ExprKind::Unary {
             op: UnaryOp::Neg,
             operand,
-        } => eval_const_int(operand).map(|v| -v),
+        } => eval_const_int(operand).and_then(|v| v.checked_neg()),
+        ExprKind::Unary {
+            op: UnaryOp::Pos,
+            operand,
+        } => eval_const_int(operand),
+        ExprKind::Unary {
+            op: UnaryOp::BitNot,
+            operand,
+        } => eval_const_int(operand).map(|v| !v),
+        ExprKind::Binary { op, left, right } => {
+            let l = eval_const_int(left)?;
+            let r = eval_const_int(right)?;
+            match op {
+                BinaryOp::Add => l.checked_add(r),
+                BinaryOp::Sub => l.checked_sub(r),
+                BinaryOp::Mul => l.checked_mul(r),
+                BinaryOp::Div => l.checked_div(r),
+                BinaryOp::Mod => l.checked_rem(r),
+                BinaryOp::BitAnd => Some(l & r),
+                BinaryOp::BitOr => Some(l | r),
+                BinaryOp::BitXor => Some(l ^ r),
+                BinaryOp::Shl => u32::try_from(r).ok().and_then(|s| l.checked_shl(s)),
+                BinaryOp::Shr => u32::try_from(r).ok().and_then(|s| l.checked_shr(s)),
+                BinaryOp::Eq
+                | BinaryOp::Ne
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge
+                | BinaryOp::And
+                | BinaryOp::Xor
+                | BinaryOp::Or => None,
+            }
+        }
         ExprKind::Literal(
             Literal::Bool(_) | Literal::Float(_) | Literal::TimeUs(_) | Literal::String(_),
         )
@@ -4194,11 +5842,276 @@ fn eval_const_int(expr: &Expr) -> Option<i128> {
         | ExprKind::Call { .. }
         | ExprKind::MethodCall { .. }
         | ExprKind::Unary {
-            op: UnaryOp::Pos | UnaryOp::Not | UnaryOp::BitNot,
-            ..
+            op: UnaryOp::Not, ..
         }
-        | ExprKind::Binary { .. }
         | ExprKind::Foreign { .. } => None,
+    }
+}
+
+fn extract_const_default_literal(expr: &Expr) -> Option<Literal> {
+    match &expr.kind {
+        ExprKind::Literal(lit) => match lit {
+            Literal::Bool(_) | Literal::Int(_) | Literal::Float(_) | Literal::String(_) => {
+                Some(lit.clone())
+            }
+            Literal::TimeUs(_) => None,
+        },
+        ExprKind::Unary {
+            op: UnaryOp::Neg,
+            operand,
+        } => match &operand.kind {
+            ExprKind::Literal(Literal::Int(n)) => n.checked_neg().map(Literal::Int),
+            ExprKind::Literal(Literal::Float(f)) => Some(Literal::Float(-f)),
+            ExprKind::Literal(_)
+            | ExprKind::Ident(_)
+            | ExprKind::Index { .. }
+            | ExprKind::Field { .. }
+            | ExprKind::Call { .. }
+            | ExprKind::MethodCall { .. }
+            | ExprKind::Unary { .. }
+            | ExprKind::Binary { .. }
+            | ExprKind::Foreign { .. } => eval_const_int(expr).map(Literal::Int),
+        },
+        ExprKind::Unary { .. } | ExprKind::Binary { .. } => eval_const_int(expr).map(Literal::Int),
+        ExprKind::Ident(_)
+        | ExprKind::Index { .. }
+        | ExprKind::Field { .. }
+        | ExprKind::Call { .. }
+        | ExprKind::MethodCall { .. }
+        | ExprKind::Foreign { .. } => None,
+    }
+}
+
+fn type_from_literal(lit: &Literal, default_int: ScalarType) -> TypeRef {
+    match lit {
+        Literal::Bool(_) => TypeRef::scalar(ScalarType::Bool),
+        Literal::Int(_) => TypeRef::scalar(default_int),
+        Literal::Float(_) => TypeRef::scalar(ScalarType::Real),
+        Literal::String(_) => TypeRef::scalar(ScalarType::String { max_len: 128 }),
+        Literal::TimeUs(_) => TypeRef::scalar(ScalarType::Time),
+    }
+}
+
+fn default_literal_expr_for_type(ty: &TypeRef, span: Span) -> Option<Expr> {
+    match ty {
+        TypeRef::Scalar {
+            ty: ScalarType::Bool,
+        } => Some(Expr::new(ExprKind::Literal(Literal::Bool(false)), span)),
+        TypeRef::Scalar {
+            ty: ScalarType::Real | ScalarType::Lreal,
+        } => Some(Expr::new(ExprKind::Literal(Literal::Float(0.0)), span)),
+        TypeRef::Scalar {
+            ty: ScalarType::String { .. },
+        } => Some(Expr::new(
+            ExprKind::Literal(Literal::String(String::new())),
+            span,
+        )),
+        TypeRef::Scalar {
+            ty:
+                ScalarType::Sint
+                | ScalarType::Int
+                | ScalarType::Dint
+                | ScalarType::Lint
+                | ScalarType::Usint
+                | ScalarType::Uint
+                | ScalarType::Udint
+                | ScalarType::Ulint
+                | ScalarType::Byte
+                | ScalarType::Word
+                | ScalarType::Dword
+                | ScalarType::Lword
+                | ScalarType::Time
+                | ScalarType::Analog
+                | ScalarType::Duty
+                | ScalarType::Code { .. },
+        } => Some(Expr::new(ExprKind::Literal(Literal::Int(0)), span)),
+        TypeRef::Void | TypeRef::Array { .. } | TypeRef::Named { .. } | TypeRef::Fb { .. } => None,
+    }
+}
+
+fn infer_param_type_from_name(name: &str) -> Option<TypeRef> {
+    if matches!(
+        name,
+        "opened" | "active" | "enabled" | "state" | "on" | "flag" | "valve_open" | "backlight"
+    ) || name.starts_with("is_")
+        || name.starts_with("has_")
+    {
+        Some(TypeRef::scalar(ScalarType::Bool))
+    } else if matches!(
+        name,
+        "text" | "msg" | "message" | "label" | "name" | "title"
+    ) {
+        Some(TypeRef::scalar(ScalarType::String { max_len: 128 }))
+    } else {
+        None
+    }
+}
+
+fn collect_field_assigned_param_types(
+    stmts: &[Stmt],
+    field_types: &BTreeMap<String, TypeRef>,
+    out: &mut BTreeMap<String, TypeRef>,
+) {
+    for stmt in stmts {
+        match &stmt.kind {
+            StmtKind::Assign {
+                target: LValue::Field { base, field, .. },
+                value:
+                    Expr {
+                        kind: ExprKind::Ident(pname),
+                        ..
+                    },
+            } if matches!(base.as_ref(), LValue::Var { name, .. } if name == "THIS") => {
+                if let Some(fty) = field_types.get(field) {
+                    out.entry(pname.clone()).or_insert_with(|| fty.clone());
+                }
+            }
+            StmtKind::If {
+                then_body,
+                elif_arms,
+                else_body,
+                ..
+            } => {
+                collect_field_assigned_param_types(then_body, field_types, out);
+                for arm in elif_arms {
+                    collect_field_assigned_param_types(&arm.body, field_types, out);
+                }
+                collect_field_assigned_param_types(else_body, field_types, out);
+            }
+            StmtKind::While { body, .. } | StmtKind::For { body, .. } => {
+                collect_field_assigned_param_types(body, field_types, out);
+            }
+            StmtKind::Switch { cases, default, .. } => {
+                for c in cases {
+                    collect_field_assigned_param_types(&c.body, field_types, out);
+                }
+                if let Some(d) = default {
+                    collect_field_assigned_param_types(d, field_types, out);
+                }
+            }
+            StmtKind::Assign { .. }
+            | StmtKind::Call { .. }
+            | StmtKind::MethodCall { .. }
+            | StmtKind::FbInvoke { .. }
+            | StmtKind::Break
+            | StmtKind::Continue
+            | StmtKind::Return { .. }
+            | StmtKind::Wait { .. }
+            | StmtKind::Foreign { .. } => {}
+        }
+    }
+}
+
+/// Scans a MicroPython module source for static wiring factory functions of the form
+/// `def <fn>(): return { "<key>": <Class>(<args...>), ... }` (such as `board.build()`),
+/// resolving local module aliases (`import config as c` -> `c.PIN` => `PIN`) using the
+/// same expression parser as `MpyParser`.
+pub(crate) fn extract_wiring_factories(
+    mod_name: &str,
+    src: &str,
+    ctx: &BoardContext,
+    local_modules: &BTreeMap<String, String>,
+    external_types: &ExternalMpyTypes,
+    out: &mut BTreeMap<(String, String), BTreeMap<String, WiringEntry>>,
+) {
+    let Ok(lexed) = lex_micropython(src) else {
+        return;
+    };
+    let mut parser = MpyParser::new(
+        src,
+        lexed.tokens,
+        Vec::new(),
+        ctx,
+        local_modules,
+        external_types,
+    );
+    while !parser.is_eof() {
+        parser.skip_newlines();
+        if parser.is_eof() {
+            break;
+        }
+        if matches!(parser.peek().kind, TokenKind::KwImport | TokenKind::KwFrom) {
+            parser.parse_import();
+            continue;
+        }
+        if matches!(parser.peek().kind, TokenKind::KwDef) {
+            let _ = parser.bump(); // `def`
+            let TokenKind::Ident(fn_name) = parser.peek().kind.clone() else {
+                let _ = parser.skip_block_and_get_end_span();
+                continue;
+            };
+            let _ = parser.bump();
+            if !parser.eat(&TokenKind::LParen) || !parser.eat(&TokenKind::RParen) {
+                let _ = parser.skip_block_and_get_end_span();
+                continue;
+            }
+            if parser.eat(&TokenKind::Arrow) {
+                let _ = parser.parse_type_annotation();
+            }
+            if !parser.eat(&TokenKind::Colon) {
+                let _ = parser.skip_block_and_get_end_span();
+                continue;
+            }
+            let _ = parser.eat(&TokenKind::Newline);
+            if !parser.eat(&TokenKind::Indent) {
+                continue;
+            }
+            let mut depth = 1usize;
+            while !parser.is_eof() && depth > 0 {
+                parser.skip_newlines();
+                if matches!(parser.peek().kind, TokenKind::Dedent) {
+                    let _ = parser.bump();
+                    depth = depth.saturating_sub(1);
+                    continue;
+                }
+                if matches!(parser.peek().kind, TokenKind::Indent) {
+                    let _ = parser.bump();
+                    depth = depth.saturating_add(1);
+                    continue;
+                }
+                if depth == 1
+                    && matches!(parser.peek().kind, TokenKind::KwReturn)
+                    && matches!(parser.peek_n(1).kind, TokenKind::LBrace)
+                {
+                    let _ = parser.bump(); // `return`
+                    let _ = parser.bump(); // `{`
+                    let mut entries: BTreeMap<String, WiringEntry> = BTreeMap::new();
+                    let saved_diag = parser.diagnostics.len();
+                    while !parser.is_eof() && !matches!(parser.peek().kind, TokenKind::RBrace) {
+                        parser.skip_newlines();
+                        if matches!(parser.peek().kind, TokenKind::RBrace) {
+                            break;
+                        }
+                        let TokenKind::StrLit(key) = parser.peek().kind.clone() else {
+                            break;
+                        };
+                        let _ = parser.bump();
+                        if !parser.eat(&TokenKind::Colon) {
+                            break;
+                        }
+                        let val_expr = parser.parse_expr();
+                        if let ExprKind::Call { callee, args } = val_expr.kind {
+                            entries.insert(
+                                key,
+                                WiringEntry {
+                                    class_name: callee,
+                                    args,
+                                },
+                            );
+                        }
+                        let _ = parser.eat(&TokenKind::Comma);
+                    }
+                    let _ = parser.eat(&TokenKind::RBrace);
+                    if parser.diagnostics.len() == saved_diag && !entries.is_empty() {
+                        out.insert((mod_name.to_owned(), fn_name.clone()), entries);
+                    }
+                    continue;
+                }
+                let _ = parser.bump();
+            }
+            continue;
+        }
+        let _ = parser.bump();
     }
 }
 
@@ -4383,6 +6296,7 @@ struct InferPouCtx<'a> {
     annotated_params: &'a BTreeSet<String>,
     has_explicit_ret: bool,
     fb_locals: &'a [DataDecl],
+    inherited_fields: &'a BTreeMap<String, TypeRef>,
     locals: &'a [DataDecl],
     body: &'a [Stmt],
 }
@@ -4773,5 +6687,155 @@ fn infer_expr_type_with_env(
         ExprKind::Index { .. } | ExprKind::MethodCall { .. } | ExprKind::Foreign { .. } => {
             TypeRef::scalar(default_int)
         }
+    }
+}
+
+fn scale_seconds_arg_to_ms(args: Vec<CallArg>, span: Span) -> CallArg {
+    let Some(first) = args.into_iter().next() else {
+        return CallArg {
+            name: None,
+            value: Expr::new(ExprKind::Literal(Literal::Int(0)), span),
+            span,
+        };
+    };
+    let val = match first.value.kind {
+        ExprKind::Literal(Literal::Int(sec)) => Expr::new(
+            ExprKind::Literal(Literal::Int(sec.saturating_mul(1000))),
+            first.span,
+        ),
+        ExprKind::Literal(Literal::Float(sec)) => {
+            let ms = (sec * 1000.0).round();
+            let ms_i = format!("{ms:.0}").parse::<i128>().unwrap_or(0);
+            Expr::new(ExprKind::Literal(Literal::Int(ms_i)), first.span)
+        }
+        ExprKind::Literal(_)
+        | ExprKind::Ident(_)
+        | ExprKind::Index { .. }
+        | ExprKind::Field { .. }
+        | ExprKind::Call { .. }
+        | ExprKind::MethodCall { .. }
+        | ExprKind::Unary { .. }
+        | ExprKind::Binary { .. }
+        | ExprKind::Foreign { .. } => Expr::new(
+            ExprKind::Binary {
+                op: BinaryOp::Mul,
+                left: Box::new(first.value),
+                right: Box::new(Expr::new(ExprKind::Literal(Literal::Int(1000)), span)),
+            },
+            span,
+        ),
+    };
+    CallArg {
+        name: None,
+        value: val,
+        span: first.span,
+    }
+}
+
+fn expr_uses_only_known(
+    expr: &Expr,
+    known_vars: &BTreeSet<String>,
+    known_fns: &BTreeSet<String>,
+) -> bool {
+    match &expr.kind {
+        ExprKind::Literal(_) => true,
+        ExprKind::Ident(name) => known_vars.contains(name),
+        ExprKind::Index { base, index } => {
+            expr_uses_only_known(base, known_vars, known_fns)
+                && expr_uses_only_known(index, known_vars, known_fns)
+        }
+        ExprKind::Field { base, .. } => expr_uses_only_known(base, known_vars, known_fns),
+        ExprKind::Call { callee, args } => {
+            known_fns.contains(callee)
+                && args
+                    .iter()
+                    .all(|a| expr_uses_only_known(&a.value, known_vars, known_fns))
+        }
+        ExprKind::MethodCall { receiver, args, .. } => {
+            expr_uses_only_known(receiver, known_vars, known_fns)
+                && args
+                    .iter()
+                    .all(|a| expr_uses_only_known(&a.value, known_vars, known_fns))
+        }
+        ExprKind::Unary { operand, .. } => expr_uses_only_known(operand, known_vars, known_fns),
+        ExprKind::Binary { left, right, .. } => {
+            expr_uses_only_known(left, known_vars, known_fns)
+                && expr_uses_only_known(right, known_vars, known_fns)
+        }
+        ExprKind::Foreign { .. } => false,
+    }
+}
+
+fn is_udint_time_expr(expr: &Expr) -> bool {
+    matches!(
+        &expr.kind,
+        ExprKind::Call { callee, .. }
+            if matches!(callee.as_str(), "MILLIS" | "MICROS" | "TIME_DIFF")
+    )
+}
+
+fn collect_udint_assigned_vars(stmts: &[Stmt], out: &mut BTreeSet<String>) {
+    for stmt in stmts {
+        match &stmt.kind {
+            StmtKind::Assign {
+                target: LValue::Var { name, .. },
+                value,
+            } => {
+                if is_udint_time_expr(value) {
+                    out.insert(name.clone());
+                } else if let ExprKind::Ident(rhs) = &value.kind
+                    && out.contains(rhs)
+                {
+                    out.insert(name.clone());
+                }
+            }
+            StmtKind::If {
+                then_body,
+                elif_arms,
+                else_body,
+                ..
+            } => {
+                collect_udint_assigned_vars(then_body, out);
+                for arm in elif_arms {
+                    collect_udint_assigned_vars(&arm.body, out);
+                }
+                collect_udint_assigned_vars(else_body, out);
+            }
+            StmtKind::While { body, .. } | StmtKind::For { body, .. } => {
+                collect_udint_assigned_vars(body, out);
+            }
+            StmtKind::Switch { cases, default, .. } => {
+                for c in cases {
+                    collect_udint_assigned_vars(&c.body, out);
+                }
+                if let Some(d) = default {
+                    collect_udint_assigned_vars(d, out);
+                }
+            }
+            StmtKind::Assign { .. }
+            | StmtKind::Call { .. }
+            | StmtKind::MethodCall { .. }
+            | StmtKind::FbInvoke { .. }
+            | StmtKind::Return { .. }
+            | StmtKind::Wait { .. }
+            | StmtKind::Break
+            | StmtKind::Continue
+            | StmtKind::Foreign { .. } => {}
+        }
+    }
+}
+
+fn lvalue_uses_only_known(
+    lv: &LValue,
+    known_vars: &BTreeSet<String>,
+    known_fns: &BTreeSet<String>,
+) -> bool {
+    match lv {
+        LValue::Var { name, .. } => known_vars.contains(name),
+        LValue::Index { base, index, .. } => {
+            lvalue_uses_only_known(base, known_vars, known_fns)
+                && expr_uses_only_known(index, known_vars, known_fns)
+        }
+        LValue::Field { base, .. } => lvalue_uses_only_known(base, known_vars, known_fns),
     }
 }

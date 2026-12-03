@@ -450,7 +450,8 @@ fn collect_from_types<'a>(types: &'a [TypeDecl], out: &mut Vec<ForeignSite<'a>>)
             TypeDecl::Struct { .. }
             | TypeDecl::Enum { .. }
             | TypeDecl::Interface { .. }
-            | TypeDecl::Implements { .. } => {}
+            | TypeDecl::Implements { .. }
+            | TypeDecl::Extends { .. } => {}
             TypeDecl::Foreign {
                 id,
                 name: _,

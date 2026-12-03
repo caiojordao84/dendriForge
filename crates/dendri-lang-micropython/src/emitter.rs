@@ -181,7 +181,27 @@ impl<'a> MpyEmitter<'a> {
             self.render_comment_lines(c, "", &mut out);
         }
 
-        // 2. Determine minimal idiomatic imports
+        let mut foreign_texts: Vec<&str> = prog
+            .types
+            .iter()
+            .filter_map(|t| match t {
+                TypeDecl::Foreign { text, .. } => Some(text.as_str()),
+                TypeDecl::Struct { .. }
+                | TypeDecl::Enum { .. }
+                | TypeDecl::Interface { .. }
+                | TypeDecl::Implements { .. }
+                | TypeDecl::Extends { .. } => None,
+            })
+            .collect();
+        for pou in &prog.pous {
+            if let PouBody::Statements(stmts) = &pou.body {
+                collect_foreign_stmt_texts(stmts, &mut foreign_texts);
+            }
+        }
+
+        // 2. Determine minimal idiomatic imports (including machine/time symbols used inside
+        //    same-language Foreign driver blocks so re-emitted MicroPython stays runnable without
+        //    polluting ASL IR with `TypeDecl::Foreign` import lines).
         let mut machine_syms: Vec<&'static str> = Vec::new();
         let has_pin = prog.hardware.iter().any(|h| {
             matches!(
@@ -192,12 +212,18 @@ impl<'a> MpyEmitter<'a> {
                     | HardwareKind::AnalogIn
                     | HardwareKind::PwmOut
             )
-        });
+        }) || foreign_texts.iter().any(|t| contains_ident_token(t, "Pin"));
         let has_adc = prog
             .hardware
             .iter()
-            .any(|h| h.kind == HardwareKind::AnalogIn);
-        let has_pwm = prog.hardware.iter().any(|h| h.kind == HardwareKind::PwmOut);
+            .any(|h| h.kind == HardwareKind::AnalogIn)
+            || foreign_texts.iter().any(|t| contains_ident_token(t, "ADC"));
+        let has_pwm = prog.hardware.iter().any(|h| h.kind == HardwareKind::PwmOut)
+            || foreign_texts.iter().any(|t| contains_ident_token(t, "PWM"));
+        let has_i2c = foreign_texts.iter().any(|t| contains_ident_token(t, "I2C"));
+        let has_pulse = foreign_texts
+            .iter()
+            .any(|t| contains_ident_token(t, "time_pulse_us"));
         if has_pin {
             machine_syms.push("Pin");
         }
@@ -207,6 +233,12 @@ impl<'a> MpyEmitter<'a> {
         if has_pwm {
             machine_syms.push("PWM");
         }
+        if has_i2c {
+            machine_syms.push("I2C");
+        }
+        if has_pulse {
+            machine_syms.push("time_pulse_us");
+        }
         if !machine_syms.is_empty() {
             out.push_str(&format!(
                 "from machine import {}\n",
@@ -214,17 +246,6 @@ impl<'a> MpyEmitter<'a> {
             ));
         }
 
-        let foreign_texts: Vec<&str> = prog
-            .types
-            .iter()
-            .filter_map(|t| match t {
-                TypeDecl::Foreign { text, .. } => Some(text.as_str()),
-                TypeDecl::Struct { .. }
-                | TypeDecl::Enum { .. }
-                | TypeDecl::Interface { .. }
-                | TypeDecl::Implements { .. } => None,
-            })
-            .collect();
         let has_foreign_time_import = foreign_texts.iter().any(|t| {
             let trimmed = t.trim();
             trimmed == "import time"
@@ -232,13 +253,33 @@ impl<'a> MpyEmitter<'a> {
                 || trimmed.starts_with("from time import ")
                 || trimmed.starts_with("from utime import ")
         });
+        let foreign_uses_time = foreign_texts
+            .iter()
+            .any(|t| t.contains("time.") || t.contains("utime."));
+        let foreign_uses_bare_sleep_ms = foreign_texts
+            .iter()
+            .any(|t| contains_ident_token(t, "sleep_ms") && !t.contains(".sleep_ms"));
+        let foreign_uses_bare_sleep_us = foreign_texts
+            .iter()
+            .any(|t| contains_ident_token(t, "sleep_us") && !t.contains(".sleep_us"));
         let needs_time = !has_foreign_time_import
-            && program_uses_any_callee(
-                prog,
-                &["WAIT_TIME", "WAIT_TIME_US", "MILLIS", "MICROS", "TIME_DIFF"],
-            );
+            && (foreign_uses_time
+                || program_uses_any_callee(
+                    prog,
+                    &["WAIT_TIME", "WAIT_TIME_US", "MILLIS", "MICROS", "TIME_DIFF"],
+                ));
         if needs_time {
             out.push_str("import time\n");
+        }
+        if !has_foreign_time_import && (foreign_uses_bare_sleep_ms || foreign_uses_bare_sleep_us) {
+            let mut time_fns = Vec::new();
+            if foreign_uses_bare_sleep_ms {
+                time_fns.push("sleep_ms");
+            }
+            if foreign_uses_bare_sleep_us {
+                time_fns.push("sleep_us");
+            }
+            out.push_str(&format!("from time import {}\n", time_fns.join(", ")));
         }
 
         let needs_math = program_uses_any_callee(
@@ -250,7 +291,12 @@ impl<'a> MpyEmitter<'a> {
         }
 
         let mut typing_syms = Vec::new();
-        if prog.data.iter().any(|d| d.scope == StorageScope::Const) {
+        if prog.data.iter().any(|d| d.scope == StorageScope::Const)
+            || prog
+                .pous
+                .iter()
+                .any(|p| p.locals.iter().any(|l| l.scope == StorageScope::Const))
+        {
             typing_syms.push("Final");
         }
         if prog
@@ -320,17 +366,28 @@ impl<'a> MpyEmitter<'a> {
 
         // 4. Types (Interfaces, Structs, Enums, Foreign)
         let mut implements_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut extends_map: BTreeMap<String, String> = BTreeMap::new();
         for td in &prog.types {
-            if let TypeDecl::Implements {
-                fb_name,
-                interfaces,
-                ..
-            } = td
-            {
-                implements_map
-                    .entry(fb_name.clone())
-                    .or_default()
-                    .extend(interfaces.iter().cloned());
+            match td {
+                TypeDecl::Implements {
+                    fb_name,
+                    interfaces,
+                    ..
+                } => {
+                    implements_map
+                        .entry(fb_name.clone())
+                        .or_default()
+                        .extend(interfaces.iter().cloned());
+                }
+                TypeDecl::Extends {
+                    fb_name, base_fb, ..
+                } => {
+                    extends_map.insert(fb_name.clone(), base_fb.clone());
+                }
+                TypeDecl::Struct { .. }
+                | TypeDecl::Enum { .. }
+                | TypeDecl::Interface { .. }
+                | TypeDecl::Foreign { .. } => {}
             }
         }
         for (idx, td) in prog.types.iter().enumerate() {
@@ -340,7 +397,7 @@ impl<'a> MpyEmitter<'a> {
             self.emit_type_decl(td, next_is_single_line_foreign, &mut out)?;
         }
 
-        // 5. Function Blocks (`class Motor(IMotor):`) with nested methods (`asl-oop@1`)
+        // 5. Function Blocks (`class Motor(BaseMotor, IMotor):`) with nested methods (`asl-oop@1`)
         let mut methods_by_fb: BTreeMap<String, Vec<&Pou>> = BTreeMap::new();
         for pou in &prog.pous {
             if let PouKind::Method { owner_fb, .. } = &pou.kind {
@@ -349,9 +406,10 @@ impl<'a> MpyEmitter<'a> {
         }
         for pou in &prog.pous {
             if matches!(pou.kind, PouKind::Fb) {
+                let base_fb = extends_map.get(&pou.name).map(String::as_str);
                 let ifaces = implements_map.get(&pou.name).cloned().unwrap_or_default();
                 let methods = methods_by_fb.get(&pou.name).cloned().unwrap_or_default();
-                self.emit_fb_class(pou, &ifaces, &methods, &mut out)?;
+                self.emit_fb_class(pou, base_fb, &ifaces, &methods, &mut out)?;
             }
         }
 
@@ -457,7 +515,7 @@ impl<'a> MpyEmitter<'a> {
         out: &mut String,
     ) -> Result<(), Vec<Diagnostic>> {
         match td {
-            TypeDecl::Implements { .. } => Ok(()),
+            TypeDecl::Implements { .. } | TypeDecl::Extends { .. } => Ok(()),
             TypeDecl::Interface {
                 id,
                 name,
@@ -561,27 +619,54 @@ impl<'a> MpyEmitter<'a> {
     fn emit_fb_class(
         &mut self,
         fb: &Pou,
+        base_fb: Option<&str>,
         interfaces: &[String],
         methods: &[&Pou],
         out: &mut String,
     ) -> Result<(), Vec<Diagnostic>> {
         self.emit_leading(&fb.id, "", out);
         let trail = self.format_trailing(&fb.id);
-        if interfaces.is_empty() {
+        let mut bases: Vec<String> = Vec::new();
+        if let Some(base) = base_fb {
+            bases.push(base.to_owned());
+        }
+        bases.extend(interfaces.iter().cloned());
+        if bases.is_empty() {
             out.push_str(&format!("class {}:{trail}\n", fb.name));
         } else {
             out.push_str(&format!(
                 "class {}({}):{trail}\n",
                 fb.name,
-                interfaces.join(", ")
+                bases.join(", ")
             ));
         }
 
+        let const_locals: Vec<&DataDecl> = fb
+            .locals
+            .iter()
+            .filter(|l| l.scope == StorageScope::Const)
+            .collect();
+        let var_locals: Vec<&DataDecl> = fb
+            .locals
+            .iter()
+            .filter(|l| l.scope != StorageScope::Const)
+            .collect();
+
         let mut emitted_any = false;
-        if !fb.locals.is_empty() {
+        if !const_locals.is_empty() {
+            emitted_any = true;
+            for cdecl in &const_locals {
+                self.emit_data_decl(cdecl, "    ", out)?;
+            }
+            out.push('\n');
+        }
+        if !var_locals.is_empty() {
             emitted_any = true;
             out.push_str("    def __init__(self) -> None:\n");
-            for local in &fb.locals {
+            if base_fb.is_some() {
+                out.push_str("        super().__init__()\n");
+            }
+            for local in &var_locals {
                 self.emit_leading(&local.id, "        ", out);
                 let ty = format_type_ref(&local.ty);
                 let init_s = if let Some(init) = &local.initial {
@@ -1076,6 +1161,8 @@ impl<'a> MpyEmitter<'a> {
             LValue::Var { name, .. } => {
                 if name == "THIS" && self.in_method_owner.is_some() {
                     Ok("self".to_owned())
+                } else if name == "SUPER" && self.in_method_owner.is_some() {
+                    Ok("super()".to_owned())
                 } else {
                     Ok(name.clone())
                 }
@@ -1110,6 +1197,8 @@ impl<'a> MpyEmitter<'a> {
             ExprKind::Ident(name) => {
                 if name == "THIS" && self.in_method_owner.is_some() {
                     Ok("self".to_owned())
+                } else if name == "SUPER" && self.in_method_owner.is_some() {
+                    Ok("super()".to_owned())
                 } else if matches!(
                     self.hw_kinds.get(name),
                     Some(
@@ -1355,7 +1444,17 @@ fn format_param_list(params: &[ParamDecl], include_self: bool) -> String {
         parts.push("self".to_owned());
     }
     for p in params {
-        parts.push(format!("{}: {}", p.name, format_type_ref(&p.ty)));
+        let ty = format_type_ref(&p.ty);
+        if let Some(def) = &p.default_value {
+            let py_def = match def.as_str() {
+                "true" => "True",
+                "false" => "False",
+                other => other,
+            };
+            parts.push(format!("{}: {ty} = {py_def}", p.name));
+        } else {
+            parts.push(format!("{}: {ty}", p.name));
+        }
     }
     parts.join(", ")
 }
@@ -1738,4 +1837,67 @@ fn expr_uses_any_callee(expr: &Expr, names: &[&str]) -> bool {
         }
         ExprKind::Literal(_) | ExprKind::Ident(_) | ExprKind::Foreign { .. } => false,
     }
+}
+
+fn collect_foreign_stmt_texts<'a>(stmts: &'a [Stmt], out: &mut Vec<&'a str>) {
+    for stmt in stmts {
+        match &stmt.kind {
+            StmtKind::Foreign { text, .. } => out.push(text.as_str()),
+            StmtKind::If {
+                then_body,
+                elif_arms,
+                else_body,
+                ..
+            } => {
+                collect_foreign_stmt_texts(then_body, out);
+                for arm in elif_arms {
+                    collect_foreign_stmt_texts(&arm.body, out);
+                }
+                collect_foreign_stmt_texts(else_body, out);
+            }
+            StmtKind::While { body, .. } | StmtKind::For { body, .. } => {
+                collect_foreign_stmt_texts(body, out);
+            }
+            StmtKind::Switch { cases, default, .. } => {
+                for c in cases {
+                    collect_foreign_stmt_texts(&c.body, out);
+                }
+                if let Some(d) = default {
+                    collect_foreign_stmt_texts(d, out);
+                }
+            }
+            StmtKind::Assign { .. }
+            | StmtKind::Call { .. }
+            | StmtKind::MethodCall { .. }
+            | StmtKind::FbInvoke { .. }
+            | StmtKind::Return { .. }
+            | StmtKind::Wait { .. }
+            | StmtKind::Break
+            | StmtKind::Continue => {}
+        }
+    }
+}
+
+fn contains_ident_token(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let nlen = needle.len();
+    if nlen == 0 || bytes.len() < nlen {
+        return false;
+    }
+    let mut start = 0usize;
+    while let Some(rel) = haystack.get(start..).and_then(|s| s.find(needle)) {
+        let idx = start.saturating_add(rel);
+        let prev_ok = idx == 0
+            || bytes
+                .get(idx.saturating_sub(1))
+                .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_');
+        let next_ok = bytes
+            .get(idx.saturating_add(nlen))
+            .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_');
+        if prev_ok && next_ok {
+            return true;
+        }
+        start = idx.saturating_add(1);
+    }
+    false
 }

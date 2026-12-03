@@ -346,6 +346,26 @@ impl<'a> Emitter<'a> {
                     self.out.push_str(name);
                     self.out.push('\n');
                 }
+                TypeDecl::Extends {
+                    id,
+                    fb_name,
+                    base_fb,
+                    ..
+                } => {
+                    if in_type_block {
+                        self.indent = self.indent.saturating_sub(1);
+                        self.push_indent();
+                        self.out.push_str("END_TYPE\n\n");
+                        in_type_block = false;
+                    }
+                    self.emit_leading_comments(id);
+                    self.push_indent();
+                    self.out.push_str("// EXTENDS ");
+                    self.out.push_str(fb_name);
+                    self.out.push_str(" : ");
+                    self.out.push_str(base_fb);
+                    self.out.push('\n');
+                }
                 TypeDecl::Implements {
                     id,
                     fb_name,

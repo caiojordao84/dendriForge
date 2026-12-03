@@ -1,7 +1,7 @@
 //! Internal lightweight C++ syntax tree produced by [`crate::parser`] and lowered to
 //! canonical ASL v2 by [`crate::sema`].
 
-use dendri_ast::{BinaryOp, ForeignFidelity, UnaryOp};
+use dendri_ast::{AccessModifier, BinaryOp, ForeignFidelity, UnaryOp};
 use dendri_span::Span;
 
 /// Parsed C++ translation unit before hardware reconciliation and ASL lowering.
@@ -39,6 +39,14 @@ pub(crate) enum CppTopItem {
         fields: Vec<CppFieldDecl>,
         span: Span,
     },
+    Class {
+        name: String,
+        is_struct: bool,
+        bases: Vec<String>,
+        fields: Vec<CppClassField>,
+        methods: Vec<CppClassMethod>,
+        span: Span,
+    },
     Enum {
         name: String,
         backing: Option<CppTypeSpec>,
@@ -52,10 +60,22 @@ pub(crate) enum CppTopItem {
         name: String,
         array_len: Option<CppExpr>,
         initial: Option<CppExpr>,
+        ctor_args: Option<Vec<CppExpr>>,
         span: Span,
     },
     FunctionProto {
         name: String,
+    },
+    NamespaceAlias {
+        alias: String,
+        target: String,
+    },
+    NamespaceBlock {
+        name: String,
+        items: Vec<CppTopItem>,
+    },
+    UsingDirective {
+        target: String,
     },
     Function {
         return_ty: CppTypeSpec,
@@ -92,10 +112,37 @@ pub(crate) struct CppEnumVariant {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct CppClassField {
+    pub access: AccessModifier,
+    pub is_const: bool,
+    pub ty: CppTypeSpec,
+    pub name: String,
+    pub array_len: Option<CppExpr>,
+    pub initial: Option<CppExpr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CppClassMethod {
+    pub access: AccessModifier,
+    pub is_pure_virtual: bool,
+    pub is_constructor: bool,
+    pub is_call_operator: bool,
+    pub return_ty: CppTypeSpec,
+    pub name: String,
+    pub params: Vec<CppParam>,
+    pub ctor_inits: Vec<(String, Vec<CppExpr>, Span)>,
+    pub body: Vec<CppStmt>,
+    pub body_span: Span,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct CppParam {
     pub ty: CppTypeSpec,
     pub name: String,
     pub array_len: Option<CppExpr>,
+    pub default_value: Option<CppExpr>,
     pub span: Span,
 }
 
@@ -149,6 +196,7 @@ pub(crate) enum CppStmtKind {
         name: String,
         array_len: Option<CppExpr>,
         initial: Option<CppExpr>,
+        ctor_args: Option<Vec<CppExpr>>,
     },
     Block {
         stmts: Vec<CppStmt>,
@@ -282,6 +330,7 @@ pub(crate) enum CppExprKind {
         callee: String,
         args: Vec<CppExpr>,
     },
+    ScopedCall(Box<CppScopedCall>),
     MethodCall {
         receiver: Box<CppExpr>,
         method: String,
@@ -313,4 +362,11 @@ pub(crate) enum CppExprKind {
     Foreign {
         text: String,
     },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CppScopedCall {
+    pub scope: String,
+    pub member: String,
+    pub args: Vec<CppExpr>,
 }

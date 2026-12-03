@@ -56,6 +56,11 @@ struct RustEmitter<'a> {
     program_fields: BTreeSet<String>,
     hw_labels: BTreeSet<String>,
     hw_kinds: BTreeMap<String, HardwareKind>,
+    extends_map: BTreeMap<String, String>,
+    fc_params: BTreeMap<String, Vec<ParamDecl>>,
+    fb_method_params: BTreeMap<(String, String), Vec<ParamDecl>>,
+    fb_const_owners: BTreeMap<(String, String), String>,
+    global_types: BTreeMap<String, TypeRef>,
     /// `Some(fb_name)` when emitting inside an FB `impl`; `None` when emitting inside `impl Program` or top-level FC.
     in_fb_owner: Option<String>,
     /// `true` when emitting inside `impl Program` (globals/hardware prefixed with `self.`).
@@ -106,6 +111,88 @@ impl<'a> RustEmitter<'a> {
             .map(|h| (h.label.clone(), h.kind))
             .collect();
 
+        let mut extends_map: BTreeMap<String, String> = BTreeMap::new();
+        for td in bundle
+            .program
+            .types
+            .iter()
+            .chain(bundle.program.modules.iter().flat_map(|m| m.types.iter()))
+        {
+            if let TypeDecl::Extends {
+                fb_name, base_fb, ..
+            } = td
+            {
+                extends_map.insert(fb_name.clone(), base_fb.clone());
+            }
+        }
+        let mut fc_params: BTreeMap<String, Vec<ParamDecl>> = BTreeMap::new();
+        let mut fb_method_params: BTreeMap<(String, String), Vec<ParamDecl>> = BTreeMap::new();
+        let mut fb_const_owners: BTreeMap<(String, String), String> = BTreeMap::new();
+        for pou in bundle
+            .program
+            .pous
+            .iter()
+            .chain(bundle.program.modules.iter().flat_map(|m| m.pous.iter()))
+        {
+            match &pou.kind {
+                PouKind::Fc { .. } => {
+                    fc_params.insert(pou.name.clone(), pou.params.clone());
+                }
+                PouKind::Method { owner_fb, .. } => {
+                    fb_method_params
+                        .insert((owner_fb.clone(), pou.name.clone()), pou.params.clone());
+                }
+                PouKind::Fb => {
+                    for l in &pou.locals {
+                        if l.scope == StorageScope::Const {
+                            fb_const_owners
+                                .insert((pou.name.clone(), l.name.clone()), pou.name.clone());
+                        }
+                    }
+                }
+                PouKind::Ob { .. } => {}
+            }
+        }
+        let derived_fbs: Vec<String> = extends_map.keys().cloned().collect();
+        for fb_name in &derived_fbs {
+            let mut visited = BTreeSet::new();
+            visited.insert(fb_name.clone());
+            let mut cur = fb_name.as_str();
+            while let Some(base) = extends_map.get(cur) {
+                if !visited.insert(base.clone()) {
+                    break;
+                }
+                let anc_methods: Vec<(String, Vec<ParamDecl>)> = fb_method_params
+                    .iter()
+                    .filter(|((owner, _), _)| owner == base)
+                    .map(|((_, m), ps)| (m.clone(), ps.clone()))
+                    .collect();
+                for (m, ps) in anc_methods {
+                    fb_method_params.entry((fb_name.clone(), m)).or_insert(ps);
+                }
+                let anc_consts: Vec<(String, String)> = fb_const_owners
+                    .iter()
+                    .filter(|((owner, _), _)| owner == base)
+                    .map(|((_, cname), def_owner)| (cname.clone(), def_owner.clone()))
+                    .collect();
+                for (cname, def_owner) in anc_consts {
+                    fb_const_owners
+                        .entry((fb_name.clone(), cname))
+                        .or_insert(def_owner);
+                }
+                cur = base.as_str();
+            }
+        }
+        let mut global_types: BTreeMap<String, TypeRef> = BTreeMap::new();
+        for d in bundle
+            .program
+            .data
+            .iter()
+            .chain(bundle.program.modules.iter().flat_map(|m| m.data.iter()))
+        {
+            global_types.insert(d.name.clone(), d.ty.clone());
+        }
+
         Self {
             bundle,
             ctx,
@@ -117,6 +204,11 @@ impl<'a> RustEmitter<'a> {
             program_fields,
             hw_labels,
             hw_kinds,
+            extends_map,
+            fc_params,
+            fb_method_params,
+            fb_const_owners,
+            global_types,
             in_fb_owner: None,
             in_program_impl: false,
             active_locals: BTreeSet::new(),
@@ -268,9 +360,10 @@ impl<'a> RustEmitter<'a> {
         }
         for pou in &prog.pous {
             if matches!(pou.kind, PouKind::Fb) {
+                let base_fb = self.extends_map.get(&pou.name).cloned();
                 let ifaces = implements_map.get(&pou.name).cloned().unwrap_or_default();
                 let methods = methods_by_fb.get(&pou.name).cloned().unwrap_or_default();
-                self.emit_fb_struct(pou, &ifaces, &methods, &mut out)?;
+                self.emit_fb_struct(pou, base_fb.as_deref(), &ifaces, &methods, &mut out)?;
             }
         }
 
@@ -354,7 +447,7 @@ impl<'a> RustEmitter<'a> {
 
     fn emit_type_decl(&mut self, td: &TypeDecl, out: &mut String) -> Result<(), Vec<Diagnostic>> {
         match td {
-            TypeDecl::Implements { .. } => Ok(()),
+            TypeDecl::Extends { .. } | TypeDecl::Implements { .. } => Ok(()),
             TypeDecl::Interface {
                 id,
                 name,
@@ -456,15 +549,30 @@ impl<'a> RustEmitter<'a> {
     fn emit_fb_struct(
         &mut self,
         fb: &Pou,
+        base_fb: Option<&str>,
         interfaces: &[String],
         methods: &[&Pou],
         out: &mut String,
     ) -> Result<(), Vec<Diagnostic>> {
+        let var_locals: Vec<&DataDecl> = fb
+            .locals
+            .iter()
+            .filter(|l| l.scope != StorageScope::Const)
+            .collect();
+        let const_locals: Vec<&DataDecl> = fb
+            .locals
+            .iter()
+            .filter(|l| l.scope == StorageScope::Const)
+            .collect();
+
         // 1. Struct fields
         self.emit_leading(&fb.id, "", out);
         let trail = self.format_trailing(&fb.id);
         out.push_str(&format!("pub struct {} {{{trail}\n", fb.name));
-        for loc in &fb.locals {
+        if let Some(base) = base_fb {
+            out.push_str(&format!("    pub base: {base},\n"));
+        }
+        for loc in &var_locals {
             self.emit_leading(&loc.id, "    ", out);
             let ltrail = self.format_trailing(&loc.id);
             out.push_str(&format!(
@@ -479,7 +587,10 @@ impl<'a> RustEmitter<'a> {
         out.push_str(&format!("impl Default for {} {{\n", fb.name));
         out.push_str("    fn default() -> Self {\n");
         out.push_str("        Self {\n");
-        for loc in &fb.locals {
+        if let Some(base) = base_fb {
+            out.push_str(&format!("            base: {base}::default(),\n"));
+        }
+        for loc in &var_locals {
             let init_s = if let Some(init) = &loc.initial {
                 self.format_expr(init)?
             } else {
@@ -490,6 +601,18 @@ impl<'a> RustEmitter<'a> {
         out.push_str("        }\n");
         out.push_str("    }\n");
         out.push_str("}\n\n");
+
+        // 2b. `Deref` / `DerefMut` delegation when extending a base FB
+        if let Some(base) = base_fb {
+            out.push_str(&format!(
+                "impl core::ops::Deref for {} {{\n    type Target = {base};\n    fn deref(&self) -> &Self::Target {{ &self.base }}\n}}\n\n",
+                fb.name
+            ));
+            out.push_str(&format!(
+                "impl core::ops::DerefMut for {} {{\n    fn deref_mut(&mut self) -> &mut Self::Target {{ &mut self.base }}\n}}\n\n",
+                fb.name
+            ));
+        }
 
         // Determine which method names belong to which implemented interface
         let mut iface_method_names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -520,14 +643,32 @@ impl<'a> RustEmitter<'a> {
             out.push_str("}\n\n");
         }
 
-        // 4. Inherent `impl Fb` for non-trait methods (private/protected/extra public + `__call__`)
+        // 4. Inherent `impl Fb` for associated constants & non-trait methods
         let inherent_methods: Vec<&&Pou> = methods
             .iter()
             .filter(|m| !all_iface_methods.contains(&m.name))
             .collect();
         let fb_stmts = self.extract_pou_stmts(fb);
-        if !inherent_methods.is_empty() || !fb_stmts.is_empty() || !fb.params.is_empty() {
+        if !const_locals.is_empty()
+            || !inherent_methods.is_empty()
+            || !fb_stmts.is_empty()
+            || !fb.params.is_empty()
+        {
             out.push_str(&format!("impl {} {{\n", fb.name));
+            for loc in &const_locals {
+                self.emit_leading(&loc.id, "    ", out);
+                let ltrail = self.format_trailing(&loc.id);
+                let val = if let Some(init) = &loc.initial {
+                    self.format_expr(init)?
+                } else {
+                    default_value_for_type(&loc.ty)
+                };
+                out.push_str(&format!(
+                    "    pub const {}: {} = {val};{ltrail}\n",
+                    loc.name,
+                    format_type_ref(&loc.ty)
+                ));
+            }
             if !fb_stmts.is_empty() || !fb.params.is_empty() {
                 let ps = format_param_list(&fb.params, true);
                 out.push_str(&format!("    pub fn execute({ps}) {{\n"));
@@ -811,7 +952,10 @@ impl<'a> RustEmitter<'a> {
                 args,
             } => {
                 let recv = self.format_lvalue(receiver)?;
-                let arg_s = self.format_call_args(args)?;
+                let params = self
+                    .resolve_lvalue_fb_name(receiver)
+                    .and_then(|fb| self.fb_method_params.get(&(fb, method.clone())).cloned());
+                let arg_s = self.format_call_args_with_defaults(args, params.as_deref())?;
                 let trail = self.format_trailing(&st.id);
                 out.push_str(&format!("{indent}{recv}.{method}({arg_s});{trail}\n"));
             }
@@ -1068,7 +1212,8 @@ impl<'a> RustEmitter<'a> {
                 Ok(format!("hal_println({arg_s})"))
             }
             _ => {
-                let arg_s = self.format_call_args(args)?;
+                let params = self.fc_params.get(callee).cloned();
+                let arg_s = self.format_call_args_with_defaults(args, params.as_deref())?;
                 Ok(format!("{callee}({arg_s})"))
             }
         }
@@ -1077,6 +1222,9 @@ impl<'a> RustEmitter<'a> {
     fn format_var_name(&self, name: &str) -> String {
         if name == "THIS" && self.in_fb_owner.is_some() {
             return "self".to_owned();
+        }
+        if name == "SUPER" && self.in_fb_owner.is_some() {
+            return "self.base".to_owned();
         }
         if self.in_program_impl
             && self.program_fields.contains(name)
@@ -1101,10 +1249,61 @@ impl<'a> RustEmitter<'a> {
         }
     }
 
+    fn resolve_lvalue_fb_name(&self, lv: &LValue) -> Option<String> {
+        if let LValue::Var { name, .. } = lv {
+            return self.resolve_ident_fb_name(name);
+        }
+        None
+    }
+
+    fn resolve_expr_fb_name(&self, expr: &Expr) -> Option<String> {
+        if let ExprKind::Ident(name) = &expr.kind {
+            return self.resolve_ident_fb_name(name);
+        }
+        None
+    }
+
+    fn resolve_ident_fb_name(&self, name: &str) -> Option<String> {
+        if name == "THIS" {
+            return self.in_fb_owner.clone();
+        }
+        if name == "SUPER" {
+            return self
+                .in_fb_owner
+                .as_deref()
+                .and_then(|o| self.extends_map.get(o))
+                .cloned();
+        }
+        if let Some(TypeRef::Fb {
+            fb_kind: FbKind::User { fb_name },
+        }) = self.global_types.get(name)
+        {
+            return Some(fb_name.clone());
+        }
+        None
+    }
+
     fn format_call_args(&mut self, args: &[CallArg]) -> Result<String, Vec<Diagnostic>> {
-        let mut parts = Vec::with_capacity(args.len());
+        self.format_call_args_with_defaults(args, None)
+    }
+
+    fn format_call_args_with_defaults(
+        &mut self,
+        args: &[CallArg],
+        params: Option<&[ParamDecl]>,
+    ) -> Result<String, Vec<Diagnostic>> {
+        let mut parts = Vec::with_capacity(params.map_or(args.len(), |p| p.len().max(args.len())));
         for a in args {
             parts.push(self.format_expr(&a.value)?);
+        }
+        if let Some(ps) = params
+            && args.len() < ps.len()
+        {
+            for p in ps.iter().skip(args.len()) {
+                if let Some(lit) = p.parse_default_literal() {
+                    parts.push(format_literal(&lit));
+                }
+            }
         }
         Ok(parts.join(", "))
     }
@@ -1128,7 +1327,14 @@ impl<'a> RustEmitter<'a> {
                     Ok(self.format_var_name(name))
                 }
             }
-            ExprKind::Field { base, field } => Ok(format!("{}.{field}", self.format_expr(base)?)),
+            ExprKind::Field { base, field } => {
+                if let Some(fb_name) = self.resolve_expr_fb_name(base)
+                    && let Some(def_owner) = self.fb_const_owners.get(&(fb_name, field.clone()))
+                {
+                    return Ok(format!("{def_owner}::{field}"));
+                }
+                Ok(format!("{}.{field}", self.format_expr(base)?))
+            }
             ExprKind::Index { base, index } => Ok(format!(
                 "{}[({} as usize)]",
                 self.format_expr(base)?,
@@ -1174,11 +1380,16 @@ impl<'a> RustEmitter<'a> {
                 receiver,
                 method,
                 args,
-            } => Ok(format!(
-                "{}.{method}({})",
-                self.format_expr(receiver)?,
-                self.format_call_args(args)?
-            )),
+            } => {
+                let params = self
+                    .resolve_expr_fb_name(receiver)
+                    .and_then(|fb| self.fb_method_params.get(&(fb, method.clone())).cloned());
+                Ok(format!(
+                    "{}.{method}({})",
+                    self.format_expr(receiver)?,
+                    self.format_call_args_with_defaults(args, params.as_deref())?
+                ))
+            }
             ExprKind::Foreign { language, text } => {
                 let site = ForeignSite {
                     level: ForeignLevel::Expr,
@@ -1282,6 +1493,21 @@ impl<'a> RustEmitter<'a> {
             }
             "MILLIS" if args.is_empty() => Ok("millis()".to_owned()),
             "MICROS" if args.is_empty() => Ok("micros()".to_owned()),
+            "TIME_DIFF" if args.len() == 2 => {
+                let a = self.format_expr(
+                    &args
+                        .first()
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                let b = self.format_expr(
+                    &args
+                        .get(1)
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                Ok(format!("({a}).wrapping_sub({b})"))
+            }
             "DINT_TO_REAL" if args.len() == 1 => {
                 let v = self.format_expr(
                     &args
@@ -1381,7 +1607,13 @@ impl<'a> RustEmitter<'a> {
                 )?;
                 Ok(format!("({v}).clamp({lo}, {hi})"))
             }
-            _ => Ok(format!("{callee}({})", self.format_call_args(args)?)),
+            _ => {
+                let params = self.fc_params.get(callee).cloned();
+                Ok(format!(
+                    "{callee}({})",
+                    self.format_call_args_with_defaults(args, params.as_deref())?
+                ))
+            }
         }
     }
 }

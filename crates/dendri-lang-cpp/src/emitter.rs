@@ -114,6 +114,7 @@ struct Emitter<'a> {
     hw_pin_map: BTreeMap<String, String>,
     hw_kind_map: BTreeMap<String, HardwareKind>,
     hw_codec_map: BTreeMap<String, String>,
+    current_fb_base: Option<String>,
     out: String,
     diagnostics: Vec<Diagnostic>,
 }
@@ -174,6 +175,7 @@ impl<'a> Emitter<'a> {
             hw_pin_map,
             hw_kind_map,
             hw_codec_map,
+            current_fb_base: None,
             out: String::new(),
             diagnostics: initial_diags,
         }
@@ -396,10 +398,21 @@ impl<'a> Emitter<'a> {
                 PouKind::Ob { .. } | PouKind::Fc { .. } => {}
             }
         }
+        let mut fb_extends: BTreeMap<String, (NodeId, String)> = BTreeMap::new();
+        let mut extended_bases: BTreeSet<String> = BTreeSet::new();
         let mut fb_implements: BTreeMap<String, (NodeId, Vec<String>)> = BTreeMap::new();
         let mut iface_methods: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for td in &prog.types {
             match td {
+                TypeDecl::Extends {
+                    id,
+                    fb_name,
+                    base_fb,
+                    ..
+                } => {
+                    extended_bases.insert(base_fb.clone());
+                    fb_extends.insert(fb_name.clone(), (id.clone(), base_fb.clone()));
+                }
                 TypeDecl::Implements {
                     id,
                     fb_name,
@@ -435,6 +448,11 @@ impl<'a> Emitter<'a> {
             {
                 continue;
             }
+            if let TypeDecl::Extends { fb_name, .. } = td
+                && fb_names.contains(fb_name)
+            {
+                continue;
+            }
             if let TypeDecl::Implements { fb_name, .. } = td
                 && fb_names.contains(fb_name)
             {
@@ -447,7 +465,7 @@ impl<'a> Emitter<'a> {
             self.out.push('\n');
         }
 
-        // 3b. Function Block classes (`PouKind::Fb` + their `PouKind::Method`s + `Implements`)
+        // 3b. Function Block classes (`PouKind::Fb` + their `PouKind::Method`s + `Extends` + `Implements`)
         let mut emitted_any_fb = false;
         for pou in &prog.pous {
             if matches!(pou.kind, PouKind::Fb) {
@@ -455,8 +473,17 @@ impl<'a> Emitter<'a> {
                     self.out.push('\n');
                 }
                 let method_indices = fb_methods.get(&pou.name).map(Vec::as_slice).unwrap_or(&[]);
+                let extends_info = fb_extends.get(&pou.name);
                 let impl_info = fb_implements.get(&pou.name);
-                self.emit_fb_class(pou, impl_info, &iface_methods, method_indices)?;
+                let is_base = extended_bases.contains(&pou.name);
+                self.emit_fb_class(
+                    pou,
+                    extends_info,
+                    impl_info,
+                    is_base,
+                    &iface_methods,
+                    method_indices,
+                )?;
                 emitted_any_fb = true;
             }
         }
@@ -703,6 +730,18 @@ impl<'a> Emitter<'a> {
                 self.emit_trailing_comments(id, 0);
                 Ok(())
             }
+            TypeDecl::Extends {
+                id,
+                fb_name,
+                base_fb,
+                ..
+            } => {
+                self.emit_leading_comments(id, 0);
+                self.out
+                    .push_str(&format!("// {fb_name} extends {base_fb}"));
+                self.emit_trailing_comments(id, 0);
+                Ok(())
+            }
             TypeDecl::Implements {
                 id,
                 fb_name,
@@ -775,10 +814,15 @@ impl<'a> Emitter<'a> {
     fn emit_fb_class(
         &mut self,
         fb: &Pou,
+        extends_info: Option<&(NodeId, String)>,
         impl_info: Option<&(NodeId, Vec<String>)>,
+        is_base: bool,
         iface_methods: &BTreeMap<String, BTreeSet<String>>,
         method_indices: &[usize],
     ) -> Result<(), Vec<Diagnostic>> {
+        if let Some((ext_id, _)) = extends_info {
+            self.emit_leading_comments(ext_id, 0);
+        }
         if let Some((impl_id, _)) = impl_info {
             self.emit_leading_comments(impl_id, 0);
         }
@@ -786,21 +830,26 @@ impl<'a> Emitter<'a> {
 
         self.out.push_str(&format!("class {}", fb.name));
         let mut override_set: BTreeSet<String> = BTreeSet::new();
-        if let Some((_, interfaces)) = impl_info
-            && !interfaces.is_empty()
-        {
-            self.out.push_str(" : ");
-            for (i, iface) in interfaces.iter().enumerate() {
-                if i > 0 {
-                    self.out.push_str(", ");
-                }
-                self.out.push_str(&format!("public {iface}"));
+        let mut base_clauses: Vec<String> = Vec::new();
+        if let Some((_, base_fb)) = extends_info {
+            base_clauses.push(format!("public {base_fb}"));
+        }
+        if let Some((_, interfaces)) = impl_info {
+            for iface in interfaces {
+                base_clauses.push(format!("public {iface}"));
                 if let Some(mset) = iface_methods.get(iface) {
                     override_set.extend(mset.iter().cloned());
                 }
             }
         }
+        if !base_clauses.is_empty() {
+            self.out.push_str(" : ");
+            self.out.push_str(&base_clauses.join(", "));
+        }
         self.out.push_str(" {\n");
+
+        let saved_base = self.current_fb_base.clone();
+        self.current_fb_base = extends_info.map(|(_, b)| b.clone());
 
         let has_fields = !fb.params.is_empty() || !fb.locals.is_empty();
         let has_fb_body = match &fb.body {
@@ -817,8 +866,24 @@ impl<'a> Emitter<'a> {
                 self.out.push_str(";\n");
             }
             for local in &fb.locals {
-                // Class member fields never carry `static` storage class in C++
-                self.emit_data_decl(local, 1, true)?;
+                if local.scope == StorageScope::Const && local.initial.is_some() {
+                    self.emit_leading_comments(&local.id, 1);
+                    self.push_indent(1);
+                    self.out.push_str("static constexpr ");
+                    let decl = format_cpp_var_declarator(&local.ty, &local.name, None, self.ctx);
+                    self.out.push_str(&decl);
+                    if let Some(init) = &local.initial {
+                        self.out.push_str(" = ");
+                        let init_s = self.format_expr(init)?;
+                        self.out.push_str(&init_s);
+                    }
+                    self.emit_inner_comments_inline(&local.id);
+                    self.out.push(';');
+                    self.emit_trailing_comments(&local.id, 1);
+                } else {
+                    // Class member fields never carry `static` storage class in C++
+                    self.emit_data_decl(local, 1, true)?;
+                }
             }
             if has_fb_body {
                 self.push_indent(1);
@@ -878,6 +943,15 @@ impl<'a> Emitter<'a> {
                 .iter()
                 .map(|p| format_cpp_param(p, self.ctx))
                 .collect();
+            let virtual_kw = if is_base
+                && *access != AccessModifier::Private
+                && method_pou.name != "init"
+                && !override_set.contains(&method_pou.name)
+            {
+                "virtual "
+            } else {
+                ""
+            };
             let override_kw = if override_set.contains(&method_pou.name) {
                 " override"
             } else {
@@ -885,7 +959,7 @@ impl<'a> Emitter<'a> {
             };
             self.push_indent(1);
             self.out.push_str(&format!(
-                "{ret_str} {}({}){override_kw} {{\n",
+                "{virtual_kw}{ret_str} {}({}){override_kw} {{\n",
                 method_pou.name,
                 params_str.join(", ")
             ));
@@ -913,11 +987,15 @@ impl<'a> Emitter<'a> {
             self.emit_trailing_comments(&method_pou.id, 1);
         }
 
+        self.current_fb_base = saved_base;
         self.emit_dangling_comments(&fb.id, 1);
         self.out.push_str("};");
         self.emit_trailing_comments(&fb.id, 0);
         if let Some((impl_id, _)) = impl_info {
             self.emit_trailing_comments(impl_id, 0);
+        }
+        if let Some((ext_id, _)) = extends_info {
+            self.emit_trailing_comments(ext_id, 0);
         }
         Ok(())
     }
@@ -1049,6 +1127,11 @@ impl<'a> Emitter<'a> {
                 if matches!(receiver, LValue::Var { name, .. } if name == "THIS") {
                     self.out
                         .push_str(&format!("this->{method}({})", arg_strs.join(", ")));
+                } else if matches!(receiver, LValue::Var { name, .. } if name == "SUPER")
+                    && let Some(base_fb) = &self.current_fb_base
+                {
+                    self.out
+                        .push_str(&format!("{base_fb}::{method}({})", arg_strs.join(", ")));
                 } else {
                     let recv = self.format_lvalue(receiver)?;
                     self.out
@@ -1452,6 +1535,13 @@ impl<'a> Emitter<'a> {
             }
             "MILLIS" => return Ok("millis()".to_owned()),
             "MICROS" => return Ok("micros()".to_owned()),
+            "TIME_DIFF" => {
+                if let (Some(a), Some(b)) = (args.first(), args.get(1)) {
+                    let a_s = self.format_expr(&a.value)?;
+                    let b_s = self.format_expr(&b.value)?;
+                    return Ok(format!("((uint32_t)(({a_s}) - ({b_s})))"));
+                }
+            }
             "SEL" => {
                 // `SEL(cond, else_expr, then_expr)` -> `(cond ? then_expr : else_expr)`
                 if let (Some(c), Some(in0), Some(in1)) = (args.first(), args.get(1), args.get(2)) {
@@ -1579,6 +1669,10 @@ impl<'a> Emitter<'a> {
             LValue::Field { base, field, .. } => {
                 if matches!(base.as_ref(), LValue::Var { name, .. } if name == "THIS") {
                     Ok(format!("this->{field}"))
+                } else if matches!(base.as_ref(), LValue::Var { name, .. } if name == "SUPER")
+                    && let Some(base_fb) = &self.current_fb_base
+                {
+                    Ok(format!("{base_fb}::{field}"))
                 } else {
                     let b = self.format_lvalue(base)?;
                     Ok(format!("{b}.{field}"))
@@ -1618,6 +1712,10 @@ impl<'a> Emitter<'a> {
             ExprKind::Field { base, field } => {
                 if matches!(&base.kind, ExprKind::Ident(n) if n == "THIS") {
                     Ok(format!("this->{field}"))
+                } else if matches!(&base.kind, ExprKind::Ident(n) if n == "SUPER")
+                    && let Some(base_fb) = &self.current_fb_base
+                {
+                    Ok(format!("{base_fb}::{field}"))
                 } else {
                     let b = self.format_expr(base)?;
                     Ok(format!("{b}.{field}"))
@@ -1635,6 +1733,10 @@ impl<'a> Emitter<'a> {
                 }
                 if matches!(&receiver.kind, ExprKind::Ident(n) if n == "THIS") {
                     Ok(format!("this->{method}({})", arg_strs.join(", ")))
+                } else if matches!(&receiver.kind, ExprKind::Ident(n) if n == "SUPER")
+                    && let Some(base_fb) = &self.current_fb_base
+                {
+                    Ok(format!("{base_fb}::{method}({})", arg_strs.join(", ")))
                 } else {
                     let recv = self.format_expr(receiver)?;
                     Ok(format!("{recv}.{method}({})", arg_strs.join(", ")))
