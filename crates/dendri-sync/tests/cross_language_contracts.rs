@@ -1292,6 +1292,8 @@ class I2cLcd:
     def __init__(self, i2c, addr):
         self.i2c = i2c
         self.i2c.writeto(addr, bytearray([0]))
+    def stream_frames(self):
+        yield 0
 ",
         ),
         (
@@ -2565,6 +2567,756 @@ pub fn main() {
                 "c11 VM mismatch on {src_name} -> {dst_name}!\n{}",
                 emitted.value
             );
+        }
+    }
+}
+
+// ============================================================================
+// Contract 12: Phase 3 — Hardware-Handle FBs & Minimal Portable HAL Across
+//              ALL 16 Directed Pairs (MicroPython / C++ / IEC ST / Rust) + VM
+// ============================================================================
+
+#[test]
+fn contract_12_hardware_handle_fbs_and_hal_4x4() {
+    use dendri_frontend_core::collect_foreign_sites;
+
+    let ctx = BoardContext::raspberry_pi_pico("pico_c12");
+    let cpp_fe = CppFrontend::new();
+    let st_fe = StFrontend::new();
+    let mpy_fe = MicropythonFrontend::new();
+    let rust_fe = RustFrontend::new();
+
+    let mpy_src = r#"from machine import Pin, PWM, ADC, I2C, time_pulse_us
+import utime
+
+class SetpointSource:
+    def read_setpoint_cm(self):
+        raise NotImplementedError
+
+class Valve:
+    is_open = False
+    def set_open(self, opened):
+        raise NotImplementedError
+    def toggle(self):
+        self.set_open(not self.is_open)
+
+class ServoValve(Valve):
+    def __init__(self, servo_pin, led_pin, min_duty, max_duty):
+        self._pwm = PWM(Pin(servo_pin))
+        self._pwm.freq(50)
+        self._led = Pin(led_pin, Pin.OUT)
+        self._min, self._max = min_duty, max_duty
+        self.is_open = False
+        self.set_open(False)
+
+    def _angle(self, a):
+        a = max(0, min(180, a))
+        self._pwm.duty_u16(int(self._min + (self._max - self._min) * (a / 180.0)))
+
+    def set_open(self, opened):
+        self.is_open = bool(opened)
+        self._angle(180 if opened else 0)
+        self._led.value(1 if opened else 0)
+
+class PotSetpoint(SetpointSource):
+    def __init__(self, pin, tank_height, min_level):
+        self._adc = ADC(Pin(pin))
+        self._h = tank_height
+        self._min = min_level
+
+    def read_setpoint_cm(self):
+        t = int((self._adc.read_u16() / 65535) * self._h)
+        return self._min + 1 if t <= self._min else t
+
+class ToggleButton:
+    def __init__(self, pin, debounce_ms=10):
+        self._pin = Pin(pin, Pin.IN, Pin.PULL_DOWN)
+        self._db = debounce_ms
+        self._last = utime.ticks_ms()
+        self._flag = False
+        self._pin.irq(trigger=Pin.IRQ_RISING, handler=self._isr)
+
+    def _isr(self, pin):
+        now = utime.ticks_ms()
+        if utime.ticks_diff(now, self._last) > self._db:
+            self._flag = True
+            self._last = now
+
+    def pressed(self):
+        if self._flag:
+            self._flag = False
+            return True
+        return False
+
+class BusProbe:
+    def __init__(self, bus_id, sda_pin, scl_pin, echo_pin):
+        self._bus = I2C(bus_id, sda=Pin(sda_pin), scl=Pin(scl_pin), freq=400000)
+        self._echo = Pin(echo_pin, Pin.IN)
+
+    def ping(self, addr, byte_val):
+        self._bus.writeto(addr, bytearray([byte_val]))
+        return time_pulse_us(self._echo, 1, 30000)
+
+valve = ServoValve(15, 12, 1638, 8192)
+pot = PotSetpoint(26, 100, 20)
+btn = ToggleButton(19, 10)
+probe = BusProbe(0, 0, 1, 14)
+
+setpoint_out: int = 0
+pulse_out: int = 0
+btn_was_pressed: bool = False
+
+while True:
+    if btn.pressed():
+        btn_was_pressed = True
+        valve.toggle()
+    setpoint_out = pot.read_setpoint_cm()
+    pulse_out = probe.ping(39, 12)
+"#;
+
+    let cpp_src = r#"#include <Arduino.h>
+
+struct SetpointSource {
+  virtual ~SetpointSource() = default;
+  virtual int32_t read_setpoint_cm() = 0;
+};
+
+class Valve {
+public:
+  bool is_open = false;
+  virtual void set_open(bool opened) {}
+  virtual void toggle() {
+    this->set_open(!this->is_open);
+  }
+};
+
+class ServoValve : public Valve {
+public:
+  int32_t _pwm = 0;
+  int32_t _led = 0;
+  int32_t _min = 0;
+  int32_t _max = 0;
+
+  ServoValve(int32_t servo_pin, int32_t led_pin, int32_t min_duty, int32_t max_duty)
+      : _pwm(servo_pin), _led(led_pin), _min(min_duty), _max(max_duty) {
+    pwmSetFreq(this->_pwm, 50);
+    pinMode(this->_led, OUTPUT);
+    this->is_open = false;
+    this->set_open(false);
+  }
+
+  void set_open(bool opened) override {
+    this->is_open = static_cast<bool>(opened);
+    this->_angle(opened ? 180 : 0);
+    digitalWrite(this->_led, opened);
+  }
+
+private:
+  void _angle(int32_t a) {
+    int32_t clamped = max(0, min(180, a));
+    float frac = static_cast<float>(clamped) / 180.0f;
+    int32_t duty = static_cast<int32_t>(static_cast<float>(this->_min) + static_cast<float>(this->_max - this->_min) * frac);
+    pwmWriteU16(this->_pwm, duty);
+  }
+};
+
+class PotSetpoint : public SetpointSource {
+public:
+  int32_t _adc = 0;
+  int32_t _h = 0;
+  int32_t _min = 0;
+
+  PotSetpoint(int32_t pin, int32_t tank_height, int32_t min_level)
+      : _adc(pin), _h(tank_height), _min(min_level) {}
+
+  int32_t read_setpoint_cm() override {
+    int32_t t = static_cast<int32_t>((static_cast<float>(adcReadU16(this->_adc)) / 65535.0f) * static_cast<float>(this->_h));
+    return (t <= this->_min) ? (this->_min + 1) : t;
+  }
+};
+
+class ToggleButton {
+public:
+  int32_t _pin = 0;
+  int32_t _db = 0;
+  uint32_t _last = 0;
+  bool _flag = false;
+
+  ToggleButton(int32_t pin, int32_t debounce_ms = 10) : _pin(pin), _db(debounce_ms) {
+    pinMode(this->_pin, INPUT_PULLDOWN);
+    this->_last = millis();
+    this->_flag = false;
+    irqAttach(this->_pin, RISING, "_isr");
+  }
+
+  bool pressed() {
+    if (this->_flag) {
+      this->_flag = false;
+      return true;
+    }
+    return false;
+  }
+
+private:
+  void _isr(int32_t pin) {
+    uint32_t now = millis();
+    if (time_diff(now, this->_last) > static_cast<uint32_t>(this->_db)) {
+      this->_flag = true;
+      this->_last = now;
+    }
+  }
+};
+
+class BusProbe {
+public:
+  int32_t _bus = 0;
+  int32_t _echo = 0;
+
+  BusProbe(int32_t bus_id, int32_t sda_pin, int32_t scl_pin, int32_t echo_pin) : _echo(echo_pin) {
+    this->_bus = i2cInit(bus_id, sda_pin, scl_pin, 400000);
+    pinMode(this->_echo, INPUT);
+  }
+
+  int32_t ping(int32_t addr, int32_t byte_val) {
+    i2cWriteByte(this->_bus, addr, byte_val);
+    return pulseIn(this->_echo, HIGH, 30000);
+  }
+};
+
+ServoValve valve(15, 12, 1638, 8192);
+PotSetpoint pot(26, 100, 20);
+ToggleButton btn(19, 10);
+BusProbe probe(0, 0, 1, 14);
+
+int32_t setpoint_out = 0;
+int32_t pulse_out = 0;
+bool btn_was_pressed = false;
+
+void loop() {
+  if (btn.pressed()) {
+    btn_was_pressed = true;
+    valve.toggle();
+  }
+  setpoint_out = pot.read_setpoint_cm();
+  pulse_out = probe.ping(39, 12);
+}
+"#;
+
+    let st_src = r#"
+USING std.iec.*;
+USING std.mpy.*;
+
+INTERFACE SetpointSource
+    METHOD read_setpoint_cm : DINT
+    END_METHOD
+END_INTERFACE
+
+FUNCTION_BLOCK Valve
+VAR
+    is_open : BOOL := FALSE;
+END_VAR
+METHOD PUBLIC set_open
+VAR_INPUT
+    opened : BOOL;
+END_VAR
+END_METHOD
+METHOD PUBLIC toggle
+    THIS.set_open(NOT THIS.is_open);
+END_METHOD
+END_FUNCTION_BLOCK
+
+FUNCTION_BLOCK ServoValve EXTENDS Valve
+VAR
+    _pwm : DINT := 0;
+    _led : DINT := 0;
+    _min : DINT := 0;
+    _max : DINT := 0;
+END_VAR
+METHOD PUBLIC init
+VAR_INPUT
+    servo_pin : DINT;
+    led_pin : DINT;
+    min_duty : DINT;
+    max_duty : DINT;
+END_VAR
+    THIS._pwm := servo_pin;
+    PWM_SET_FREQ(THIS._pwm, 50);
+    THIS._led := led_pin;
+    PIN_CONFIG(THIS._led, 1, 0);
+    THIS._min := min_duty;
+    THIS._max := max_duty;
+    THIS.is_open := FALSE;
+    THIS.set_open(FALSE);
+END_METHOD
+METHOD PRIVATE _angle
+VAR_INPUT
+    a : DINT;
+END_VAR
+VAR
+    clamped : DINT := 0;
+END_VAR
+    clamped := MAX(0, MIN(180, a));
+    PWM_WRITE_U16(THIS._pwm, TO_DINT(DINT_TO_REAL(THIS._min) + DINT_TO_REAL(THIS._max - THIS._min) * (DINT_TO_REAL(clamped) / 180.0)));
+END_METHOD
+METHOD PUBLIC set_open
+VAR_INPUT
+    opened : BOOL;
+END_VAR
+    THIS.is_open := TO_BOOL(opened);
+    THIS._angle(SEL(opened, 0, 180));
+    DIGITAL_WRITE(THIS._led, opened);
+END_METHOD
+END_FUNCTION_BLOCK
+
+FUNCTION_BLOCK PotSetpoint IMPLEMENTS SetpointSource
+VAR
+    _adc : DINT := 0;
+    _h : DINT := 0;
+    _min : DINT := 0;
+END_VAR
+METHOD PUBLIC init
+VAR_INPUT
+    pin : DINT;
+    tank_height : DINT;
+    min_level : DINT;
+END_VAR
+    THIS._adc := pin;
+    THIS._h := tank_height;
+    THIS._min := min_level;
+END_METHOD
+METHOD PUBLIC read_setpoint_cm : DINT
+VAR
+    t : DINT := 0;
+END_VAR
+    t := TO_DINT((DINT_TO_REAL(ADC_READ_U16(THIS._adc)) / 65535.0) * DINT_TO_REAL(THIS._h));
+    read_setpoint_cm := SEL(t <= THIS._min, t, THIS._min + 1);
+    RETURN;
+END_METHOD
+END_FUNCTION_BLOCK
+
+FUNCTION_BLOCK ToggleButton
+VAR
+    _pin : DINT := 0;
+    _db : DINT := 0;
+    _last : UDINT := 0;
+    _flag : BOOL := FALSE;
+END_VAR
+METHOD PUBLIC init
+VAR_INPUT
+    pin : DINT;
+    debounce_ms : DINT := 10;
+END_VAR
+    THIS._pin := pin;
+    PIN_CONFIG(THIS._pin, 0, 2);
+    THIS._db := debounce_ms;
+    THIS._last := MILLIS();
+    THIS._flag := FALSE;
+    IRQ_ATTACH(THIS._pin, 1, '_isr');
+END_METHOD
+METHOD PRIVATE _isr
+VAR_INPUT
+    pin : DINT;
+END_VAR
+VAR
+    now : UDINT := 0;
+END_VAR
+    now := MILLIS();
+    IF TIME_DIFF(now, THIS._last) > TO_UDINT(THIS._db) THEN
+        THIS._flag := TRUE;
+        THIS._last := now;
+    END_IF;
+END_METHOD
+METHOD PUBLIC pressed : BOOL
+    IF THIS._flag THEN
+        THIS._flag := FALSE;
+        pressed := TRUE;
+        RETURN;
+    END_IF;
+    pressed := FALSE;
+    RETURN;
+END_METHOD
+END_FUNCTION_BLOCK
+
+FUNCTION_BLOCK BusProbe
+VAR
+    _bus : DINT := 0;
+    _echo : DINT := 0;
+END_VAR
+METHOD PUBLIC init
+VAR_INPUT
+    bus_id : DINT;
+    sda_pin : DINT;
+    scl_pin : DINT;
+    echo_pin : DINT;
+END_VAR
+    THIS._bus := I2C_INIT(bus_id, sda_pin, scl_pin, 400000);
+    THIS._echo := echo_pin;
+    PIN_CONFIG(THIS._echo, 0, 0);
+END_METHOD
+METHOD PUBLIC ping : DINT
+VAR_INPUT
+    addr : DINT;
+    byte_val : DINT;
+END_VAR
+    I2C_WRITE_BYTE(THIS._bus, addr, byte_val);
+    ping := PULSE_IN_US(THIS._echo, TRUE, 30000);
+    RETURN;
+END_METHOD
+END_FUNCTION_BLOCK
+
+VAR_GLOBAL
+    valve : ServoValve;
+    pot : PotSetpoint;
+    btn : ToggleButton;
+    probe : BusProbe;
+    setpoint_out : DINT := 0;
+    pulse_out : DINT := 0;
+    btn_was_pressed : BOOL := FALSE;
+END_VAR
+
+PROGRAM OB_STARTUP
+    valve.init(15, 12, 1638, 8192);
+    pot.init(26, 100, 20);
+    btn.init(19, 10);
+    probe.init(0, 0, 1, 14);
+END_PROGRAM
+
+PROGRAM OB_MAIN
+    IF btn.pressed() THEN
+        btn_was_pressed := TRUE;
+        valve.toggle();
+    END_IF;
+    setpoint_out := pot.read_setpoint_cm();
+    pulse_out := probe.ping(39, 12);
+END_PROGRAM
+"#;
+
+    let rust_src = r#"use dendri_hal::prelude::*;
+
+pub trait SetpointSource {
+    fn read_setpoint_cm(&mut self) -> i32;
+}
+
+pub struct Valve {
+    pub is_open: bool,
+}
+
+impl Default for Valve {
+    fn default() -> Self {
+        Self { is_open: false }
+    }
+}
+
+impl Valve {
+    pub fn set_open(&mut self, opened: bool) {}
+
+    pub fn toggle(&mut self) {
+        self.set_open(!self.is_open);
+    }
+}
+
+pub struct ServoValve {
+    pub base: Valve,
+    pub _pwm: i32,
+    pub _led: i32,
+    pub _min: i32,
+    pub _max: i32,
+}
+
+impl Default for ServoValve {
+    fn default() -> Self {
+        Self {
+            base: Valve::default(),
+            _pwm: 0,
+            _led: 0,
+            _min: 0,
+            _max: 0,
+        }
+    }
+}
+
+impl core::ops::Deref for ServoValve {
+    type Target = Valve;
+    fn deref(&self) -> &Self::Target { &self.base }
+}
+
+impl core::ops::DerefMut for ServoValve {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.base }
+}
+
+impl ServoValve {
+    pub fn init(&mut self, servo_pin: i32, led_pin: i32, min_duty: i32, max_duty: i32) {
+        self._pwm = servo_pin;
+        pwm_set_freq(self._pwm, 50);
+        self._led = led_pin;
+        pin_config(self._led, 1, 0);
+        self._min = min_duty;
+        self._max = max_duty;
+        self.is_open = false;
+        self.set_open(false);
+    }
+
+    fn _angle(&mut self, a: i32) {
+        let clamped: i32 = (0).max((180).min(a));
+        let duty: i32 = ((self._min as f32) + (((self._max - self._min) as f32) * ((clamped as f32) / 180.0))) as i32;
+        pwm_write_u16(self._pwm, duty);
+    }
+
+    pub fn set_open(&mut self, opened: bool) {
+        self.is_open = to_bool(opened);
+        self._angle(if opened { 180 } else { 0 });
+        digital_write(self._led, opened);
+    }
+}
+
+pub struct PotSetpoint {
+    pub _adc: i32,
+    pub _h: i32,
+    pub _min: i32,
+}
+
+impl Default for PotSetpoint {
+    fn default() -> Self {
+        Self { _adc: 0, _h: 0, _min: 0 }
+    }
+}
+
+impl PotSetpoint {
+    pub fn init(&mut self, pin: i32, tank_height: i32, min_level: i32) {
+        self._adc = pin;
+        self._h = tank_height;
+        self._min = min_level;
+    }
+}
+
+impl SetpointSource for PotSetpoint {
+    fn read_setpoint_cm(&mut self) -> i32 {
+        let t: i32 = (((adc_read_u16(self._adc) as f32) / 65535.0) * (self._h as f32)) as i32;
+        return if t <= self._min { self._min + 1 } else { t };
+    }
+}
+
+pub struct ToggleButton {
+    pub _pin: i32,
+    pub _db: i32,
+    pub _last: u32,
+    pub _flag: bool,
+}
+
+impl Default for ToggleButton {
+    fn default() -> Self {
+        Self { _pin: 0, _db: 0, _last: 0, _flag: false }
+    }
+}
+
+impl ToggleButton {
+    pub fn init(&mut self, pin: i32, debounce_ms: i32) {
+        self._pin = pin;
+        pin_config(self._pin, 0, 2);
+        self._db = debounce_ms;
+        self._last = millis();
+        self._flag = false;
+        irq_attach(self._pin, 1, "_isr");
+    }
+
+    fn _isr(&mut self, pin: i32) {
+        let now: u32 = millis();
+        if now.wrapping_sub(self._last) > (self._db as u32) {
+            self._flag = true;
+            self._last = now;
+        }
+    }
+
+    pub fn pressed(&mut self) -> bool {
+        if self._flag {
+            self._flag = false;
+            return true;
+        }
+        return false;
+    }
+}
+
+pub struct BusProbe {
+    pub _bus: i32,
+    pub _echo: i32,
+}
+
+impl Default for BusProbe {
+    fn default() -> Self {
+        Self { _bus: 0, _echo: 0 }
+    }
+}
+
+impl BusProbe {
+    pub fn init(&mut self, bus_id: i32, sda_pin: i32, scl_pin: i32, echo_pin: i32) {
+        self._bus = i2c_init(bus_id, sda_pin, scl_pin, 400000);
+        self._echo = echo_pin;
+        pin_config(self._echo, 0, 0);
+    }
+
+    pub fn ping(&mut self, addr: i32, byte_val: i32) -> i32 {
+        i2c_write_byte(self._bus, addr, byte_val);
+        return pulse_in_us(self._echo, true, 30000);
+    }
+}
+
+pub fn main() {
+    let mut valve = ServoValve::new(15, 12, 1638, 8192);
+    let mut pot = PotSetpoint::new(26, 100, 20);
+    let mut btn = ToggleButton::new(19, 10);
+    let mut probe = BusProbe::new(0, 0, 1, 14);
+    let mut setpoint_out: i32 = 0;
+    let mut pulse_out: i32 = 0;
+    let mut btn_was_pressed: bool = false;
+    loop {
+        if btn.pressed() {
+            btn_was_pressed = true;
+            valve.toggle();
+        }
+        setpoint_out = pot.read_setpoint_cm();
+        pulse_out = probe.ping(39, 12);
+    }
+}
+"#;
+
+    let frontends: [(&str, AuthoringLanguage, &dyn LanguageFrontend); 4] = [
+        ("micropython", AuthoringLanguage::Micropython, &mpy_fe),
+        ("cpp", AuthoringLanguage::Cpp, &cpp_fe),
+        ("st", AuthoringLanguage::St, &st_fe),
+        ("rust", AuthoringLanguage::Rust, &rust_fe),
+    ];
+    let sources: [(&str, AuthoringLanguage, &str); 4] = [
+        ("micropython", AuthoringLanguage::Micropython, mpy_src),
+        ("cpp", AuthoringLanguage::Cpp, cpp_src),
+        ("st", AuthoringLanguage::St, st_src),
+        ("rust", AuthoringLanguage::Rust, rust_src),
+    ];
+
+    let run_c12 = |board: &Board, label: &str| {
+        let Some(mut vm) = build_vm(board, &ctx) else {
+            panic!("{label}: BoardVm build failed");
+        };
+        let mut io = MemoryBoardIo::default();
+        io.set_analog_in("GP26", 500_000_000, dendri_ast::AnalogStatus::Ok);
+        io.set_pulse_in_us("GP14", 1_160);
+        vm.boot(&mut io)
+            .unwrap_or_else(|e| panic!("{label}: boot failed: {e:?}"));
+        assert_eq!(io.pwm_freqs.get("GP15"), Some(&50), "{label}: pwm freq");
+        assert_eq!(
+            io.pin_configs.get("GP12"),
+            Some(&(1, 0)),
+            "{label}: led cfg"
+        );
+        assert_eq!(
+            io.pin_configs.get("GP19"),
+            Some(&(0, 2)),
+            "{label}: btn cfg"
+        );
+        assert_eq!(
+            io.digital_outputs.get("GP12"),
+            Some(&false),
+            "{label}: led init low"
+        );
+        assert_eq!(
+            io.i2c_configs.get(&0),
+            Some(&("GP0".to_owned(), "GP1".to_owned(), 400_000)),
+            "{label}: i2c cfg"
+        );
+        assert_eq!(vm.dynamic_method_irqs().len(), 1, "{label}: 1 dynamic IRQ");
+
+        // Tick 1: before button press
+        step_board(&mut vm, board, &mut io);
+        assert_eq!(
+            read_int_global(&vm, "setpoint_out"),
+            50,
+            "{label}: setpoint"
+        );
+        assert_eq!(read_int_global(&vm, "pulse_out"), 1_160, "{label}: pulse");
+        assert_eq!(
+            vm.get_global("btn_was_pressed"),
+            Some(&Value::Bool(false)),
+            "{label}: btn false before IRQ"
+        );
+        assert_eq!(io.i2c_tx_log, vec![(0, 39, 12)], "{label}: i2c tx");
+
+        // Advance time beyond debounce_ms=10 and fire GP19 Rising edge
+        vm.sync_to_time_us(50_000);
+        let fired = vm
+            .trigger_dynamic_irq("GP19", dendri_ast::InterruptEdge::Rising, &mut io)
+            .unwrap_or_else(|e| panic!("{label}: dynamic IRQ failed: {e:?}"));
+        assert_eq!(fired, 1, "{label}: IRQ fired");
+
+        // Tick 2: button consumed -> valve toggled OPEN -> LED HIGH + servo PWM ~12.5%
+        step_board(&mut vm, board, &mut io);
+        assert_eq!(
+            vm.get_global("btn_was_pressed"),
+            Some(&Value::Bool(true)),
+            "{label}: btn true after IRQ"
+        );
+        assert_eq!(
+            io.digital_outputs.get("GP12"),
+            Some(&true),
+            "{label}: led HIGH after toggle"
+        );
+        let servo_duty = io.pwm_outputs.get("GP15").copied().unwrap_or(0);
+        assert!(
+            (124_900_000..=125_100_000).contains(&servo_duty),
+            "{label}: expected ~12.5% servo duty (8192/65535), got {servo_duty}"
+        );
+    };
+
+    for (src_name, src_lang, src_code) in sources {
+        let src_fe = frontends
+            .iter()
+            .find(|(n, _, _)| *n == src_name)
+            .expect("src frontend")
+            .2;
+        let parsed = src_fe
+            .parse(src_code, &ctx)
+            .unwrap_or_else(|e| panic!("c12 parse {src_name} failed:\n{src_code}\n{e:#?}"));
+        assert!(
+            collect_foreign_sites(&parsed.value.program).is_empty(),
+            "c12 source `{src_name}` must have ZERO Foreign nodes, got: {:#?}",
+            collect_foreign_sites(&parsed.value.program)
+        );
+        let src_proj = wrap_board(
+            "pico_c12",
+            "raspberry-pi-pico",
+            src_lang,
+            ExecutionKind::Cooperative,
+            None,
+            &parsed.value,
+        );
+        assert_valid(&src_proj, &format!("c12:src:{src_name}"));
+        run_c12(&src_proj.boards[0], &format!("c12:src:{src_name}"));
+
+        // Full 4x4 cross-language translation matrix (16 directed pairs!)
+        for &(dst_name, dst_lang, dst_fe) in &frontends {
+            let emitted = dst_fe
+                .emit(&parsed.value, &ctx)
+                .unwrap_or_else(|e| panic!("c12 emit {src_name} -> {dst_name} failed: {e:#?}"));
+            let reparsed = dst_fe.parse(&emitted.value, &ctx).unwrap_or_else(|e| {
+                panic!(
+                    "c12 re-parse {src_name} -> {dst_name} failed:\n{}\n{e:#?}",
+                    emitted.value
+                )
+            });
+            assert!(
+                collect_foreign_sites(&reparsed.value.program).is_empty(),
+                "c12 {src_name} -> {dst_name} must have ZERO Foreign nodes:\n{}\n{:#?}",
+                emitted.value,
+                collect_foreign_sites(&reparsed.value.program)
+            );
+            let dst_proj = wrap_board(
+                "pico_c12",
+                "raspberry-pi-pico",
+                dst_lang,
+                ExecutionKind::Cooperative,
+                None,
+                &reparsed.value,
+            );
+            assert_valid(&dst_proj, &format!("c12:{src_name}->{dst_name}"));
+            run_c12(&dst_proj.boards[0], &format!("c12:{src_name}->{dst_name}"));
         }
     }
 }

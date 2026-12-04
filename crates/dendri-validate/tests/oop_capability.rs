@@ -498,3 +498,156 @@ body_kind = "statements"
     );
     Ok(())
 }
+
+#[test]
+fn portable_hal_primitives_and_irq_attach_validation() -> Result<(), Box<dyn std::error::Error>> {
+    let valid = r#"
+[project]
+schema_version = "2.0"
+asl_version = "0.1.0"
+requires = ["asl-core@1", "asl-oop@1"]
+name = "PortableHalValid"
+
+[[boards]]
+id = "pico_1"
+profile = "raspberry-pi-pico"
+authoring_language = "micropython"
+execution = "cooperative"
+
+[boards.program]
+imports = ["std.mpy.*"]
+
+[[boards.program.data]]
+id = "n_g_btn"
+name = "btn"
+scope = "var"
+ty = { kind = "fb", fb_kind = { name = "user", fb_name = "ToggleButton" } }
+
+[[boards.program.pous]]
+id = "n_fb_btn"
+name = "ToggleButton"
+kind = { pou_kind = "fb" }
+body_kind = "statements"
+
+[[boards.program.pous.locals]]
+id = "n_l_pin"
+name = "_pin"
+scope = "var"
+ty = { kind = "scalar", ty = { name = "dint" } }
+initial = "19"
+
+[[boards.program.pous.locals]]
+id = "n_l_bus"
+name = "_bus"
+scope = "var"
+ty = { kind = "scalar", ty = { name = "dint" } }
+initial = "0"
+
+[[boards.program.pous.locals]]
+id = "n_l_flag"
+name = "_flag"
+scope = "var"
+ty = { kind = "scalar", ty = { name = "bool" } }
+initial = "false"
+
+[[boards.program.pous]]
+id = "n_m_init"
+name = "init"
+kind = { pou_kind = "method", owner_fb = "ToggleButton", access = "public", return_type = { kind = "void" } }
+body_kind = "statements"
+[[boards.program.pous.body]]
+kind = "call"
+id = "n_s1"
+callee = "PIN_CONFIG"
+args = [{ value = "THIS._pin" }, { value = "0" }, { value = "2" }]
+[[boards.program.pous.body]]
+kind = "call"
+id = "n_s2"
+callee = "PWM_SET_FREQ"
+args = [{ value = "15" }, { value = "50" }]
+[[boards.program.pous.body]]
+kind = "call"
+id = "n_s3"
+callee = "PWM_WRITE_U16"
+args = [{ value = "15" }, { value = "4915" }]
+[[boards.program.pous.body]]
+kind = "assign"
+id = "n_s4"
+target = "THIS._bus"
+value = "I2C_INIT(0, 0, 1, 400000)"
+[[boards.program.pous.body]]
+kind = "assign"
+id = "n_s5"
+target = "THIS._flag"
+value = "I2C_WRITE_BYTE(THIS._bus, 39, 8) AND (ADC_READ_U16(26) >= 0) AND (PULSE_IN_US(14, true, 30000) >= 0)"
+[[boards.program.pous.body]]
+kind = "call"
+id = "n_s6"
+callee = "IRQ_ATTACH"
+args = [{ value = "THIS._pin" }, { value = "1" }, { value = "\"_isr\"" }]
+
+[[boards.program.pous]]
+id = "n_m_isr"
+name = "_isr"
+kind = { pou_kind = "method", owner_fb = "ToggleButton", access = "private", return_type = { kind = "void" } }
+body_kind = "statements"
+[[boards.program.pous.params]]
+name = "pin"
+direction = "in"
+ty = { kind = "scalar", ty = { name = "dint" } }
+[[boards.program.pous.body]]
+kind = "assign"
+id = "n_i1"
+target = "THIS._flag"
+value = "true"
+
+[[boards.program.pous]]
+id = "n_ob_startup"
+name = "OB_STARTUP"
+kind = { pou_kind = "ob", ob = { type = "startup" } }
+body_kind = "statements"
+[[boards.program.pous.body]]
+kind = "method_call"
+id = "n_st1"
+receiver = "btn"
+method = "init"
+args = []
+
+[[boards.program.pous]]
+id = "n_ob_main"
+name = "OB_MAIN"
+kind = { pou_kind = "ob", ob = { type = "main" } }
+body_kind = "statements"
+"#;
+    let proj = load_project_str(valid, None).map_err(|e| format!("{e:?}"))?;
+    let cat = MemoryProfileCatalog::builtin_reference();
+    let bag = validate_project(&proj, &cat, &ValidateOptions::default());
+    assert!(
+        bag.all().is_empty(),
+        "expected zero diagnostics for valid Phase 3 HAL + IRQ_ATTACH, got: {:#?}",
+        bag.all()
+    );
+
+    let missing_isr = valid.replace("\"_isr\"", "\"_missing_handler\"");
+    let missing_codes = validate_toml(&missing_isr)?;
+    assert!(
+        missing_codes.contains(&ErrorCode::ErrUnresolvedIsr),
+        "expected ERR_UNRESOLVED_ISR for missing IRQ_ATTACH handler, got: {missing_codes:?}"
+    );
+
+    let blocking_isr = valid
+        .replace(
+            "target = \"THIS._flag\"\nvalue = \"true\"",
+            "callee = \"WAIT_TIME\"\nargs = [{ value = \"10\" }]",
+        )
+        .replace(
+            "kind = \"assign\"\nid = \"n_i1\"",
+            "kind = \"call\"\nid = \"n_i1\"",
+        );
+    let blocking_codes = validate_toml(&blocking_isr)?;
+    assert!(
+        blocking_codes.contains(&ErrorCode::ErrIsrForbiddenOp),
+        "expected ERR_ISR_FORBIDDEN_OP for blocking WAIT_TIME inside IRQ handler, got: {blocking_codes:?}"
+    );
+    Ok(())
+}

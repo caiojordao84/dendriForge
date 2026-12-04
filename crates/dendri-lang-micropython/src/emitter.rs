@@ -212,18 +212,35 @@ impl<'a> MpyEmitter<'a> {
                     | HardwareKind::AnalogIn
                     | HardwareKind::PwmOut
             )
-        }) || foreign_texts.iter().any(|t| contains_ident_token(t, "Pin"));
+        }) || program_uses_any_callee(
+            prog,
+            &[
+                "PIN_CONFIG",
+                "DIGITAL_READ",
+                "DIGITAL_WRITE",
+                "PWM_SET_FREQ",
+                "PWM_WRITE_U16",
+                "ADC_READ_U16",
+                "PULSE_IN_US",
+                "I2C_INIT",
+                "IRQ_ATTACH",
+            ],
+        ) || foreign_texts.iter().any(|t| contains_ident_token(t, "Pin"));
         let has_adc = prog
             .hardware
             .iter()
             .any(|h| h.kind == HardwareKind::AnalogIn)
+            || program_uses_any_callee(prog, &["ADC_READ_U16"])
             || foreign_texts.iter().any(|t| contains_ident_token(t, "ADC"));
         let has_pwm = prog.hardware.iter().any(|h| h.kind == HardwareKind::PwmOut)
+            || program_uses_any_callee(prog, &["PWM_SET_FREQ", "PWM_WRITE_U16"])
             || foreign_texts.iter().any(|t| contains_ident_token(t, "PWM"));
-        let has_i2c = foreign_texts.iter().any(|t| contains_ident_token(t, "I2C"));
-        let has_pulse = foreign_texts
-            .iter()
-            .any(|t| contains_ident_token(t, "time_pulse_us"));
+        let has_i2c = program_uses_any_callee(prog, &["I2C_INIT"])
+            || foreign_texts.iter().any(|t| contains_ident_token(t, "I2C"));
+        let has_pulse = program_uses_any_callee(prog, &["PULSE_IN_US"])
+            || foreign_texts
+                .iter()
+                .any(|t| contains_ident_token(t, "time_pulse_us"));
         if has_pin {
             machine_syms.push("Pin");
         }
@@ -1078,6 +1095,29 @@ impl<'a> MpyEmitter<'a> {
         self.format_expr(expr)
     }
 
+    fn format_i2c_write_byte(&mut self, args: &[CallArg]) -> Result<String, Vec<Diagnostic>> {
+        let bus_expr = args
+            .first()
+            .map(|a| a.value.clone())
+            .unwrap_or_else(dummy_expr);
+        let addr_expr = args
+            .get(1)
+            .map(|a| a.value.clone())
+            .unwrap_or_else(dummy_expr);
+        let data_expr = args
+            .get(2)
+            .map(|a| a.value.clone())
+            .unwrap_or_else(dummy_expr);
+        let bus_s = self.format_expr(&bus_expr)?;
+        let addr_s = self.format_expr(&addr_expr)?;
+        let data_s = self.format_expr(&data_expr)?;
+        if matches!(bus_expr.kind, ExprKind::Literal(_)) {
+            Ok(format!("i2c_write_byte({bus_s}, {addr_s}, {data_s})"))
+        } else {
+            Ok(format!("{bus_s}.writeto({addr_s}, bytearray([{data_s}]))"))
+        }
+    }
+
     fn format_call_stmt(
         &mut self,
         callee: &str,
@@ -1085,18 +1125,127 @@ impl<'a> MpyEmitter<'a> {
     ) -> Result<String, Vec<Diagnostic>> {
         match callee {
             "DIGITAL_WRITE" if args.len() == 2 => {
+                let pin_expr = args
+                    .first()
+                    .map(|a| a.value.clone())
+                    .unwrap_or_else(dummy_expr);
+                let is_static_hw = matches!(
+                    &pin_expr.kind,
+                    ExprKind::Ident(l) if self.hw_labels.contains(l.as_str())
+                );
+                let pin = self.format_pin_arg(&pin_expr)?;
+                let val_expr = &args
+                    .get(1)
+                    .map(|a| a.value.clone())
+                    .unwrap_or_else(dummy_expr);
+                let val = self.format_expr(val_expr)?;
+                if is_static_hw {
+                    Ok(format!("{pin}.value({val})"))
+                } else {
+                    Ok(format!("Pin({pin}).value({val})"))
+                }
+            }
+            "PIN_CONFIG" if args.len() == 3 => {
+                let pin_expr = args
+                    .first()
+                    .map(|a| a.value.clone())
+                    .unwrap_or_else(dummy_expr);
+                let mode_expr = args
+                    .get(1)
+                    .map(|a| a.value.clone())
+                    .unwrap_or_else(dummy_expr);
+                let pull_expr = args
+                    .get(2)
+                    .map(|a| a.value.clone())
+                    .unwrap_or_else(dummy_expr);
+                let pin = self.format_pin_arg(&pin_expr)?;
+                if let (ExprKind::Literal(Literal::Int(m)), ExprKind::Literal(Literal::Int(p))) =
+                    (&mode_expr.kind, &pull_expr.kind)
+                {
+                    let cfg = match (*m, *p) {
+                        (1, 0) => Some(format!("Pin({pin}, Pin.OUT)")),
+                        (0, 0) => Some(format!("Pin({pin}, Pin.IN)")),
+                        (0, 1) => Some(format!("Pin({pin}, Pin.IN, Pin.PULL_UP)")),
+                        (0, 2) => Some(format!("Pin({pin}, Pin.IN, Pin.PULL_DOWN)")),
+                        (2, 0) => Some(format!("Pin({pin}, Pin.OPEN_DRAIN)")),
+                        _ => None,
+                    };
+                    if let Some(s) = cfg {
+                        return Ok(s);
+                    }
+                }
+                let ms = self.format_expr(&mode_expr)?;
+                let ps = self.format_expr(&pull_expr)?;
+                Ok(format!("Pin({pin}, {ms}, {ps})"))
+            }
+            "PWM_SET_FREQ" if args.len() == 2 => {
                 let pin = self.format_pin_arg(
                     &args
                         .first()
                         .map(|a| a.value.clone())
                         .unwrap_or_else(dummy_expr),
                 )?;
-                let val_expr = &args
+                let freq = self.format_expr(
+                    &args
+                        .get(1)
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                Ok(format!("PWM(Pin({pin})).freq({freq})"))
+            }
+            "PWM_WRITE_U16" if args.len() == 2 => {
+                let pin = self.format_pin_arg(
+                    &args
+                        .first()
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                let duty = self.format_expr(
+                    &args
+                        .get(1)
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                Ok(format!("PWM(Pin({pin})).duty_u16({duty})"))
+            }
+            "I2C_WRITE_BYTE" if args.len() == 3 => self.format_i2c_write_byte(args),
+            "IRQ_ATTACH" if args.len() == 3 => {
+                let pin = self.format_pin_arg(
+                    &args
+                        .first()
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                let edge_expr = args
                     .get(1)
                     .map(|a| a.value.clone())
                     .unwrap_or_else(dummy_expr);
-                let val = self.format_expr(val_expr)?;
-                Ok(format!("{pin}.value({val})"))
+                let edge_s = if let ExprKind::Literal(Literal::Int(e)) = &edge_expr.kind {
+                    match *e {
+                        0 => "Pin.IRQ_FALLING".to_owned(),
+                        1 => "Pin.IRQ_RISING".to_owned(),
+                        2 => "Pin.IRQ_RISING | Pin.IRQ_FALLING".to_owned(),
+                        _ => self.format_expr(&edge_expr)?,
+                    }
+                } else {
+                    self.format_expr(&edge_expr)?
+                };
+                let handler_expr = args
+                    .get(2)
+                    .map(|a| a.value.clone())
+                    .unwrap_or_else(dummy_expr);
+                let handler_s = if let ExprKind::Literal(Literal::String(h)) = &handler_expr.kind {
+                    if self.in_method_owner.is_some() {
+                        format!("self.{h}")
+                    } else {
+                        h.clone()
+                    }
+                } else {
+                    self.format_expr(&handler_expr)?
+                };
+                Ok(format!(
+                    "Pin({pin}).irq(trigger={edge_s}, handler={handler_s})"
+                ))
             }
             "PWM_WRITE" if args.len() == 2 => {
                 let pin = self.format_pin_arg(
@@ -1234,7 +1383,13 @@ impl<'a> MpyEmitter<'a> {
                     BinaryOp::Add => "+",
                     BinaryOp::Sub => "-",
                     BinaryOp::Mul => "*",
-                    BinaryOp::Div => "//",
+                    BinaryOp::Div => {
+                        if expr_looks_float(left) || expr_looks_float(right) {
+                            "/"
+                        } else {
+                            "//"
+                        }
+                    }
                     BinaryOp::Mod => "%",
                     BinaryOp::Eq => "==",
                     BinaryOp::Ne => "!=",
@@ -1293,14 +1448,84 @@ impl<'a> MpyEmitter<'a> {
     ) -> Result<String, Vec<Diagnostic>> {
         match callee {
             "DIGITAL_READ" if args.len() == 1 => {
+                let pin_expr = args
+                    .first()
+                    .map(|a| a.value.clone())
+                    .unwrap_or_else(dummy_expr);
+                let is_static_hw = matches!(
+                    &pin_expr.kind,
+                    ExprKind::Ident(l) if self.hw_labels.contains(l.as_str())
+                );
+                let p = self.format_pin_arg(&pin_expr)?;
+                if is_static_hw {
+                    Ok(format!("{p}.value()"))
+                } else {
+                    Ok(format!("Pin({p}).value()"))
+                }
+            }
+            "ADC_READ_U16" if args.len() == 1 => {
                 let p = self.format_pin_arg(
                     &args
                         .first()
                         .map(|a| a.value.clone())
                         .unwrap_or_else(dummy_expr),
                 )?;
-                Ok(format!("{p}.value()"))
+                Ok(format!("ADC(Pin({p})).read_u16()"))
             }
+            "PULSE_IN_US" if args.len() == 3 => {
+                let p = self.format_pin_arg(
+                    &args
+                        .first()
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                let lvl_expr = args
+                    .get(1)
+                    .map(|a| a.value.clone())
+                    .unwrap_or_else(dummy_expr);
+                let lvl = if let ExprKind::Literal(Literal::Bool(b)) = &lvl_expr.kind {
+                    if *b { "1".to_owned() } else { "0".to_owned() }
+                } else {
+                    self.format_expr(&lvl_expr)?
+                };
+                let to = self.format_expr(
+                    &args
+                        .get(2)
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                Ok(format!("time_pulse_us(Pin({p}), {lvl}, {to})"))
+            }
+            "I2C_INIT" if args.len() == 4 => {
+                let bus = self.format_expr(
+                    &args
+                        .first()
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                let sda = self.format_pin_arg(
+                    &args
+                        .get(1)
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                let scl = self.format_pin_arg(
+                    &args
+                        .get(2)
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                let freq = self.format_expr(
+                    &args
+                        .get(3)
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                Ok(format!(
+                    "I2C({bus}, sda=Pin({sda}), scl=Pin({scl}), freq={freq})"
+                ))
+            }
+            "I2C_WRITE_BYTE" if args.len() == 3 => self.format_i2c_write_byte(args),
             "ANALOG_TO_CODE" if args.len() == 2 => {
                 let src_expr = &args
                     .first()
@@ -1366,7 +1591,7 @@ impl<'a> MpyEmitter<'a> {
                 )?;
                 Ok(format!("{p}.read_u16()"))
             }
-            "DINT_TO_REAL" if args.len() == 1 => {
+            "DINT_TO_REAL" | "TO_REAL" if args.len() == 1 => {
                 let v = self.format_expr(
                     &args
                         .first()
@@ -1375,7 +1600,18 @@ impl<'a> MpyEmitter<'a> {
                 )?;
                 Ok(format!("float({v})"))
             }
-            "REAL_TO_DINT" | "INT_TO_DINT" | "BOOL_TO_INT" if args.len() == 1 => {
+            "TO_BOOL" if args.len() == 1 => {
+                let v = self.format_expr(
+                    &args
+                        .first()
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                Ok(format!("bool({v})"))
+            }
+            "TO_DINT" | "TO_UDINT" | "REAL_TO_DINT" | "INT_TO_DINT" | "BOOL_TO_INT"
+                if args.len() == 1 =>
+            {
                 let v = self.format_expr(
                     &args
                         .first()
@@ -1900,4 +2136,22 @@ fn contains_ident_token(haystack: &str, needle: &str) -> bool {
         start = idx.saturating_add(1);
     }
     false
+}
+
+fn expr_looks_float(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Literal(Literal::Float(_)) => true,
+        ExprKind::Call { callee, .. } => matches!(
+            callee.as_str(),
+            "DINT_TO_REAL" | "TO_REAL" | "SIN" | "COS" | "TAN" | "SQRT" | "EXP" | "LN"
+        ),
+        ExprKind::Binary { left, right, .. } => expr_looks_float(left) || expr_looks_float(right),
+        ExprKind::Unary { operand, .. } => expr_looks_float(operand),
+        ExprKind::Literal(_)
+        | ExprKind::Ident(_)
+        | ExprKind::Field { .. }
+        | ExprKind::Index { .. }
+        | ExprKind::MethodCall { .. }
+        | ExprKind::Foreign { .. } => false,
+    }
 }

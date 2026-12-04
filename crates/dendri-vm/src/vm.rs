@@ -54,6 +54,18 @@ struct SfcRuntimeState {
     s_latched_coils: BTreeSet<String>,
 }
 
+/// Dynamically attached hardware edge interrupt registered via `IRQ_ATTACH(pin, edge, handler)`
+/// inside a Function Block method (e.g., `ToggleButton._isr`) or standalone function.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DynamicMethodIrq {
+    pub pin: String,
+    pub pin_num: i32,
+    pub edge: InterruptEdge,
+    pub target_lvalue: Option<LValue>,
+    pub fb_name: Option<String>,
+    pub handler_name: String,
+}
+
 /// Deterministic single-board ASL v2 virtual machine.
 #[derive(Debug, Clone)]
 pub struct BoardVm {
@@ -102,6 +114,8 @@ pub struct BoardVm {
     active_sfc_eval_chart: Option<usize>,
     /// Frozen pre-evolution active steps snapshot for Rule 5 receptivity evaluation.
     frozen_sfc_steps: Option<BTreeSet<String>>,
+    /// Dynamically registered edge IRQs attached via `IRQ_ATTACH` (e.g. `ToggleButton._isr`).
+    dynamic_method_irqs: Vec<DynamicMethodIrq>,
 }
 
 impl BoardVm {
@@ -146,6 +160,7 @@ impl BoardVm {
             io_write_occurred: false,
             active_sfc_eval_chart: None,
             frozen_sfc_steps: None,
+            dynamic_method_irqs: Vec::new(),
         };
 
         // Pre-populate zero/default values for all globals in topological order
@@ -249,6 +264,12 @@ impl BoardVm {
     #[must_use]
     pub fn hardware_interrupts(&self) -> &[(usize, String, InterruptEdge, u8)] {
         &self.compiled.hw_ints
+    }
+
+    /// Returns dynamically registered FB-method/function hardware interrupts attached via `IRQ_ATTACH`.
+    #[must_use]
+    pub fn dynamic_method_irqs(&self) -> &[DynamicMethodIrq] {
+        &self.dynamic_method_irqs
     }
 
     /// Returns registered communication event OBs `(pou_idx, bus_id)` (`OB50`).
@@ -604,6 +625,80 @@ impl BoardVm {
             self.run_interrupt_ob(pou_idx, io)?;
         }
         Ok(())
+    }
+
+    /// Dispatches all dynamic IRQs attached via `IRQ_ATTACH` matching `pin` and `edge`,
+    /// preserving any suspended cooperative `OB_MAIN` call stack and writing back mutated FB state.
+    pub fn trigger_dynamic_irq(
+        &mut self,
+        pin: &str,
+        edge: InterruptEdge,
+        io: &mut dyn BoardIoInterface,
+    ) -> Result<usize, RuntimeError> {
+        if !self.started {
+            self.boot(io)?;
+        }
+        let matching: Vec<DynamicMethodIrq> = self
+            .dynamic_method_irqs
+            .iter()
+            .filter(|irq| irq.pin == pin && (irq.edge == edge || irq.edge == InterruptEdge::Change))
+            .cloned()
+            .collect();
+        if matching.is_empty() {
+            return Ok(0);
+        }
+        let saved_stack = std::mem::take(&mut self.stack);
+        let saved_budget = self.budget_remaining;
+        let mut count = 0usize;
+        let res = (|| -> Result<(), RuntimeError> {
+            for irq in matching {
+                self.budget_remaining = self.config.max_steps_per_scan;
+                if let (Some(fb_name), Some(target_lv)) = (&irq.fb_name, &irq.target_lvalue) {
+                    let Some(&pou_idx) = self
+                        .compiled
+                        .fb_methods
+                        .get(&(fb_name.clone(), irq.handler_name.clone()))
+                    else {
+                        continue;
+                    };
+                    let recv_val = self.read_lvalue(target_lv, io)?;
+                    let params = self
+                        .compiled
+                        .pous
+                        .get(pou_idx)
+                        .map(|p| p.params.clone())
+                        .unwrap_or_default();
+                    let mut bound = BTreeMap::new();
+                    bound.insert("THIS".to_owned(), recv_val);
+                    if let Some(first_param) = params.first() {
+                        bound.insert(first_param.name.clone(), Value::Dint(irq.pin_num));
+                    }
+                    let writebacks = vec![("THIS".to_owned(), target_lv.clone())];
+                    self.push_frame_with_writebacks(pou_idx, bound, writebacks, io)?;
+                    let _ = self.run_stack_until_yield_or_done(io)?;
+                    count = count.saturating_add(1);
+                } else if let Some(&pou_idx) = self.compiled.pou_by_name.get(&irq.handler_name) {
+                    let params = self
+                        .compiled
+                        .pous
+                        .get(pou_idx)
+                        .map(|p| p.params.clone())
+                        .unwrap_or_default();
+                    let mut bound = BTreeMap::new();
+                    if let Some(first_param) = params.first() {
+                        bound.insert(first_param.name.clone(), Value::Dint(irq.pin_num));
+                    }
+                    self.push_frame(pou_idx, bound, io)?;
+                    let _ = self.run_stack_until_yield_or_done(io)?;
+                    count = count.saturating_add(1);
+                }
+            }
+            Ok(())
+        })();
+        self.stack = saved_stack;
+        self.budget_remaining = saved_budget;
+        res?;
+        Ok(count)
     }
 
     fn advance_unticked_timers(&mut self, dt_us: i64) {
@@ -1951,8 +2046,19 @@ impl BoardVm {
                 let arg = args.first().ok_or_else(|| {
                     RuntimeError::TypeError("DIGITAL_READ expects pin".to_owned())
                 })?;
-                if let ExprKind::Ident(label) = &arg.value.kind {
+                if let ExprKind::Ident(label) = &arg.value.kind
+                    && self.compiled.hardware.contains_key(label)
+                {
                     return self.read_hardware_label(label, io);
+                }
+                if let Ok((pin, _)) = self.resolve_pin_arg_with_num(&arg.value, io, expr_depth) {
+                    if self.in_plc_scan
+                        && let Some(&b) = self.pii_digital.get(&pin)
+                    {
+                        return Ok(Value::Bool(b));
+                    }
+                    let level = io.read_digital(&pin);
+                    return Ok(Value::Bool(self.resolve_digital_level(&pin, level)));
                 }
                 let v = self.eval_expr(&arg.value, io, expr_depth)?;
                 Ok(Value::Bool(v.as_bool()?))
@@ -1966,8 +2072,197 @@ impl BoardVm {
                     RuntimeError::TypeError("DIGITAL_WRITE expects 2 args".to_owned())
                 })?;
                 let high = self.eval_expr(&val_arg.value, io, expr_depth)?.as_bool()?;
-                let pin = self.resolve_pin_arg(&pin_arg.value)?;
+                let pin = self.resolve_pin_arg(&pin_arg.value, io, expr_depth)?;
                 self.emit_digital_write(&pin, high, io);
+                Ok(Value::Void)
+            }
+            "PIN_CONFIG" => {
+                self.charge_step(self.config.cost.io_write_cycles)?;
+                let pin_arg = args.first().ok_or_else(|| {
+                    RuntimeError::TypeError("PIN_CONFIG expects 3 args".to_owned())
+                })?;
+                let mode_arg = args.get(1).ok_or_else(|| {
+                    RuntimeError::TypeError("PIN_CONFIG expects 3 args".to_owned())
+                })?;
+                let pull_arg = args.get(2).ok_or_else(|| {
+                    RuntimeError::TypeError("PIN_CONFIG expects 3 args".to_owned())
+                })?;
+                let pin = self.resolve_pin_arg(&pin_arg.value, io, expr_depth)?;
+                let mode = self.eval_expr(&mode_arg.value, io, expr_depth)?.as_i128()? as i32;
+                let pull = self.eval_expr(&pull_arg.value, io, expr_depth)?.as_i128()? as i32;
+                io.configure_pin(&pin, mode, pull);
+                Ok(Value::Void)
+            }
+            "PWM_SET_FREQ" => {
+                self.charge_step(self.config.cost.io_write_cycles)?;
+                let pin_arg = args.first().ok_or_else(|| {
+                    RuntimeError::TypeError("PWM_SET_FREQ expects 2 args".to_owned())
+                })?;
+                let freq_arg = args.get(1).ok_or_else(|| {
+                    RuntimeError::TypeError("PWM_SET_FREQ expects 2 args".to_owned())
+                })?;
+                let pin = self.resolve_pin_arg(&pin_arg.value, io, expr_depth)?;
+                let freq_hz = self.eval_expr(&freq_arg.value, io, expr_depth)?.as_i128()? as i32;
+                io.set_pwm_freq(&pin, freq_hz);
+                Ok(Value::Void)
+            }
+            "PWM_WRITE_U16" => {
+                self.charge_step(self.config.cost.io_write_cycles)?;
+                let pin_arg = args.first().ok_or_else(|| {
+                    RuntimeError::TypeError("PWM_WRITE_U16 expects 2 args".to_owned())
+                })?;
+                let duty_arg = args.get(1).ok_or_else(|| {
+                    RuntimeError::TypeError("PWM_WRITE_U16 expects 2 args".to_owned())
+                })?;
+                let pin = self.resolve_pin_arg(&pin_arg.value, io, expr_depth)?;
+                let raw = self.eval_expr(&duty_arg.value, io, expr_depth)?.as_i128()?;
+                let clamped_u16 = if raw < 0 {
+                    self.record_diag(
+                        ErrorCode::WarnDutyClamped,
+                        format!("PWM_WRITE_U16 duty {raw} on `{pin}` clamped to 0"),
+                    );
+                    0_u128
+                } else if raw > 65_535 {
+                    self.record_diag(
+                        ErrorCode::WarnDutyClamped,
+                        format!("PWM_WRITE_U16 duty {raw} on `{pin}` clamped to 65535"),
+                    );
+                    65_535_u128
+                } else {
+                    u128::try_from(raw).unwrap_or(0)
+                };
+                let scale = u128::from(ASL_ANALOG_FULL_SCALE);
+                let scaled = (clamped_u16.saturating_mul(scale).saturating_add(32_767)) / 65_535;
+                let duty = u32::try_from(scaled.min(scale)).unwrap_or(u32::MAX);
+                self.emit_pwm_write(&pin, duty, io);
+                Ok(Value::Void)
+            }
+            "ADC_READ_U16" => {
+                self.charge_step(self.config.cost.adc_read_cycles)?;
+                let pin_arg = args.first().ok_or_else(|| {
+                    RuntimeError::TypeError("ADC_READ_U16 expects 1 arg".to_owned())
+                })?;
+                let pin = self.resolve_pin_arg(&pin_arg.value, io, expr_depth)?;
+                let reading = if self.in_plc_scan {
+                    self.pii_analog.get(&pin).copied().unwrap_or_default()
+                } else {
+                    io.read_analog(&pin)
+                };
+                let full_scale_i32 = i32::try_from(ASL_ANALOG_FULL_SCALE).unwrap_or(1_000_000_000);
+                let clamped = reading.analog.clamp(0, full_scale_i32);
+                let scale = u128::from(ASL_ANALOG_FULL_SCALE);
+                let u16_val = (u128::try_from(clamped)
+                    .unwrap_or(0)
+                    .saturating_mul(65_535)
+                    .saturating_add(scale / 2))
+                    / scale;
+                Ok(Value::Dint(i32::try_from(u16_val).unwrap_or(65_535)))
+            }
+            "PULSE_IN_US" => {
+                self.charge_step(self.config.cost.io_read_cycles)?;
+                let pin_arg = args.first().ok_or_else(|| {
+                    RuntimeError::TypeError("PULSE_IN_US expects 3 args".to_owned())
+                })?;
+                let level_arg = args.get(1).ok_or_else(|| {
+                    RuntimeError::TypeError("PULSE_IN_US expects 3 args".to_owned())
+                })?;
+                let timeout_arg = args.get(2).ok_or_else(|| {
+                    RuntimeError::TypeError("PULSE_IN_US expects 3 args".to_owned())
+                })?;
+                let pin = self.resolve_pin_arg(&pin_arg.value, io, expr_depth)?;
+                let level = self
+                    .eval_expr(&level_arg.value, io, expr_depth)?
+                    .as_bool()?;
+                let timeout_us = self
+                    .eval_expr(&timeout_arg.value, io, expr_depth)?
+                    .as_i128()? as i32;
+                let measured = io.measure_pulse_us(&pin, level, timeout_us);
+                Ok(Value::Dint(measured))
+            }
+            "I2C_INIT" => {
+                self.charge_step(self.config.cost.io_write_cycles)?;
+                let bus_arg = args
+                    .first()
+                    .ok_or_else(|| RuntimeError::TypeError("I2C_INIT expects 4 args".to_owned()))?;
+                let sda_arg = args
+                    .get(1)
+                    .ok_or_else(|| RuntimeError::TypeError("I2C_INIT expects 4 args".to_owned()))?;
+                let scl_arg = args
+                    .get(2)
+                    .ok_or_else(|| RuntimeError::TypeError("I2C_INIT expects 4 args".to_owned()))?;
+                let freq_arg = args
+                    .get(3)
+                    .ok_or_else(|| RuntimeError::TypeError("I2C_INIT expects 4 args".to_owned()))?;
+                let bus_id = self.eval_expr(&bus_arg.value, io, expr_depth)?.as_i128()? as i32;
+                let sda = self.resolve_pin_arg(&sda_arg.value, io, expr_depth)?;
+                let scl = self.resolve_pin_arg(&scl_arg.value, io, expr_depth)?;
+                let freq_hz = self.eval_expr(&freq_arg.value, io, expr_depth)?.as_i128()? as i32;
+                io.i2c_init(bus_id, &sda, &scl, freq_hz);
+                Ok(Value::Dint(bus_id))
+            }
+            "I2C_WRITE_BYTE" => {
+                self.charge_step(self.config.cost.io_write_cycles)?;
+                let bus_arg = args.first().ok_or_else(|| {
+                    RuntimeError::TypeError("I2C_WRITE_BYTE expects 3 args".to_owned())
+                })?;
+                let addr_arg = args.get(1).ok_or_else(|| {
+                    RuntimeError::TypeError("I2C_WRITE_BYTE expects 3 args".to_owned())
+                })?;
+                let data_arg = args.get(2).ok_or_else(|| {
+                    RuntimeError::TypeError("I2C_WRITE_BYTE expects 3 args".to_owned())
+                })?;
+                let bus_id = self.eval_expr(&bus_arg.value, io, expr_depth)?.as_i128()? as i32;
+                let addr =
+                    (self.eval_expr(&addr_arg.value, io, expr_depth)?.as_i128()? & 0x7F) as u8;
+                let data =
+                    (self.eval_expr(&data_arg.value, io, expr_depth)?.as_i128()? & 0xFF) as u8;
+                let ack = io.i2c_write_byte(bus_id, addr, data);
+                Ok(Value::Bool(ack))
+            }
+            "IRQ_ATTACH" => {
+                self.charge_step(self.config.cost.io_write_cycles)?;
+                let pin_arg = args.first().ok_or_else(|| {
+                    RuntimeError::TypeError("IRQ_ATTACH expects 3 args".to_owned())
+                })?;
+                let edge_arg = args.get(1).ok_or_else(|| {
+                    RuntimeError::TypeError("IRQ_ATTACH expects 3 args".to_owned())
+                })?;
+                let handler_arg = args.get(2).ok_or_else(|| {
+                    RuntimeError::TypeError("IRQ_ATTACH expects 3 args".to_owned())
+                })?;
+                let (pin, pin_num) =
+                    self.resolve_pin_arg_with_num(&pin_arg.value, io, expr_depth)?;
+                let edge_code = self.eval_expr(&edge_arg.value, io, expr_depth)?.as_i128()?;
+                let edge = match edge_code {
+                    0 => InterruptEdge::Falling,
+                    2 => InterruptEdge::Change,
+                    _ => InterruptEdge::Rising,
+                };
+                let handler_name = self
+                    .eval_expr(&handler_arg.value, io, expr_depth)?
+                    .as_str()?
+                    .to_owned();
+                let fb_name = self
+                    .stack
+                    .last()
+                    .and_then(|f| self.compiled.pou_owner_fb.get(&f.pou_idx))
+                    .cloned();
+                let target_lvalue = if fb_name.is_some() {
+                    self.resolve_current_this_global_lvalue()
+                } else {
+                    None
+                };
+                let entry = DynamicMethodIrq {
+                    pin,
+                    pin_num,
+                    edge,
+                    target_lvalue,
+                    fb_name,
+                    handler_name,
+                };
+                if !self.dynamic_method_irqs.contains(&entry) {
+                    self.dynamic_method_irqs.push(entry);
+                }
                 Ok(Value::Void)
             }
             "ADC_CODE" => {
@@ -2012,7 +2307,7 @@ impl BoardVm {
                 let duty_arg = args.get(1).ok_or_else(|| {
                     RuntimeError::TypeError("PWM_WRITE expects 2 args".to_owned())
                 })?;
-                let pin = self.resolve_pin_arg(&pin_arg.value)?;
+                let pin = self.resolve_pin_arg(&pin_arg.value, io, expr_depth)?;
                 let raw_duty = self.eval_expr(&duty_arg.value, io, expr_depth)?;
                 let (coerced, clamped) =
                     raw_duty.coerce_to_type(&TypeRef::scalar(dendri_ast::ScalarType::Duty))?;
@@ -2290,8 +2585,7 @@ impl BoardVm {
                     && let Some(dst_scalar) = parse_iec_cast_scalar(other)
                     && let Some(arg0) = eval_args.first()
                 {
-                    let (coerced, _) = arg0.clone().coerce_to_type(&TypeRef::scalar(dst_scalar))?;
-                    Ok(coerced)
+                    arg0.clone().cast_to_scalar(&dst_scalar)
                 } else {
                     Err(RuntimeError::UnresolvedFunction(other.to_owned()))
                 }
@@ -2357,20 +2651,60 @@ impl BoardVm {
         Ok((bound, writebacks))
     }
 
-    fn resolve_pin_arg(&self, expr: &Expr) -> Result<String, RuntimeError> {
-        if let ExprKind::Ident(label) = &expr.kind {
-            self.compiled
-                .hardware
-                .get(label)
-                .map(|h| h.pin.clone())
-                .ok_or_else(|| RuntimeError::UndeclaredSymbol(label.clone()))
-        } else if let ExprKind::Literal(Literal::String(pin)) = &expr.kind {
-            Ok(pin.clone())
-        } else {
-            Err(RuntimeError::TypeError(
-                "expected hardware pin label".to_owned(),
-            ))
+    fn resolve_pin_arg(
+        &mut self,
+        expr: &Expr,
+        io: &mut dyn BoardIoInterface,
+        expr_depth: usize,
+    ) -> Result<String, RuntimeError> {
+        self.resolve_pin_arg_with_num(expr, io, expr_depth)
+            .map(|(pin, _)| pin)
+    }
+
+    fn resolve_pin_arg_with_num(
+        &mut self,
+        expr: &Expr,
+        io: &mut dyn BoardIoInterface,
+        expr_depth: usize,
+    ) -> Result<(String, i32), RuntimeError> {
+        if let ExprKind::Ident(label) = &expr.kind
+            && let Some(hw) = self.compiled.hardware.get(label)
+        {
+            let pin_num = parse_trailing_pin_num(&hw.pin).unwrap_or(0);
+            return Ok((hw.pin.clone(), pin_num));
         }
+        if let ExprKind::Literal(Literal::String(pin)) = &expr.kind {
+            let pin_num = parse_trailing_pin_num(pin).unwrap_or(0);
+            return Ok((pin.clone(), pin_num));
+        }
+        let val = self.eval_expr(expr, io, expr_depth)?;
+        if let Value::String { text, .. } = val {
+            let pin_num = parse_trailing_pin_num(&text).unwrap_or(0);
+            return Ok((text, pin_num));
+        }
+        let num = val.as_i128()?;
+        let pin_i32 = i32::try_from(num).unwrap_or(0);
+        Ok((
+            format_pin_number_for_profile(&self.compiled.profile, num),
+            pin_i32,
+        ))
+    }
+
+    fn resolve_current_this_global_lvalue(&self) -> Option<LValue> {
+        let mut cur: Option<LValue> = None;
+        for frame in self.stack.iter().rev() {
+            let Some((_, target_lv)) = frame.writebacks.iter().find(|(k, _)| k == "THIS") else {
+                continue;
+            };
+            cur = match cur {
+                None => Some(target_lv.clone()),
+                Some(inner) => Some(substitute_this_lvalue(inner, target_lv)),
+            };
+            if cur.as_ref().is_some_and(|lv| lv.root_name() != "THIS") {
+                break;
+            }
+        }
+        cur.filter(|lv| lv.root_name() != "THIS")
     }
 
     fn read_ident_or_hardware(
@@ -3032,4 +3366,55 @@ fn parse_iec_cast_scalar(callee: &str) -> Option<dendri_ast::ScalarType> {
         return parse_iec_scalar_name(dst);
     }
     None
+}
+
+fn parse_trailing_pin_num(pin: &str) -> Option<i32> {
+    let trimmed = pin.trim();
+    let digits_start = trimmed
+        .bytes()
+        .rposition(|b| !b.is_ascii_digit())
+        .map_or(0, |idx| idx + 1);
+    let digits = trimmed.get(digits_start..)?;
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<i32>().ok()
+}
+
+fn format_pin_number_for_profile(profile: &str, num: i128) -> String {
+    if profile.starts_with("raspberry-pi-pico") {
+        format!("GP{num}")
+    } else if profile.starts_with("esp32") {
+        format!("GPIO{num}")
+    } else if profile.starts_with("arduino-uno") {
+        if (14..=19).contains(&num) {
+            format!("A{}", num - 14)
+        } else {
+            format!("D{num}")
+        }
+    } else {
+        num.to_string()
+    }
+}
+
+fn substitute_this_lvalue(lv: LValue, replacement: &LValue) -> LValue {
+    match lv {
+        LValue::Var { name, span } => {
+            if name == "THIS" || name == "SUPER" {
+                replacement.clone()
+            } else {
+                LValue::Var { name, span }
+            }
+        }
+        LValue::Field { base, field, span } => LValue::Field {
+            base: Box::new(substitute_this_lvalue(*base, replacement)),
+            field,
+            span,
+        },
+        LValue::Index { base, index, span } => LValue::Index {
+            base: Box::new(substitute_this_lvalue(*base, replacement)),
+            index,
+            span,
+        },
+    }
 }

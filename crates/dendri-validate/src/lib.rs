@@ -620,7 +620,9 @@ fn validate_board(
         user_fbs: BTreeMap::new(),
         user_fb_all_fields: BTreeMap::new(),
         fb_methods: BTreeMap::new(),
+        blocking_fb_methods: BTreeSet::new(),
         user_fcs: BTreeMap::new(),
+        blocking_fcs: BTreeSet::new(),
         globals,
     };
 
@@ -855,6 +857,10 @@ fn validate_board(
                         span: pou.span,
                     },
                 );
+                if pou_contains_blocking_wait(&pou.body) {
+                    env.blocking_fb_methods
+                        .insert((owner_fb.clone(), pou.name.clone()));
+                }
                 pending_methods.push((owner_fb.as_str(), pou.name.as_str(), pou.span));
             }
             PouKind::Fc { return_type } => {
@@ -876,6 +882,9 @@ fn validate_board(
                         pou.span,
                         format!("duplicate POU declaration `{}`", pou.name),
                     );
+                }
+                if pou_contains_blocking_wait(&pou.body) {
+                    env.blocking_fcs.insert(pou.name.clone());
                 }
                 env.user_fcs
                     .insert(pou.name.clone(), (pou.params.clone(), return_type.clone()));
@@ -1202,9 +1211,13 @@ fn validate_oop_contracts(
                 .map(|((_, mname), mdef)| (mname.clone(), mdef.clone()))
                 .collect();
             for (mname, mdef) in anc_methods {
-                env.fb_methods
-                    .entry((fb_name.clone(), mname))
-                    .or_insert(mdef);
+                let key = (fb_name.clone(), mname.clone());
+                if !env.fb_methods.contains_key(&key) {
+                    env.fb_methods.insert(key.clone(), mdef);
+                    if env.blocking_fb_methods.contains(&(ancestor.clone(), mname)) {
+                        env.blocking_fb_methods.insert(key);
+                    }
+                }
             }
         }
     }
@@ -1961,4 +1974,62 @@ fn push_proj_diag(
         diag.span = Some(span);
     }
     bag.push(diag);
+}
+
+fn pou_contains_blocking_wait(body: &PouBody) -> bool {
+    match body {
+        PouBody::Statements(stmts) => stmts_contain_blocking_wait(stmts),
+        PouBody::Network(_) | PouBody::Chart(_) => false,
+    }
+}
+
+fn stmts_contain_blocking_wait(stmts: &[Stmt]) -> bool {
+    for stmt in stmts {
+        match &stmt.kind {
+            StmtKind::Wait { .. } => return true,
+            StmtKind::Call { callee, .. }
+                if matches!(callee.as_str(), "WAIT_TIME" | "WAIT_TIME_US") =>
+            {
+                return true;
+            }
+            StmtKind::If {
+                then_body,
+                elif_arms,
+                else_body,
+                ..
+            } => {
+                if stmts_contain_blocking_wait(then_body)
+                    || elif_arms
+                        .iter()
+                        .any(|a| stmts_contain_blocking_wait(&a.body))
+                    || stmts_contain_blocking_wait(else_body)
+                {
+                    return true;
+                }
+            }
+            StmtKind::Switch { cases, default, .. } => {
+                if cases.iter().any(|c| stmts_contain_blocking_wait(&c.body))
+                    || default
+                        .as_ref()
+                        .is_some_and(|d| stmts_contain_blocking_wait(d))
+                {
+                    return true;
+                }
+            }
+            StmtKind::While { body, .. } | StmtKind::For { body, .. } => {
+                if stmts_contain_blocking_wait(body) {
+                    return true;
+                }
+            }
+            StmtKind::Assign { .. }
+            | StmtKind::Call { .. }
+            | StmtKind::MethodCall { .. }
+            | StmtKind::FbInvoke { .. }
+            | StmtKind::Break
+            | StmtKind::Continue
+            | StmtKind::Return { .. }
+            | StmtKind::Foreign { .. } => {}
+        }
+    }
+    false
 }

@@ -1453,6 +1453,66 @@ impl<'a> Emitter<'a> {
         args: &[CallArg],
     ) -> Result<String, Vec<Diagnostic>> {
         match callee {
+            "PIN_CONFIG" => {
+                if let (Some(pin_arg), Some(mode_arg), Some(pull_arg)) =
+                    (args.first(), args.get(1), args.get(2))
+                {
+                    let pin_s = self.format_pin_expr(&pin_arg.value)?;
+                    if matches!(&pin_arg.value.kind, ExprKind::Field { .. })
+                        && let (
+                            ExprKind::Literal(Literal::Int(m)),
+                            ExprKind::Literal(Literal::Int(p)),
+                        ) = (&mode_arg.value.kind, &pull_arg.value.kind)
+                    {
+                        let mode_kw = match (*m, *p) {
+                            (1, 0) => Some("OUTPUT"),
+                            (0, 0) => Some("INPUT"),
+                            (0, 1) => Some("INPUT_PULLUP"),
+                            (0, 2) => Some("INPUT_PULLDOWN"),
+                            _ => None,
+                        };
+                        if let Some(kw) = mode_kw {
+                            return Ok(format!("pinMode({pin_s}, {kw})"));
+                        }
+                    }
+                    let mode_s = self.format_expr(&mode_arg.value)?;
+                    let pull_s = self.format_expr(&pull_arg.value)?;
+                    return Ok(format!("pinConfig({pin_s}, {mode_s}, {pull_s})"));
+                }
+            }
+            "PWM_SET_FREQ" => {
+                if let (Some(pin_arg), Some(freq_arg)) = (args.first(), args.get(1)) {
+                    let pin_s = self.format_pin_expr(&pin_arg.value)?;
+                    let freq_s = self.format_expr(&freq_arg.value)?;
+                    return Ok(format!("pwmSetFreq({pin_s}, {freq_s})"));
+                }
+            }
+            "PWM_WRITE_U16" => {
+                if let (Some(pin_arg), Some(duty_arg)) = (args.first(), args.get(1)) {
+                    let pin_s = self.format_pin_expr(&pin_arg.value)?;
+                    let duty_s = self.format_expr(&duty_arg.value)?;
+                    return Ok(format!("pwmWriteU16({pin_s}, {duty_s})"));
+                }
+            }
+            "IRQ_ATTACH" => {
+                if let (Some(pin_arg), Some(edge_arg), Some(handler_arg)) =
+                    (args.first(), args.get(1), args.get(2))
+                {
+                    let pin_s = self.format_pin_expr(&pin_arg.value)?;
+                    let edge_s = if let ExprKind::Literal(Literal::Int(n)) = &edge_arg.value.kind {
+                        match *n {
+                            0 => "FALLING".to_owned(),
+                            1 => "RISING".to_owned(),
+                            2 => "CHANGE".to_owned(),
+                            _ => self.format_expr(&edge_arg.value)?,
+                        }
+                    } else {
+                        self.format_expr(&edge_arg.value)?
+                    };
+                    let handler_s = self.format_expr(&handler_arg.value)?;
+                    return Ok(format!("irqAttach({pin_s}, {edge_s}, {handler_s})"));
+                }
+            }
             "DIGITAL_WRITE" => {
                 if let (Some(pin_arg), Some(val_arg)) = (args.first(), args.get(1)) {
                     let pin_s = self.format_pin_expr(&pin_arg.value)?;
@@ -1525,6 +1585,51 @@ impl<'a> Emitter<'a> {
                 if let Some(pin_arg) = args.first() {
                     let pin_s = self.format_pin_expr(&pin_arg.value)?;
                     return Ok(format!("digitalRead({pin_s})"));
+                }
+            }
+            "ADC_READ_U16" => {
+                if let Some(pin_arg) = args.first() {
+                    let pin_s = self.format_pin_expr(&pin_arg.value)?;
+                    return Ok(format!("adcReadU16({pin_s})"));
+                }
+            }
+            "PULSE_IN_US" => {
+                if let (Some(pin_arg), Some(lvl_arg), Some(to_arg)) =
+                    (args.first(), args.get(1), args.get(2))
+                {
+                    let pin_s = self.format_pin_expr(&pin_arg.value)?;
+                    let lvl_s = if let ExprKind::Literal(Literal::Bool(b)) = &lvl_arg.value.kind {
+                        if *b {
+                            "HIGH".to_owned()
+                        } else {
+                            "LOW".to_owned()
+                        }
+                    } else {
+                        self.format_expr(&lvl_arg.value)?
+                    };
+                    let to_s = self.format_expr(&to_arg.value)?;
+                    return Ok(format!("pulseIn({pin_s}, {lvl_s}, {to_s})"));
+                }
+            }
+            "I2C_INIT" => {
+                if let (Some(bus_a), Some(sda_a), Some(scl_a), Some(freq_a)) =
+                    (args.first(), args.get(1), args.get(2), args.get(3))
+                {
+                    let bus_s = self.format_expr(&bus_a.value)?;
+                    let sda_s = self.format_pin_expr(&sda_a.value)?;
+                    let scl_s = self.format_pin_expr(&scl_a.value)?;
+                    let freq_s = self.format_expr(&freq_a.value)?;
+                    return Ok(format!("i2cInit({bus_s}, {sda_s}, {scl_s}, {freq_s})"));
+                }
+            }
+            "I2C_WRITE_BYTE" => {
+                if let (Some(bus_a), Some(addr_a), Some(data_a)) =
+                    (args.first(), args.get(1), args.get(2))
+                {
+                    let bus_s = self.format_expr(&bus_a.value)?;
+                    let addr_s = self.format_expr(&addr_a.value)?;
+                    let data_s = self.format_expr(&data_a.value)?;
+                    return Ok(format!("i2cWriteByte({bus_s}, {addr_s}, {data_s})"));
                 }
             }
             "ADC_CODE" => {

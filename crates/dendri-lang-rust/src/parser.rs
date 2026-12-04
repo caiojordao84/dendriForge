@@ -2692,6 +2692,32 @@ impl<'a> RustParser<'a> {
                         },
                         sp,
                     ),
+                    TypeRef::Scalar {
+                        ty: ScalarType::Udint,
+                    } => Expr::new(
+                        ExprKind::Call {
+                            callee: "TO_UDINT".to_owned(),
+                            args: vec![CallArg {
+                                name: None,
+                                value: lhs,
+                                span: sp,
+                            }],
+                        },
+                        sp,
+                    ),
+                    TypeRef::Scalar {
+                        ty: ScalarType::Bool,
+                    } => Expr::new(
+                        ExprKind::Call {
+                            callee: "TO_BOOL".to_owned(),
+                            args: vec![CallArg {
+                                name: None,
+                                value: lhs,
+                                span: sp,
+                            }],
+                        },
+                        sp,
+                    ),
                     // `index as usize` -> strip Rust-only indexing cast transparently
                     TypeRef::Named { ref name } if name == "usize" => lhs,
                     TypeRef::Void
@@ -2700,7 +2726,7 @@ impl<'a> RustParser<'a> {
                     | TypeRef::Named { .. }
                     | TypeRef::Fb { .. } => Expr::new(
                         ExprKind::Call {
-                            callee: "REAL_TO_DINT".to_owned(),
+                            callee: "TO_DINT".to_owned(),
                             args: vec![CallArg {
                                 name: None,
                                 value: lhs,
@@ -3068,6 +3094,127 @@ impl<'a> RustParser<'a> {
                     span,
                 )
             }
+            "pin_config" | "PIN_CONFIG" => {
+                self.imports.insert("std.rust.*".to_owned());
+                Expr::new(
+                    ExprKind::Call {
+                        callee: "PIN_CONFIG".to_owned(),
+                        args,
+                    },
+                    span,
+                )
+            }
+            "digital_write" | "DIGITAL_WRITE" => {
+                self.imports.insert("std.rust.*".to_owned());
+                Expr::new(
+                    ExprKind::Call {
+                        callee: "DIGITAL_WRITE".to_owned(),
+                        args,
+                    },
+                    span,
+                )
+            }
+            "digital_read" | "DIGITAL_READ" => {
+                self.imports.insert("std.rust.*".to_owned());
+                Expr::new(
+                    ExprKind::Call {
+                        callee: "DIGITAL_READ".to_owned(),
+                        args,
+                    },
+                    span,
+                )
+            }
+            "pwm_set_freq" | "PWM_SET_FREQ" => {
+                self.imports.insert("std.rust.*".to_owned());
+                Expr::new(
+                    ExprKind::Call {
+                        callee: "PWM_SET_FREQ".to_owned(),
+                        args,
+                    },
+                    span,
+                )
+            }
+            "pwm_write_u16" | "PWM_WRITE_U16" => {
+                self.imports.insert("std.rust.*".to_owned());
+                Expr::new(
+                    ExprKind::Call {
+                        callee: "PWM_WRITE_U16".to_owned(),
+                        args,
+                    },
+                    span,
+                )
+            }
+            "adc_read_u16" | "ADC_READ_U16" => {
+                self.imports.insert("std.rust.*".to_owned());
+                Expr::new(
+                    ExprKind::Call {
+                        callee: "ADC_READ_U16".to_owned(),
+                        args,
+                    },
+                    span,
+                )
+            }
+            "pulse_in_us" | "PULSE_IN_US" => {
+                self.imports.insert("std.rust.*".to_owned());
+                Expr::new(
+                    ExprKind::Call {
+                        callee: "PULSE_IN_US".to_owned(),
+                        args,
+                    },
+                    span,
+                )
+            }
+            "i2c_init" | "I2C_INIT" => {
+                self.imports.insert("std.rust.*".to_owned());
+                Expr::new(
+                    ExprKind::Call {
+                        callee: "I2C_INIT".to_owned(),
+                        args,
+                    },
+                    span,
+                )
+            }
+            "i2c_write_byte" | "I2C_WRITE_BYTE" => {
+                self.imports.insert("std.rust.*".to_owned());
+                Expr::new(
+                    ExprKind::Call {
+                        callee: "I2C_WRITE_BYTE".to_owned(),
+                        args,
+                    },
+                    span,
+                )
+            }
+            "irq_attach" | "IRQ_ATTACH" => {
+                self.imports.insert("std.rust.*".to_owned());
+                Expr::new(
+                    ExprKind::Call {
+                        callee: "IRQ_ATTACH".to_owned(),
+                        args,
+                    },
+                    span,
+                )
+            }
+            "to_bool" | "TO_BOOL" => Expr::new(
+                ExprKind::Call {
+                    callee: "TO_BOOL".to_owned(),
+                    args,
+                },
+                span,
+            ),
+            "to_dint" | "TO_DINT" => Expr::new(
+                ExprKind::Call {
+                    callee: "TO_DINT".to_owned(),
+                    args,
+                },
+                span,
+            ),
+            "to_udint" | "TO_UDINT" => Expr::new(
+                ExprKind::Call {
+                    callee: "TO_UDINT".to_owned(),
+                    args,
+                },
+                span,
+            ),
             _ => Expr::new(ExprKind::Call { callee, args }, span),
         }
     }

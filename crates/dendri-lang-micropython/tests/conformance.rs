@@ -1456,3 +1456,210 @@ while True:
     assert_eq!(wvm.get_global("open_out"), Some(&Value::Bool(true)));
     assert_eq!(wvm.get_global("angle_out"), Some(&Value::Dint(95)));
 }
+
+#[test]
+fn mpy_phase3_hardware_handle_fbs_hal_roundtrip_and_vm() {
+    use dendri_frontend_core::collect_foreign_sites;
+    use dendri_vm::Value;
+
+    let fe = MicropythonFrontend::new();
+    let ctx = BoardContext::raspberry_pi_pico("pico_p3");
+    let src = r#"from machine import Pin, PWM, ADC, I2C, time_pulse_us
+import utime
+
+class SetpointSource:
+    def read_setpoint_cm(self):
+        raise NotImplementedError
+
+class Valve:
+    is_open = False
+    def set_open(self, opened):
+        raise NotImplementedError
+    def toggle(self):
+        self.set_open(not self.is_open)
+
+class ServoValve(Valve):
+    def __init__(self, servo_pin, led_pin, min_duty, max_duty):
+        self._pwm = PWM(Pin(servo_pin))
+        self._pwm.freq(50)
+        self._led = Pin(led_pin, Pin.OUT)
+        self._min, self._max = min_duty, max_duty
+        self.is_open = False
+        self.set_open(False)
+
+    def _angle(self, a):
+        a = max(0, min(180, a))
+        self._pwm.duty_u16(int(self._min + (self._max - self._min) * (a / 180.0)))
+
+    def set_open(self, opened):
+        self.is_open = bool(opened)
+        self._angle(180 if opened else 0)
+        self._led.value(1 if opened else 0)
+
+class Alarm:
+    is_active = False
+    def set_active(self, active):
+        raise NotImplementedError
+
+class BuzzerAlarm(Alarm):
+    def __init__(self, pin, freq=1000, duty=32768):
+        self._pwm = PWM(Pin(pin))
+        self._pwm.freq(freq)
+        self._duty = duty
+        self.is_active = False
+        self.set_active(False)
+
+    def set_active(self, active):
+        self.is_active = bool(active)
+        self._pwm.duty_u16(self._duty if active else 0)
+
+class PotSetpoint(SetpointSource):
+    def __init__(self, pin, tank_height, min_level):
+        self._adc = ADC(Pin(pin))
+        self._h = tank_height
+        self._min = min_level
+
+    def read_setpoint_cm(self):
+        t = int((self._adc.read_u16() / 65535) * self._h)
+        return self._min + 1 if t <= self._min else t
+
+class ToggleButton:
+    def __init__(self, pin, debounce_ms=300):
+        self._pin = Pin(pin, Pin.IN, Pin.PULL_DOWN)
+        self._db = debounce_ms
+        self._last = utime.ticks_ms()
+        self._flag = False
+        self._pin.irq(trigger=Pin.IRQ_RISING, handler=self._isr)
+
+    def _isr(self, pin):
+        now = utime.ticks_ms()
+        if utime.ticks_diff(now, self._last) > self._db:
+            self._flag = True
+            self._last = now
+
+    def pressed(self):
+        if self._flag:
+            self._flag = False
+            return True
+        return False
+
+class BusProbe:
+    def __init__(self, bus_id, sda_pin, scl_pin, echo_pin):
+        self._bus = I2C(bus_id, sda=Pin(sda_pin), scl=Pin(scl_pin), freq=400000)
+        self._echo = Pin(echo_pin, Pin.IN)
+
+    def ping(self, addr, byte_val):
+        self._bus.writeto(addr, bytearray([byte_val]))
+        return time_pulse_us(self._echo, 1, 30000)
+
+valve = ServoValve(15, 12, 1638, 8192)
+alarm = BuzzerAlarm(16)
+pot = PotSetpoint(26, 100, 20)
+btn = ToggleButton(19, 10)
+probe = BusProbe(0, 0, 1, 14)
+
+setpoint_out: int = 0
+pulse_out: int = 0
+btn_was_pressed: bool = False
+
+while True:
+    if btn.pressed():
+        btn_was_pressed = True
+        valve.toggle()
+        alarm.set_active(valve.is_open)
+    setpoint_out = pot.read_setpoint_cm()
+    pulse_out = probe.ping(39, 12)
+    utime.sleep_ms(50)
+"#;
+
+    let parsed = fe.parse(src, &ctx).expect("parse MicroPython Phase 3 HAL");
+    assert!(
+        collect_foreign_sites(&parsed.value.program).is_empty(),
+        "MicroPython Phase 3 HAL must have zero Foreign sites, got: {:#?}",
+        collect_foreign_sites(&parsed.value.program)
+    );
+
+    // 1. Validate strictly with dendri-validate
+    let proj = wrap_in_project(
+        "pico_p3",
+        "raspberry-pi-pico",
+        &parsed.value,
+        vec!["asl-core@1".to_owned(), "asl-oop@1".to_owned()],
+    );
+    let catalog = MemoryProfileCatalog::builtin_reference();
+    let bag = validate_project(&proj, &catalog, &ValidateOptions::default());
+    assert!(
+        !bag.has_errors(),
+        "MicroPython Phase 3 HAL failed dendri-validate: {:#?}",
+        bag.all()
+    );
+
+    // 2. Verify LOSSLESS_ASL roundtrip
+    let emitted = fe
+        .emit(&parsed.value, &ctx)
+        .expect("emit MicroPython Phase 3 HAL");
+    let reparsed = fe
+        .parse(&emitted.value, &ctx)
+        .expect("re-parse emitted MicroPython Phase 3 HAL");
+    assert_lossless_asl(&parsed.value.program, &reparsed.value.program).unwrap_or_else(|e| {
+        panic!(
+            "LOSSLESS_ASL failed on Phase 3 MicroPython:\n{e}\n--- emitted ---\n{}",
+            emitted.value
+        )
+    });
+
+    // 3. Execute live in dendri-vm with electrical I/O & dynamic IRQ
+    let mut vm = BoardVm::new(&proj.boards[0], VmConfig::default()).expect("compile VM");
+    let mut io = MemoryBoardIo::default();
+    io.set_analog_in("GP26", 500_000_000, dendri_ast::AnalogStatus::Ok);
+    io.set_pulse_in_us("GP14", 1_160);
+
+    vm.boot(&mut io).expect("boot VM");
+    assert_eq!(io.pwm_freqs.get("GP15"), Some(&50));
+    assert_eq!(io.pwm_freqs.get("GP16"), Some(&1000));
+    assert_eq!(io.pin_configs.get("GP12"), Some(&(1, 0)));
+    assert_eq!(io.pin_configs.get("GP19"), Some(&(0, 2)));
+    assert_eq!(io.digital_outputs.get("GP12"), Some(&false));
+    assert_eq!(
+        io.i2c_configs.get(&0),
+        Some(&("GP0".to_owned(), "GP1".to_owned(), 400_000))
+    );
+    assert_eq!(vm.dynamic_method_irqs().len(), 1);
+
+    // First cooperative iteration runs up to `utime.sleep_ms(50)` (`YieldWait`),
+    // then finishes the trailing yield so the next tick starts a fresh `OB_MAIN` cycle.
+    let _ = vm
+        .step_cooperative_until(None, false, 10_000, &mut io)
+        .expect("tick 1");
+    assert_eq!(vm.get_global("setpoint_out"), Some(&Value::Dint(50)));
+    assert_eq!(vm.get_global("pulse_out"), Some(&Value::Dint(1_160)));
+    assert_eq!(vm.get_global("btn_was_pressed"), Some(&Value::Bool(false)));
+    assert_eq!(io.i2c_tx_log, vec![(0, 39, 12)]);
+
+    // Advance virtual clock beyond debounce_ms=10, trigger Rising edge on GP19, finish yield & run next cycle
+    vm.sync_to_time_us(50_000);
+    let fired = vm
+        .trigger_dynamic_irq("GP19", dendri_ast::InterruptEdge::Rising, &mut io)
+        .expect("dynamic IRQ");
+    assert_eq!(fired, 1);
+
+    let _ = vm
+        .step_cooperative_until(None, false, 10_000, &mut io)
+        .expect("finish yielded sleep");
+    let _ = vm
+        .step_cooperative_until(None, false, 10_000, &mut io)
+        .expect("tick 2");
+    assert_eq!(vm.get_global("btn_was_pressed"), Some(&Value::Bool(true)));
+    assert_eq!(io.digital_outputs.get("GP12"), Some(&true));
+    let servo_open_duty = io.pwm_outputs.get("GP15").copied().unwrap_or(0);
+    let buzzer_on_duty = io.pwm_outputs.get("GP16").copied().unwrap_or(0);
+    // 8192/65535 ~= 12.5% -> ~125_000_000; 32768/65535 ~= 50% -> ~500_000_000
+    assert!(
+        (124_900_000..=125_100_000).contains(&servo_open_duty),
+        "got {servo_open_duty}"
+    );
+    assert!(
+        (499_900_000..=500_100_000).contains(&buzzer_on_duty),
+        "got {buzzer_on_duty}"
+    );
+}

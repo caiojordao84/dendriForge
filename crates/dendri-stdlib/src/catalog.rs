@@ -530,6 +530,73 @@ static ARDUINO_GPIO_FNS: &[StdFnSig] = &[
         params: &[p("VAL", ParamDir::In, StdTypeRef::Analog)],
         return_type: StdTypeRef::Duty,
     },
+    StdFnSig {
+        name: "PIN_CONFIG",
+        params: &[
+            p("PIN", ParamDir::In, StdTypeRef::PinRef),
+            p("MODE", ParamDir::In, StdTypeRef::Dint),
+            p("PULL", ParamDir::In, StdTypeRef::Dint),
+        ],
+        return_type: StdTypeRef::Void,
+    },
+    StdFnSig {
+        name: "PWM_SET_FREQ",
+        params: &[
+            p("PIN", ParamDir::In, StdTypeRef::PinRef),
+            p("FREQ_HZ", ParamDir::In, StdTypeRef::Dint),
+        ],
+        return_type: StdTypeRef::Void,
+    },
+    StdFnSig {
+        name: "PWM_WRITE_U16",
+        params: &[
+            p("PIN", ParamDir::In, StdTypeRef::PinRef),
+            p("DUTY_U16", ParamDir::In, StdTypeRef::Dint),
+        ],
+        return_type: StdTypeRef::Void,
+    },
+    StdFnSig {
+        name: "ADC_READ_U16",
+        params: &[p("PIN", ParamDir::In, StdTypeRef::PinRef)],
+        return_type: StdTypeRef::Dint,
+    },
+    StdFnSig {
+        name: "PULSE_IN_US",
+        params: &[
+            p("PIN", ParamDir::In, StdTypeRef::PinRef),
+            p("LEVEL", ParamDir::In, StdTypeRef::Bool),
+            p("TIMEOUT_US", ParamDir::In, StdTypeRef::Dint),
+        ],
+        return_type: StdTypeRef::Dint,
+    },
+    StdFnSig {
+        name: "I2C_INIT",
+        params: &[
+            p("BUS_ID", ParamDir::In, StdTypeRef::Dint),
+            p("SDA", ParamDir::In, StdTypeRef::PinRef),
+            p("SCL", ParamDir::In, StdTypeRef::PinRef),
+            p("FREQ_HZ", ParamDir::In, StdTypeRef::Dint),
+        ],
+        return_type: StdTypeRef::Dint,
+    },
+    StdFnSig {
+        name: "I2C_WRITE_BYTE",
+        params: &[
+            p("BUS", ParamDir::In, StdTypeRef::Dint),
+            p("ADDR", ParamDir::In, StdTypeRef::Dint),
+            p("DATA", ParamDir::In, StdTypeRef::Dint),
+        ],
+        return_type: StdTypeRef::Bool,
+    },
+    StdFnSig {
+        name: "IRQ_ATTACH",
+        params: &[
+            p("PIN", ParamDir::In, StdTypeRef::PinRef),
+            p("EDGE", ParamDir::In, StdTypeRef::Dint),
+            p("HANDLER", ParamDir::In, StdTypeRef::String),
+        ],
+        return_type: StdTypeRef::Void,
+    },
 ];
 
 // --- std.arduino.time ---
@@ -553,6 +620,14 @@ static ARDUINO_TIME_FNS: &[StdFnSig] = &[
         name: "MICROS",
         params: &[],
         return_type: StdTypeRef::Udint,
+    },
+    StdFnSig {
+        name: "TIME_DIFF",
+        params: &[
+            p("NOW", ParamDir::In, StdTypeRef::Any),
+            p("PREV", ParamDir::In, StdTypeRef::Any),
+        ],
+        return_type: StdTypeRef::Any,
     },
 ];
 

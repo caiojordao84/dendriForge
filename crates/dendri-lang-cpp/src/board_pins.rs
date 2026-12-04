@@ -74,7 +74,6 @@ const VENDOR_INTRINSICS: &[&str] = &[
     "F",
     "tone",
     "noTone",
-    "pulseIn",
     "shiftOut",
     "shiftIn",
     "analogReference",

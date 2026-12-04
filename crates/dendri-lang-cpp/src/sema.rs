@@ -326,6 +326,7 @@ struct Lowerer<'a> {
     namespace_aliases: BTreeMap<String, String>,
     known_namespaces: BTreeSet<String>,
     used_iec_math: bool,
+    used_arduino_hal: bool,
 
     // Comment anchoring records
     anchors: Vec<AnchorRecord>,
@@ -369,6 +370,7 @@ impl<'a> Lowerer<'a> {
             namespace_aliases: BTreeMap::new(),
             known_namespaces: BTreeSet::new(),
             used_iec_math: false,
+            used_arduino_hal: false,
             anchors: Vec::new(),
         }
     }
@@ -829,12 +831,13 @@ impl<'a> Lowerer<'a> {
         // Hardware calls inside class methods too
         for item in &flat_items {
             match item {
-                CppTopItem::Function { body, .. } => {
-                    self.scan_stmts_for_hardware(body, &defined_fns);
+                CppTopItem::Function { name, body, .. } => {
+                    let allow_dyn = !matches!(name.as_str(), "setup" | "loop");
+                    self.scan_stmts_for_hardware(body, &defined_fns, allow_dyn);
                 }
                 CppTopItem::Class { methods, .. } => {
                     for m in methods {
-                        self.scan_stmts_for_hardware(&m.body, &defined_fns);
+                        self.scan_stmts_for_hardware(&m.body, &defined_fns, true);
                     }
                 }
                 CppTopItem::Include { .. }
@@ -1189,6 +1192,12 @@ impl<'a> Lowerer<'a> {
         {
             imports.push("std.iec.math".to_owned());
         }
+        if self.used_arduino_hal
+            && !seen_imports.contains("std.arduino.*")
+            && seen_imports.insert("std.arduino.*".to_owned())
+        {
+            imports.push("std.arduino.*".to_owned());
+        }
 
         BoardProgram {
             imports,
@@ -1389,28 +1398,65 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    fn scan_stmts_for_hardware(&mut self, stmts: &[CppStmt], defined_fns: &BTreeSet<String>) {
+    fn is_dynamic_pin_candidate(&self, expr: &CppExpr, allow_dynamic_pins: bool) -> bool {
+        match &expr.kind {
+            CppExprKind::Field { .. }
+            | CppExprKind::Index { .. }
+            | CppExprKind::Call { .. }
+            | CppExprKind::ScopedCall(_)
+            | CppExprKind::MethodCall { .. }
+            | CppExprKind::DesignatedCall { .. }
+            | CppExprKind::Unary { .. }
+            | CppExprKind::Binary { .. }
+            | CppExprKind::Ternary { .. }
+            | CppExprKind::Cast { .. } => true,
+            CppExprKind::Ident(name) => {
+                if self.pin_candidates.contains_key(name)
+                    || self.hardware_by_label.contains_key(name)
+                    || resolve_pin_from_ident(name, self.ctx).is_some()
+                {
+                    false
+                } else {
+                    allow_dynamic_pins || self.globals.contains_key(name)
+                }
+            }
+            CppExprKind::IntLit { .. } => allow_dynamic_pins,
+            CppExprKind::BoolLit(_)
+            | CppExprKind::FloatLit { .. }
+            | CppExprKind::CharLit(_)
+            | CppExprKind::StringLit(_)
+            | CppExprKind::ScopedIdent { .. }
+            | CppExprKind::Foreign { .. } => false,
+        }
+    }
+
+    fn scan_stmts_for_hardware(
+        &mut self,
+        stmts: &[CppStmt],
+        defined_fns: &BTreeSet<String>,
+        allow_dynamic_pins: bool,
+    ) {
         for stmt in stmts {
             match &stmt.kind {
                 CppStmtKind::LocalVar { initial, .. } => {
                     if let Some(e) = initial {
-                        self.scan_expr_for_hardware(e);
+                        self.scan_expr_for_hardware(e, allow_dynamic_pins);
                     }
                 }
                 CppStmtKind::Block { stmts: inner } => {
-                    self.scan_stmts_for_hardware(inner, defined_fns);
+                    self.scan_stmts_for_hardware(inner, defined_fns, allow_dynamic_pins);
                 }
                 CppStmtKind::Assign { target, value, .. } => {
-                    self.scan_expr_for_hardware(target);
-                    self.scan_expr_for_hardware(value);
+                    self.scan_expr_for_hardware(target, allow_dynamic_pins);
+                    self.scan_expr_for_hardware(value, allow_dynamic_pins);
                 }
                 CppStmtKind::IncDec { target, .. } => {
-                    self.scan_expr_for_hardware(target);
+                    self.scan_expr_for_hardware(target, allow_dynamic_pins);
                 }
                 CppStmtKind::ExprStmt { expr } => {
                     if let CppExprKind::Call { callee, args } = &expr.kind {
                         if callee == "pinMode" {
-                            self.handle_pin_mode_scan(args, stmt.span);
+                            self.handle_pin_mode_scan(args, stmt.span, allow_dynamic_pins);
                             continue;
                         }
                         if callee == "attachInterrupt" {
@@ -1418,7 +1464,7 @@ impl<'a> Lowerer<'a> {
                             continue;
                         }
                     }
-                    self.scan_expr_for_hardware(expr);
+                    self.scan_expr_for_hardware(expr, allow_dynamic_pins);
                 }
                 CppStmtKind::If {
                     condition,
@@ -1426,31 +1472,31 @@ impl<'a> Lowerer<'a> {
                     elif_arms,
                     else_body,
                 } => {
-                    self.scan_expr_for_hardware(condition);
-                    self.scan_stmts_for_hardware(then_body, defined_fns);
+                    self.scan_expr_for_hardware(condition, allow_dynamic_pins);
+                    self.scan_stmts_for_hardware(then_body, defined_fns, allow_dynamic_pins);
                     for (c, b) in elif_arms {
-                        self.scan_expr_for_hardware(c);
-                        self.scan_stmts_for_hardware(b, defined_fns);
+                        self.scan_expr_for_hardware(c, allow_dynamic_pins);
+                        self.scan_stmts_for_hardware(b, defined_fns, allow_dynamic_pins);
                     }
-                    self.scan_stmts_for_hardware(else_body, defined_fns);
+                    self.scan_stmts_for_hardware(else_body, defined_fns, allow_dynamic_pins);
                 }
                 CppStmtKind::Switch {
                     scrutinee,
                     cases,
                     default,
                 } => {
-                    self.scan_expr_for_hardware(scrutinee);
+                    self.scan_expr_for_hardware(scrutinee, allow_dynamic_pins);
                     for c in cases {
-                        self.scan_stmts_for_hardware(&c.body, defined_fns);
+                        self.scan_stmts_for_hardware(&c.body, defined_fns, allow_dynamic_pins);
                     }
                     if let Some(def) = default {
-                        self.scan_stmts_for_hardware(def, defined_fns);
+                        self.scan_stmts_for_hardware(def, defined_fns, allow_dynamic_pins);
                     }
                 }
                 CppStmtKind::While { condition, body }
                 | CppStmtKind::DoWhile { body, condition } => {
-                    self.scan_expr_for_hardware(condition);
-                    self.scan_stmts_for_hardware(body, defined_fns);
+                    self.scan_expr_for_hardware(condition, allow_dynamic_pins);
+                    self.scan_stmts_for_hardware(body, defined_fns, allow_dynamic_pins);
                 }
                 CppStmtKind::For {
                     init,
@@ -1462,26 +1508,26 @@ impl<'a> Lowerer<'a> {
                         match i.as_ref() {
                             CppForInit::Decl { init: e, .. }
                             | CppForInit::Assign { init: e, .. } => {
-                                self.scan_expr_for_hardware(e);
+                                self.scan_expr_for_hardware(e, allow_dynamic_pins);
                             }
                         }
                     }
                     if let Some(c) = condition {
-                        self.scan_expr_for_hardware(c);
+                        self.scan_expr_for_hardware(c, allow_dynamic_pins);
                     }
                     if let Some(s) = step {
                         match s.as_ref() {
                             CppForStep::Compound { rhs, .. } | CppForStep::Assign { rhs, .. } => {
-                                self.scan_expr_for_hardware(rhs);
+                                self.scan_expr_for_hardware(rhs, allow_dynamic_pins);
                             }
                             CppForStep::Inc { .. } | CppForStep::Dec { .. } => {}
                         }
                     }
-                    self.scan_stmts_for_hardware(body, defined_fns);
+                    self.scan_stmts_for_hardware(body, defined_fns, allow_dynamic_pins);
                 }
                 CppStmtKind::Return { value } => {
                     if let Some(e) = value {
-                        self.scan_expr_for_hardware(e);
+                        self.scan_expr_for_hardware(e, allow_dynamic_pins);
                     }
                 }
                 CppStmtKind::Break | CppStmtKind::Continue | CppStmtKind::Foreign { .. } => {}
@@ -1489,12 +1535,13 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    fn scan_expr_for_hardware(&mut self, expr: &CppExpr) {
+    fn scan_expr_for_hardware(&mut self, expr: &CppExpr, allow_dynamic_pins: bool) {
         match &expr.kind {
             CppExprKind::Call { callee, args } => {
                 match callee.as_str() {
                     "digitalRead" => {
                         if let Some(pin_arg) = args.first()
+                            && !self.is_dynamic_pin_candidate(pin_arg, allow_dynamic_pins)
                             && let Some((label, port)) = self.resolve_pin_arg(pin_arg)
                             && !self.hardware_by_label.contains_key(&label)
                         {
@@ -1511,6 +1558,7 @@ impl<'a> Lowerer<'a> {
                     }
                     "digitalWrite" => {
                         if let Some(pin_arg) = args.first()
+                            && !self.is_dynamic_pin_candidate(pin_arg, allow_dynamic_pins)
                             && let Some((label, port)) = self.resolve_pin_arg(pin_arg)
                             && !self.hardware_by_label.contains_key(&label)
                         {
@@ -1527,6 +1575,7 @@ impl<'a> Lowerer<'a> {
                     }
                     "analogRead" => {
                         if let Some(pin_arg) = args.first()
+                            && !self.is_dynamic_pin_candidate(pin_arg, allow_dynamic_pins)
                             && let Some((label, port)) = self.resolve_pin_arg(pin_arg)
                         {
                             if !supports_analog_in(&port, self.ctx) {
@@ -1553,6 +1602,7 @@ impl<'a> Lowerer<'a> {
                     }
                     "analogWrite" => {
                         if let Some(pin_arg) = args.first()
+                            && !self.is_dynamic_pin_candidate(pin_arg, allow_dynamic_pins)
                             && let Some((label, port)) = self.resolve_pin_arg(pin_arg)
                         {
                             if !supports_pwm(&port, self.ctx) {
@@ -1580,46 +1630,46 @@ impl<'a> Lowerer<'a> {
                     _ => {}
                 }
                 for a in args {
-                    self.scan_expr_for_hardware(a);
+                    self.scan_expr_for_hardware(a, allow_dynamic_pins);
                 }
             }
             CppExprKind::ScopedCall(sc) => {
                 for a in &sc.args {
-                    self.scan_expr_for_hardware(a);
+                    self.scan_expr_for_hardware(a, allow_dynamic_pins);
                 }
             }
             CppExprKind::MethodCall { receiver, args, .. } => {
-                self.scan_expr_for_hardware(receiver);
+                self.scan_expr_for_hardware(receiver, allow_dynamic_pins);
                 for a in args {
-                    self.scan_expr_for_hardware(a);
+                    self.scan_expr_for_hardware(a, allow_dynamic_pins);
                 }
             }
             CppExprKind::DesignatedCall { fields, .. } => {
                 for (_, e) in fields {
-                    self.scan_expr_for_hardware(e);
+                    self.scan_expr_for_hardware(e, allow_dynamic_pins);
                 }
             }
             CppExprKind::Index { base, index } => {
-                self.scan_expr_for_hardware(base);
-                self.scan_expr_for_hardware(index);
+                self.scan_expr_for_hardware(base, allow_dynamic_pins);
+                self.scan_expr_for_hardware(index, allow_dynamic_pins);
             }
             CppExprKind::Field { base, .. }
             | CppExprKind::Unary { operand: base, .. }
             | CppExprKind::Cast { operand: base, .. } => {
-                self.scan_expr_for_hardware(base);
+                self.scan_expr_for_hardware(base, allow_dynamic_pins);
             }
             CppExprKind::Binary { left, right, .. } => {
-                self.scan_expr_for_hardware(left);
-                self.scan_expr_for_hardware(right);
+                self.scan_expr_for_hardware(left, allow_dynamic_pins);
+                self.scan_expr_for_hardware(right, allow_dynamic_pins);
             }
             CppExprKind::Ternary {
                 condition,
                 then_expr,
                 else_expr,
             } => {
-                self.scan_expr_for_hardware(condition);
-                self.scan_expr_for_hardware(then_expr);
-                self.scan_expr_for_hardware(else_expr);
+                self.scan_expr_for_hardware(condition, allow_dynamic_pins);
+                self.scan_expr_for_hardware(then_expr, allow_dynamic_pins);
+                self.scan_expr_for_hardware(else_expr, allow_dynamic_pins);
             }
             CppExprKind::BoolLit(_)
             | CppExprKind::IntLit { .. }
@@ -1632,7 +1682,7 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    fn handle_pin_mode_scan(&mut self, args: &[CppExpr], span: Span) {
+    fn handle_pin_mode_scan(&mut self, args: &[CppExpr], span: Span, allow_dynamic_pins: bool) {
         if args.len() != 2 {
             self.push_err(
                 ErrorCode::ErrArityMismatch,
@@ -1647,6 +1697,9 @@ impl<'a> Lowerer<'a> {
         let (Some(pin_arg), Some(mode_arg)) = (args.first(), args.get(1)) else {
             return;
         };
+        if self.is_dynamic_pin_candidate(pin_arg, allow_dynamic_pins) {
+            return;
+        }
         let Some((label, port)) = self.resolve_pin_arg(pin_arg) else {
             return;
         };
@@ -3270,13 +3323,80 @@ impl<'a> Lowerer<'a> {
         scopes: &[BTreeMap<String, SymbolInfo>],
     ) -> Vec<Stmt> {
         match &expr.kind {
-            // Reconciled in Pass B (`pinMode` / `attachInterrupt`) — do not emit runtime StmtKind::Call!
-            CppExprKind::Call { callee, .. }
-                if callee == "pinMode" || callee == "attachInterrupt" =>
-            {
-                Vec::new()
+            // Reconciled in Pass B (`attachInterrupt`) or static `pinMode` — dynamic `pinMode(field/var, mode)` lowers to `PIN_CONFIG`!
+            CppExprKind::Call { callee, .. } if callee == "attachInterrupt" => Vec::new(),
+            CppExprKind::Call { callee, args } if callee == "pinMode" => {
+                let allow_dyn = self.current_fb_owner.is_some()
+                    || !matches!(fn_ctx.pou_name, "OB_STARTUP" | "OB_MAIN");
+                let Some(pin_arg) = args.first() else {
+                    return Vec::new();
+                };
+                if !self.is_dynamic_pin_candidate(pin_arg, allow_dyn) {
+                    return Vec::new();
+                }
+                fn_ctx.at_function_top = false;
+                let Some(mode_arg) = args.get(1) else {
+                    return Vec::new();
+                };
+                let (mode_val, pull_val) = if let CppExprKind::Ident(m) = &mode_arg.kind {
+                    match m.as_str() {
+                        "INPUT" => (0_i128, 0_i128),
+                        "OUTPUT" => (1_i128, 0_i128),
+                        "INPUT_PULLUP" => (0_i128, 1_i128),
+                        "INPUT_PULLDOWN" => (0_i128, 2_i128),
+                        _ => {
+                            self.push_err(
+                                ErrorCode::ErrTypeMismatch,
+                                mode_arg.span,
+                                "invalid `pinMode` mode (expected `INPUT`, `OUTPUT`, `INPUT_PULLUP`, or `INPUT_PULLDOWN`)",
+                            );
+                            return Vec::new();
+                        }
+                    }
+                } else {
+                    self.push_err(
+                        ErrorCode::ErrTypeMismatch,
+                        mode_arg.span,
+                        "invalid `pinMode` mode (expected `INPUT`, `OUTPUT`, `INPUT_PULLUP`, or `INPUT_PULLDOWN`)",
+                    );
+                    return Vec::new();
+                };
+                let (pin_asl, _) = self.lower_expr(pin_arg, None, scopes);
+                self.used_arduino_hal = true;
+                let id = self.fresh_id();
+                self.record_anchor(&id, stmt_span, false, None);
+                vec![Stmt::new(
+                    id,
+                    StmtKind::Call {
+                        callee: "PIN_CONFIG".to_owned(),
+                        args: vec![
+                            CallArg {
+                                name: None,
+                                value: pin_asl,
+                                span: pin_arg.span,
+                            },
+                            CallArg {
+                                name: None,
+                                value: Expr::new(
+                                    ExprKind::Literal(Literal::Int(mode_val)),
+                                    mode_arg.span,
+                                ),
+                                span: mode_arg.span,
+                            },
+                            CallArg {
+                                name: None,
+                                value: Expr::new(
+                                    ExprKind::Literal(Literal::Int(pull_val)),
+                                    mode_arg.span,
+                                ),
+                                span: mode_arg.span,
+                            },
+                        ],
+                    },
+                    stmt_span,
+                )]
             }
-            // `digitalWrite(pin, val)` -> `DIGITAL_WRITE(label, val)`
+            // `digitalWrite(pin, val)` -> `DIGITAL_WRITE(label_or_expr, val)`
             CppExprKind::Call { callee, args } if callee == "digitalWrite" => {
                 fn_ctx.at_function_top = false;
                 if args.len() != 2 {
@@ -3290,7 +3410,14 @@ impl<'a> Lowerer<'a> {
                 let (Some(pin_arg), Some(val_arg)) = (args.first(), args.get(1)) else {
                     return Vec::new();
                 };
-                let pin_label = self.resolve_existing_pin_label(pin_arg);
+                let pin_expr_asl =
+                    if let Some(pin_label) = self.resolve_static_pin_label_opt(pin_arg, scopes) {
+                        Expr::new(ExprKind::Ident(pin_label), pin_arg.span)
+                    } else {
+                        self.used_arduino_hal = true;
+                        let (expr_asl, _) = self.lower_expr(pin_arg, None, scopes);
+                        expr_asl
+                    };
                 let bool_ty = TypeRef::scalar(ScalarType::Bool);
                 let (val_asl, val_ty) = self.lower_expr(val_arg, Some(&bool_ty), scopes);
                 if let Some(vt) = val_ty
@@ -3311,7 +3438,7 @@ impl<'a> Lowerer<'a> {
                         args: vec![
                             CallArg {
                                 name: None,
-                                value: Expr::new(ExprKind::Ident(pin_label), pin_arg.span),
+                                value: pin_expr_asl,
                                 span: pin_arg.span,
                             },
                             CallArg {
@@ -3832,6 +3959,57 @@ impl<'a> Lowerer<'a> {
                 let _ = self.lower_expr(expr, None, scopes);
                 Vec::new()
             }
+        }
+    }
+
+    fn resolve_static_pin_label_opt(
+        &self,
+        pin_arg: &CppExpr,
+        scopes: &[BTreeMap<String, SymbolInfo>],
+    ) -> Option<String> {
+        match &pin_arg.kind {
+            CppExprKind::Ident(name) => {
+                let shadowed_local = scopes.iter().rev().any(|s| s.contains_key(name));
+                if shadowed_local {
+                    return None;
+                }
+                if self.hardware_by_label.contains_key(name) {
+                    return Some(name.clone());
+                }
+                if let Some(port) = resolve_pin_from_ident(name, self.ctx)
+                    && let Some(lbl) = self.port_to_label.get(&port)
+                {
+                    return Some(lbl.clone());
+                }
+                None
+            }
+            CppExprKind::IntLit { value, .. } => {
+                if self.current_fb_owner.is_some() {
+                    return None;
+                }
+                if let Some(port) = resolve_pin_from_int(*value, self.ctx)
+                    && let Some(lbl) = self.port_to_label.get(&port)
+                {
+                    return Some(lbl.clone());
+                }
+                None
+            }
+            CppExprKind::BoolLit(_)
+            | CppExprKind::FloatLit { .. }
+            | CppExprKind::CharLit(_)
+            | CppExprKind::StringLit(_)
+            | CppExprKind::ScopedIdent { .. }
+            | CppExprKind::Field { .. }
+            | CppExprKind::Index { .. }
+            | CppExprKind::Call { .. }
+            | CppExprKind::ScopedCall(_)
+            | CppExprKind::MethodCall { .. }
+            | CppExprKind::DesignatedCall { .. }
+            | CppExprKind::Unary { .. }
+            | CppExprKind::Binary { .. }
+            | CppExprKind::Ternary { .. }
+            | CppExprKind::Cast { .. }
+            | CppExprKind::Foreign { .. } => None,
         }
     }
 
@@ -4883,16 +5061,266 @@ impl<'a> Lowerer<'a> {
                         Some(TypeRef::scalar(ScalarType::Bool)),
                     );
                 };
-                let label = self.resolve_existing_pin_label(pin_arg);
+                let pin_expr_asl =
+                    if let Some(label) = self.resolve_static_pin_label_opt(pin_arg, scopes) {
+                        Expr::new(ExprKind::Ident(label), pin_arg.span)
+                    } else {
+                        self.used_arduino_hal = true;
+                        let (expr_asl, _) = self.lower_expr(pin_arg, None, scopes);
+                        expr_asl
+                    };
                 return (
                     "DIGITAL_READ".to_owned(),
                     vec![CallArg {
                         name: None,
-                        value: Expr::new(ExprKind::Ident(label), pin_arg.span),
+                        value: pin_expr_asl,
                         span: pin_arg.span,
                     }],
                     Some(TypeRef::scalar(ScalarType::Bool)),
                 );
+            }
+            "pinConfig" | "PIN_CONFIG" => {
+                self.used_arduino_hal = true;
+                if args.len() != 3 {
+                    self.push_err(
+                        ErrorCode::ErrArityMismatch,
+                        span,
+                        format!("`pinConfig` expects 3 arguments, found {}", args.len()),
+                    );
+                }
+                let dint_ty = TypeRef::scalar(ScalarType::Dint);
+                let mut asl_args = Vec::with_capacity(args.len());
+                for (i, a) in args.iter().enumerate() {
+                    let exp = if i == 0 { None } else { Some(&dint_ty) };
+                    let (v, _) = self.lower_expr(a, exp, scopes);
+                    asl_args.push(CallArg {
+                        name: None,
+                        value: v,
+                        span: a.span,
+                    });
+                }
+                return ("PIN_CONFIG".to_owned(), asl_args, Some(TypeRef::Void));
+            }
+            "pwmSetFreq" | "PWM_SET_FREQ" => {
+                self.used_arduino_hal = true;
+                if args.len() != 2 {
+                    self.push_err(
+                        ErrorCode::ErrArityMismatch,
+                        span,
+                        format!("`pwmSetFreq` expects 2 arguments, found {}", args.len()),
+                    );
+                }
+                let dint_ty = TypeRef::scalar(ScalarType::Dint);
+                let mut asl_args = Vec::with_capacity(args.len());
+                for (i, a) in args.iter().enumerate() {
+                    let exp = if i == 0 { None } else { Some(&dint_ty) };
+                    let (v, _) = self.lower_expr(a, exp, scopes);
+                    asl_args.push(CallArg {
+                        name: None,
+                        value: v,
+                        span: a.span,
+                    });
+                }
+                return ("PWM_SET_FREQ".to_owned(), asl_args, Some(TypeRef::Void));
+            }
+            "pwmWriteU16" | "PWM_WRITE_U16" => {
+                self.used_arduino_hal = true;
+                if args.len() != 2 {
+                    self.push_err(
+                        ErrorCode::ErrArityMismatch,
+                        span,
+                        format!("`pwmWriteU16` expects 2 arguments, found {}", args.len()),
+                    );
+                }
+                let dint_ty = TypeRef::scalar(ScalarType::Dint);
+                let mut asl_args = Vec::with_capacity(args.len());
+                for (i, a) in args.iter().enumerate() {
+                    let exp = if i == 0 { None } else { Some(&dint_ty) };
+                    let (v, _) = self.lower_expr(a, exp, scopes);
+                    asl_args.push(CallArg {
+                        name: None,
+                        value: v,
+                        span: a.span,
+                    });
+                }
+                return ("PWM_WRITE_U16".to_owned(), asl_args, Some(TypeRef::Void));
+            }
+            "adcReadU16" | "ADC_READ_U16" => {
+                self.used_arduino_hal = true;
+                if args.len() != 1 {
+                    self.push_err(
+                        ErrorCode::ErrArityMismatch,
+                        span,
+                        format!("`adcReadU16` expects 1 argument, found {}", args.len()),
+                    );
+                }
+                let mut asl_args = Vec::with_capacity(args.len());
+                for a in args {
+                    let (v, _) = self.lower_expr(a, None, scopes);
+                    asl_args.push(CallArg {
+                        name: None,
+                        value: v,
+                        span: a.span,
+                    });
+                }
+                return (
+                    "ADC_READ_U16".to_owned(),
+                    asl_args,
+                    Some(TypeRef::scalar(ScalarType::Dint)),
+                );
+            }
+            "pulseIn" | "PULSE_IN_US" => {
+                self.used_arduino_hal = true;
+                if args.len() != 2 && args.len() != 3 {
+                    self.push_err(
+                        ErrorCode::ErrArityMismatch,
+                        span,
+                        format!("`pulseIn` expects 2 or 3 arguments, found {}", args.len()),
+                    );
+                }
+                let bool_ty = TypeRef::scalar(ScalarType::Bool);
+                let dint_ty = TypeRef::scalar(ScalarType::Dint);
+                let mut asl_args = Vec::with_capacity(3);
+                if let Some(pin_a) = args.first() {
+                    let (v, _) = self.lower_expr(pin_a, None, scopes);
+                    asl_args.push(CallArg {
+                        name: None,
+                        value: v,
+                        span: pin_a.span,
+                    });
+                }
+                if let Some(lvl_a) = args.get(1) {
+                    let (v, _) = self.lower_expr(lvl_a, Some(&bool_ty), scopes);
+                    asl_args.push(CallArg {
+                        name: None,
+                        value: v,
+                        span: lvl_a.span,
+                    });
+                }
+                if let Some(to_a) = args.get(2) {
+                    let (v, _) = self.lower_expr(to_a, Some(&dint_ty), scopes);
+                    asl_args.push(CallArg {
+                        name: None,
+                        value: v,
+                        span: to_a.span,
+                    });
+                } else {
+                    asl_args.push(CallArg {
+                        name: None,
+                        value: Expr::new(ExprKind::Literal(Literal::Int(1_000_000)), span),
+                        span,
+                    });
+                }
+                return ("PULSE_IN_US".to_owned(), asl_args, Some(dint_ty));
+            }
+            "i2cInit" | "I2C_INIT" => {
+                self.used_arduino_hal = true;
+                if args.len() != 4 {
+                    self.push_err(
+                        ErrorCode::ErrArityMismatch,
+                        span,
+                        format!("`i2cInit` expects 4 arguments, found {}", args.len()),
+                    );
+                }
+                let dint_ty = TypeRef::scalar(ScalarType::Dint);
+                let mut asl_args = Vec::with_capacity(args.len());
+                for (i, a) in args.iter().enumerate() {
+                    let exp = if i == 1 || i == 2 {
+                        None
+                    } else {
+                        Some(&dint_ty)
+                    };
+                    let (v, _) = self.lower_expr(a, exp, scopes);
+                    asl_args.push(CallArg {
+                        name: None,
+                        value: v,
+                        span: a.span,
+                    });
+                }
+                return ("I2C_INIT".to_owned(), asl_args, Some(dint_ty));
+            }
+            "i2cWriteByte" | "I2C_WRITE_BYTE" => {
+                self.used_arduino_hal = true;
+                if args.len() != 3 {
+                    self.push_err(
+                        ErrorCode::ErrArityMismatch,
+                        span,
+                        format!("`i2cWriteByte` expects 3 arguments, found {}", args.len()),
+                    );
+                }
+                let dint_ty = TypeRef::scalar(ScalarType::Dint);
+                let mut asl_args = Vec::with_capacity(args.len());
+                for a in args {
+                    let (v, _) = self.lower_expr(a, Some(&dint_ty), scopes);
+                    asl_args.push(CallArg {
+                        name: None,
+                        value: v,
+                        span: a.span,
+                    });
+                }
+                return (
+                    "I2C_WRITE_BYTE".to_owned(),
+                    asl_args,
+                    Some(TypeRef::scalar(ScalarType::Bool)),
+                );
+            }
+            "irqAttach" | "IRQ_ATTACH" => {
+                self.used_arduino_hal = true;
+                if args.len() != 3 {
+                    self.push_err(
+                        ErrorCode::ErrArityMismatch,
+                        span,
+                        format!("`irqAttach` expects 3 arguments, found {}", args.len()),
+                    );
+                }
+                let dint_ty = TypeRef::scalar(ScalarType::Dint);
+                let str_ty = TypeRef::scalar(ScalarType::String { max_len: 255 });
+                let mut asl_args = Vec::with_capacity(args.len());
+                if let Some(pin_a) = args.first() {
+                    let (v, _) = self.lower_expr(pin_a, None, scopes);
+                    asl_args.push(CallArg {
+                        name: None,
+                        value: v,
+                        span: pin_a.span,
+                    });
+                }
+                if let Some(edge_a) = args.get(1) {
+                    let edge_expr = if let CppExprKind::Ident(m) = &edge_a.kind {
+                        match m.as_str() {
+                            "FALLING" => {
+                                Some(Expr::new(ExprKind::Literal(Literal::Int(0)), edge_a.span))
+                            }
+                            "RISING" => {
+                                Some(Expr::new(ExprKind::Literal(Literal::Int(1)), edge_a.span))
+                            }
+                            "CHANGE" => {
+                                Some(Expr::new(ExprKind::Literal(Literal::Int(2)), edge_a.span))
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let v = if let Some(e) = edge_expr {
+                        e
+                    } else {
+                        self.lower_expr(edge_a, Some(&dint_ty), scopes).0
+                    };
+                    asl_args.push(CallArg {
+                        name: None,
+                        value: v,
+                        span: edge_a.span,
+                    });
+                }
+                if let Some(h_a) = args.get(2) {
+                    let (v, _) = self.lower_expr(h_a, Some(&str_ty), scopes);
+                    asl_args.push(CallArg {
+                        name: None,
+                        value: v,
+                        span: h_a.span,
+                    });
+                }
+                return ("IRQ_ATTACH".to_owned(), asl_args, Some(TypeRef::Void));
             }
             "analogRead" => {
                 let codec_id =

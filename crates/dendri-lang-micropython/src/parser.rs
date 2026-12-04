@@ -123,6 +123,14 @@ pub(crate) fn parse_micropython_with_context(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MpyHandleKind {
+    Pin,
+    Pwm,
+    Adc,
+    I2c,
+}
+
 struct MpyParser<'a> {
     src: &'a str,
     tokens: Vec<Token>,
@@ -152,6 +160,9 @@ struct MpyParser<'a> {
     types: Vec<TypeDecl>,
     fb_names: BTreeSet<String>,
     fb_fields: BTreeMap<String, BTreeMap<String, TypeRef>>,
+    fb_hw_handles: BTreeMap<(String, String), MpyHandleKind>,
+    local_hw_handles: BTreeMap<String, MpyHandleKind>,
+    current_global_decls: BTreeSet<String>,
     fb_const_inits: BTreeMap<(String, String), Expr>,
     fb_has_init: BTreeSet<String>,
     fb_extends: BTreeMap<String, String>,
@@ -205,6 +216,9 @@ impl<'a> MpyParser<'a> {
             types: Vec::new(),
             fb_names: external_types.fbs.clone(),
             fb_fields: external_types.fb_fields.clone(),
+            fb_hw_handles: BTreeMap::new(),
+            local_hw_handles: BTreeMap::new(),
+            current_global_decls: BTreeSet::new(),
             fb_const_inits: external_types.fb_const_inits.clone(),
             fb_has_init: external_types.fb_has_init.clone(),
             fb_extends: external_types.fb_extends.clone(),
@@ -811,6 +825,14 @@ impl<'a> MpyParser<'a> {
             "TIME_DIFF",
             "DIGITAL_READ",
             "DIGITAL_WRITE",
+            "PIN_CONFIG",
+            "PWM_SET_FREQ",
+            "PWM_WRITE_U16",
+            "ADC_READ_U16",
+            "PULSE_IN_US",
+            "I2C_INIT",
+            "I2C_WRITE_BYTE",
+            "IRQ_ATTACH",
             "ADC_CODE",
             "PWM_WRITE",
             "ANALOG_TO_CODE",
@@ -835,6 +857,10 @@ impl<'a> MpyParser<'a> {
             "INT_TO_DINT",
             "DINT_TO_REAL",
             "REAL_TO_DINT",
+            "TO_BOOL",
+            "TO_DINT",
+            "TO_UDINT",
+            "TO_REAL",
             "Serial.begin",
             "Serial.print",
             "Serial.println",
@@ -1824,6 +1850,7 @@ impl<'a> MpyParser<'a> {
         let mut init_stmts: Vec<Stmt> = Vec::new();
         let base_has_init = base_fb.is_some_and(|b| self.fb_has_init.contains(b));
         let prev_owner = self.in_method_owner.replace(owner_fb.to_owned());
+        self.local_hw_handles.clear();
 
         while !self.is_eof() && !matches!(self.peek().kind, TokenKind::Dedent) {
             self.skip_newlines();
@@ -1952,12 +1979,107 @@ impl<'a> MpyParser<'a> {
                 } else {
                     None
                 };
-                let rhs_expr = if self.eat(&TokenKind::Assign) {
+                let mut rhs_expr = if self.eat(&TokenKind::Assign) {
                     Some(self.parse_expr())
                 } else {
                     None
                 };
                 let _ = self.eat(&TokenKind::Newline);
+
+                // Phase 3: Lower dynamic hardware handle constructors (`Pin`, `PWM`, `ADC`, `I2C`)
+                // on `self.<field>` into portable DINT handle fields + HAL setup statements!
+                let mut extra_hw_stmt: Option<StmtKind> = None;
+                if let Some(Expr {
+                    kind: ExprKind::Call { callee, args },
+                    span: call_sp,
+                }) = rhs_expr.clone()
+                {
+                    let this_field_expr = Expr::new(
+                        ExprKind::Field {
+                            base: Box::new(Expr::new(
+                                ExprKind::Ident("THIS".to_owned()),
+                                start_tok.span,
+                            )),
+                            field: fname.clone(),
+                        },
+                        fspan,
+                    );
+                    if callee == "Pin"
+                        && let Some((pin_val, opt_cfg)) = extract_pin_ctor_args(&args)
+                    {
+                        self.fb_hw_handles
+                            .insert((owner_fb.to_owned(), fname.clone()), MpyHandleKind::Pin);
+                        self.imports.insert("std.mpy.*".to_owned());
+                        rhs_expr = Some(pin_val);
+                        if let Some((mode_v, pull_v)) = opt_cfg {
+                            has_imperative_stmts = true;
+                            extra_hw_stmt = Some(StmtKind::Call {
+                                callee: "PIN_CONFIG".to_owned(),
+                                args: vec![
+                                    CallArg {
+                                        name: None,
+                                        value: this_field_expr,
+                                        span: fspan,
+                                    },
+                                    CallArg {
+                                        name: None,
+                                        value: Expr::new(
+                                            ExprKind::Literal(Literal::Int(mode_v)),
+                                            call_sp,
+                                        ),
+                                        span: call_sp,
+                                    },
+                                    CallArg {
+                                        name: None,
+                                        value: Expr::new(
+                                            ExprKind::Literal(Literal::Int(pull_v)),
+                                            call_sp,
+                                        ),
+                                        span: call_sp,
+                                    },
+                                ],
+                            });
+                        }
+                    } else if callee == "PWM"
+                        && let Some((pin_val, opt_freq)) = extract_pwm_ctor_args(&args)
+                    {
+                        self.fb_hw_handles
+                            .insert((owner_fb.to_owned(), fname.clone()), MpyHandleKind::Pwm);
+                        self.imports.insert("std.mpy.*".to_owned());
+                        rhs_expr = Some(pin_val);
+                        if let Some(freq_expr) = opt_freq {
+                            has_imperative_stmts = true;
+                            extra_hw_stmt = Some(StmtKind::Call {
+                                callee: "PWM_SET_FREQ".to_owned(),
+                                args: vec![
+                                    CallArg {
+                                        name: None,
+                                        value: this_field_expr,
+                                        span: fspan,
+                                    },
+                                    CallArg {
+                                        name: None,
+                                        value: freq_expr,
+                                        span: call_sp,
+                                    },
+                                ],
+                            });
+                        }
+                    } else if callee == "ADC"
+                        && let Some(pin_val) = extract_adc_ctor_arg(&args)
+                    {
+                        self.fb_hw_handles
+                            .insert((owner_fb.to_owned(), fname.clone()), MpyHandleKind::Adc);
+                        self.imports.insert("std.mpy.*".to_owned());
+                        rhs_expr = Some(pin_val);
+                    } else if callee == "I2C_INIT" {
+                        self.fb_hw_handles
+                            .insert((owner_fb.to_owned(), fname.clone()), MpyHandleKind::I2c);
+                        self.imports.insert("std.mpy.*".to_owned());
+                        has_imperative_stmts = true;
+                    }
+                }
+
                 let known_field_ty = inherited_fields
                     .get(&fname)
                     .or_else(|| locals.iter().find(|l| l.name == fname).map(|l| &l.ty))
@@ -1992,10 +2114,16 @@ impl<'a> MpyParser<'a> {
                             },
                         )
                     });
+                let rhs_is_literal = rhs_expr
+                    .as_ref()
+                    .is_some_and(|e| matches!(e.kind, ExprKind::Literal(_)));
+                if rhs_expr.is_some() && !rhs_is_literal {
+                    has_imperative_stmts = true;
+                }
                 let already_declared =
                     inherited_fields.contains_key(&fname) || locals.iter().any(|l| l.name == fname);
                 if !already_declared {
-                    let field_initial = if has_params {
+                    let field_initial = if has_params || !rhs_is_literal {
                         rhs_expr
                             .as_ref()
                             .filter(|e| matches!(e.kind, ExprKind::Literal(_)))
@@ -2043,6 +2171,10 @@ impl<'a> MpyParser<'a> {
                         st_span,
                     ));
                 }
+                if let Some(hw_kind_stmt) = extra_hw_stmt {
+                    let st_id = self.fresh_id();
+                    init_stmts.push(Stmt::new(st_id, hw_kind_stmt, start_tok.span.merge(fspan)));
+                }
             } else {
                 // Case 3: Imperative call inside `__init__` (`super().__init__(...)`,
                 // `Base.__init__(self, ...)`, `self.set_open(False)`, etc.)
@@ -2061,9 +2193,13 @@ impl<'a> MpyParser<'a> {
                 }
             }
         }
+        self.local_hw_handles.clear();
         self.in_method_owner = prev_owner;
         let end_span = self.expect(&TokenKind::Dedent, "dedent");
         if has_params || has_imperative_stmts {
+            let mut env = self.build_pou_type_env(&init_params, locals, inherited_fields, &[]);
+            coerce_mixed_numeric_stmts(&mut init_stmts, &env, self.ctx.c_int_asl_type());
+            let _ = &mut env;
             let mid = self.fresh_id();
             Some(ParsedMethod {
                 name: "init".to_owned(),
@@ -2111,9 +2247,21 @@ impl<'a> MpyParser<'a> {
         self.attach_trailing_comment(start_line, CommentAnchor::Node { id: id.clone() });
 
         let prev_owner = self.in_method_owner.replace(owner_fb.to_owned());
-        let (locals, body, end_span) = self.parse_indented_body(true);
+        self.current_global_decls.clear();
+        self.local_hw_handles.clear();
+        let (mut locals, mut body, end_span) = self.parse_indented_body(true);
+        let declared_globals = std::mem::take(&mut self.current_global_decls);
+        self.local_hw_handles.clear();
         self.in_method_owner = prev_owner;
 
+        self.auto_declare_untyped_locals(
+            &params,
+            &mut locals,
+            &body,
+            fb_locals,
+            inherited_fields,
+            &declared_globals,
+        );
         self.infer_untyped_pou_types(
             &mut params,
             &mut return_type,
@@ -2126,6 +2274,9 @@ impl<'a> MpyParser<'a> {
                 body: &body,
             },
         );
+        self.rewrite_mutated_in_params(&params, &mut locals, &mut body);
+        let type_env = self.build_pou_type_env(&params, fb_locals, inherited_fields, &locals);
+        coerce_mixed_numeric_stmts(&mut body, &type_env, self.ctx.c_int_asl_type());
 
         ParsedMethod {
             name,
@@ -2359,25 +2510,17 @@ impl<'a> MpyParser<'a> {
                     if !is_not_impl {
                         return false;
                     }
-                } else if matches!(
-                    s.as_str(),
-                    "try"
-                        | "except"
-                        | "finally"
-                        | "with"
-                        | "yield"
-                        | "I2C"
-                        | "time_pulse_us"
-                        | "bytearray"
-                        | "bytes"
-                ) {
-                    return false;
-                }
-                if matches!(s.as_str(), "Pin" | "PWM" | "ADC")
-                    && matches!(
-                        self.tokens.get(idx.saturating_add(1)).map(|t| &t.kind),
-                        Some(TokenKind::LParen)
-                    )
+                } else if matches!(s.as_str(), "try" | "except" | "finally" | "with" | "yield")
+                    || (matches!(s.as_str(), "format" | "append")
+                        && idx > 0
+                        && matches!(
+                            self.tokens.get(idx.saturating_sub(1)).map(|t| &t.kind),
+                            Some(TokenKind::Dot)
+                        )
+                        && matches!(
+                            self.tokens.get(idx.saturating_add(1)).map(|t| &t.kind),
+                            Some(TokenKind::LParen)
+                        ))
                 {
                     return false;
                 }
@@ -2455,8 +2598,16 @@ impl<'a> MpyParser<'a> {
                                             | TokenKind::Colon
                                             | TokenKind::Comma
                                             | TokenKind::LParen
+                                            | TokenKind::Dot
                                     )
                                 );
+                            let is_hal_ctor_stmt = matches!(
+                                &it.kind,
+                                TokenKind::Ident(s) if matches!(s.as_str(), "Pin" | "PWM" | "ADC" | "I2C" | "i2c_write_byte" | "time_pulse_us")
+                            ) && matches!(
+                                self.tokens.get(k.saturating_add(1)).map(|t| &t.kind),
+                                Some(TokenKind::LParen)
+                            );
                             let is_super_call = matches!(&it.kind, TokenKind::Ident(s) if s == "super")
                                 && matches!(
                                     self.tokens.get(k.saturating_add(1)).map(|t| &t.kind),
@@ -2470,6 +2621,7 @@ impl<'a> MpyParser<'a> {
                             if !is_doc
                                 && !is_pass
                                 && !is_self_stmt
+                                && !is_hal_ctor_stmt
                                 && !is_super_call
                                 && !is_base_call
                             {
@@ -2609,10 +2761,22 @@ impl<'a> MpyParser<'a> {
         self.attach_leading_comments(def_tok.span.start, CommentAnchor::Node { id: id.clone() });
         self.attach_trailing_comment(def_tok.line, CommentAnchor::Node { id: id.clone() });
 
-        let (locals, body, end_span) = self.parse_indented_body(true);
+        self.current_global_decls.clear();
+        self.local_hw_handles.clear();
+        let (mut locals, mut body, end_span) = self.parse_indented_body(true);
+        let declared_globals = std::mem::take(&mut self.current_global_decls);
+        self.local_hw_handles.clear();
 
+        let empty_inherited = BTreeMap::new();
+        self.auto_declare_untyped_locals(
+            &params,
+            &mut locals,
+            &body,
+            &[],
+            &empty_inherited,
+            &declared_globals,
+        );
         if name != "setup" && name != "loop" {
-            let empty_inherited = BTreeMap::new();
             self.infer_untyped_pou_types(
                 &mut params,
                 &mut return_type,
@@ -2625,7 +2789,10 @@ impl<'a> MpyParser<'a> {
                     body: &body,
                 },
             );
+            self.rewrite_mutated_in_params(&params, &mut locals, &mut body);
         }
+        let type_env = self.build_pou_type_env(&params, &[], &empty_inherited, &locals);
+        coerce_mixed_numeric_stmts(&mut body, &type_env, self.ctx.c_int_asl_type());
 
         let (pou_name, pou_kind) = if name == "setup" && params.is_empty() {
             (
@@ -3904,7 +4071,10 @@ impl<'a> MpyParser<'a> {
         } else if matches!(start_tok.kind, TokenKind::KwGlobal) {
             let _ = self.bump();
             loop {
-                let _ = self.expect_ident("global variable");
+                let (gname, _) = self.expect_ident("global variable");
+                if !gname.is_empty() {
+                    self.current_global_decls.insert(gname);
+                }
                 if !self.eat(&TokenKind::Comma) {
                     break;
                 }
@@ -4284,7 +4454,40 @@ impl<'a> MpyParser<'a> {
 
         // Lower call expression statement into StmtKind::{Call, MethodCall}
         match lhs.kind {
-            ExprKind::Call { callee, args } => Stmt::new(id, StmtKind::Call { callee, args }, sp),
+            ExprKind::Call { callee, args } => {
+                // Standalone `Pin(pin_expr, mode[, pull])` -> `PIN_CONFIG(pin_expr, mode, pull)`
+                if callee == "Pin"
+                    && args.len() >= 2
+                    && let Some((pin_val, Some((mode_v, pull_v)))) = extract_pin_ctor_args(&args)
+                {
+                    self.imports.insert("std.mpy.*".to_owned());
+                    return Stmt::new(
+                        id,
+                        StmtKind::Call {
+                            callee: "PIN_CONFIG".to_owned(),
+                            args: vec![
+                                CallArg {
+                                    name: None,
+                                    span: pin_val.span,
+                                    value: pin_val,
+                                },
+                                CallArg {
+                                    name: None,
+                                    span: sp,
+                                    value: Expr::new(ExprKind::Literal(Literal::Int(mode_v)), sp),
+                                },
+                                CallArg {
+                                    name: None,
+                                    span: sp,
+                                    value: Expr::new(ExprKind::Literal(Literal::Int(pull_v)), sp),
+                                },
+                            ],
+                        },
+                        sp,
+                    );
+                }
+                Stmt::new(id, StmtKind::Call { callee, args }, sp)
+            }
             ExprKind::MethodCall {
                 receiver,
                 method,
@@ -4695,6 +4898,36 @@ impl<'a> MpyParser<'a> {
                 continue;
             }
             if matches!(self.peek().kind, TokenKind::LParen) {
+                // Single-element `bytearray([expr])` / `bytes([expr])` -> synthetic `__BYTE_SINGLETON(expr)`
+                if let ExprKind::Ident(ref cname) = lhs.kind
+                    && matches!(cname.as_str(), "bytearray" | "bytes")
+                    && matches!(self.peek_n(1).kind, TokenKind::LBracket)
+                {
+                    let saved = self.pos;
+                    let _ = self.bump(); // `(`
+                    let _ = self.bump(); // `[`
+                    let elem = self.parse_expr_with_depth(depth.saturating_add(1));
+                    if self.eat(&TokenKind::RBracket)
+                        && matches!(self.peek().kind, TokenKind::RParen)
+                    {
+                        let end_sp = self.bump().span;
+                        let sp = lhs.span.merge(end_sp);
+                        lhs = Expr::new(
+                            ExprKind::Call {
+                                callee: "__BYTE_SINGLETON".to_owned(),
+                                args: vec![CallArg {
+                                    name: None,
+                                    span: elem.span,
+                                    value: elem,
+                                }],
+                            },
+                            sp,
+                        );
+                        last_was_cmp = false;
+                        continue;
+                    }
+                    self.pos = saved;
+                }
                 let _ = self.bump();
                 let args = self.parse_call_args(depth);
                 let end_sp = self.expect(&TokenKind::RParen, "`)`");
@@ -4718,14 +4951,20 @@ impl<'a> MpyParser<'a> {
                     "chained comparisons (e.g. `a < b < c`) are not allowed; use explicit `and`",
                 );
             }
-            let _ = self.bump();
+            let op_tok = self.bump();
             let rhs = self.parse_expr_bp(r_bp, depth.saturating_add(1));
             let sp = lhs.span.merge(rhs.span);
+            let (left_e, right_e) = if matches!(op_tok.kind, TokenKind::Slash) {
+                // Python 3 `/` is ALWAYS true floating-point division (unlike `//` floor division).
+                (promote_expr_to_real(lhs), promote_expr_to_real(rhs))
+            } else {
+                (lhs, rhs)
+            };
             lhs = Expr::new(
                 ExprKind::Binary {
                     op,
-                    left: Box::new(lhs),
-                    right: Box::new(rhs),
+                    left: Box::new(left_e),
+                    right: Box::new(right_e),
                 },
                 sp,
             );
@@ -4926,7 +5165,7 @@ impl<'a> MpyParser<'a> {
             } else {
                 None
             };
-            let value = self.parse_expr_bp(0, depth.saturating_add(1));
+            let value = self.parse_expr_with_depth(depth.saturating_add(1));
             let sp = value.span;
             args.push(CallArg {
                 name,
@@ -5052,7 +5291,7 @@ impl<'a> MpyParser<'a> {
             ),
             "int" if args.len() == 1 => Expr::new(
                 ExprKind::Call {
-                    callee: "REAL_TO_DINT".to_owned(),
+                    callee: "TO_DINT".to_owned(),
                     args,
                 },
                 span,
@@ -5064,19 +5303,98 @@ impl<'a> MpyParser<'a> {
                 },
                 span,
             ),
-            "bool" if args.len() == 1 => {
-                if let Some(first) = args.into_iter().next() {
-                    Expr::new(
-                        ExprKind::Binary {
-                            op: BinaryOp::Ne,
-                            left: Box::new(first.value),
-                            right: Box::new(Expr::new(ExprKind::Literal(Literal::Int(0)), span)),
-                        },
-                        span,
-                    )
-                } else {
-                    Expr::new(ExprKind::Literal(Literal::Bool(false)), span)
-                }
+            "bool" if args.len() == 1 => Expr::new(
+                ExprKind::Call {
+                    callee: "TO_BOOL".to_owned(),
+                    args,
+                },
+                span,
+            ),
+            "time_pulse_us" if args.len() == 3 => {
+                self.imports.insert("std.mpy.*".to_owned());
+                let mut it = args.into_iter();
+                let pin_a = it.next().map_or_else(
+                    || Expr::new(ExprKind::Literal(Literal::Int(0)), span),
+                    |a| unwrap_pin_ctor_expr(a.value),
+                );
+                let lvl_a = it.next().map_or_else(
+                    || Expr::new(ExprKind::Literal(Literal::Bool(true)), span),
+                    |a| simplify_pin_bool_arg(a.value),
+                );
+                let to_a = it.next().map_or_else(
+                    || Expr::new(ExprKind::Literal(Literal::Int(30_000)), span),
+                    |a| a.value,
+                );
+                Expr::new(
+                    ExprKind::Call {
+                        callee: "PULSE_IN_US".to_owned(),
+                        args: vec![
+                            CallArg {
+                                name: None,
+                                span: pin_a.span,
+                                value: pin_a,
+                            },
+                            CallArg {
+                                name: None,
+                                span: lvl_a.span,
+                                value: lvl_a,
+                            },
+                            CallArg {
+                                name: None,
+                                span: to_a.span,
+                                value: to_a,
+                            },
+                        ],
+                    },
+                    span,
+                )
+            }
+            "I2C" if !args.is_empty() => {
+                self.imports.insert("std.mpy.*".to_owned());
+                let (bus_e, sda_e, scl_e, freq_e) = extract_i2c_ctor_args(args, span);
+                Expr::new(
+                    ExprKind::Call {
+                        callee: "I2C_INIT".to_owned(),
+                        args: vec![
+                            CallArg {
+                                name: None,
+                                span: bus_e.span,
+                                value: bus_e,
+                            },
+                            CallArg {
+                                name: None,
+                                span: sda_e.span,
+                                value: sda_e,
+                            },
+                            CallArg {
+                                name: None,
+                                span: scl_e.span,
+                                value: scl_e,
+                            },
+                            CallArg {
+                                name: None,
+                                span: freq_e.span,
+                                value: freq_e,
+                            },
+                        ],
+                    },
+                    span,
+                )
+            }
+            "i2c_write_byte" | "I2C_WRITE_BYTE" => {
+                self.imports.insert("std.mpy.*".to_owned());
+                Expr::new(
+                    ExprKind::Call {
+                        callee: "I2C_WRITE_BYTE".to_owned(),
+                        args,
+                    },
+                    span,
+                )
+            }
+            "PIN_CONFIG" | "PWM_SET_FREQ" | "PWM_WRITE_U16" | "ADC_READ_U16" | "PULSE_IN_US"
+            | "I2C_INIT" | "IRQ_ATTACH" | "DIGITAL_READ" | "DIGITAL_WRITE" => {
+                self.imports.insert("std.mpy.*".to_owned());
+                Expr::new(ExprKind::Call { callee, args }, span)
             }
             _ => Expr::new(ExprKind::Call { callee, args }, span),
         }
@@ -5286,6 +5604,271 @@ impl<'a> MpyParser<'a> {
                 }
                 _ => {}
             }
+        }
+
+        // Phase 3: Dynamic hardware handle methods on `self.<field>`, inline `Pin(...)`/`PWM(...)`/`ADC(...)`,
+        // or local hardware handles (`self._pwm.freq(50)`, `self._pwm.duty_u16(...)`, `self._led.value(...)`,
+        // `self._adc.read_u16()`, `self._pin.irq(...)`, `self.i2c.writeto(addr, bytearray([b]))`).
+        if let Some((handle_kind, pin_or_bus_expr)) = self.resolve_dynamic_hw_receiver(&receiver) {
+            match (handle_kind, method.as_str()) {
+                (MpyHandleKind::Pin, "value") if args.is_empty() => {
+                    self.imports.insert("std.mpy.*".to_owned());
+                    return Expr::new(
+                        ExprKind::Call {
+                            callee: "DIGITAL_READ".to_owned(),
+                            args: vec![CallArg {
+                                name: None,
+                                span: pin_or_bus_expr.span,
+                                value: pin_or_bus_expr,
+                            }],
+                        },
+                        span,
+                    );
+                }
+                (MpyHandleKind::Pin, "value") if args.len() == 1 => {
+                    self.imports.insert("std.mpy.*".to_owned());
+                    let val_expr = args.into_iter().next().map_or_else(
+                        || Expr::new(ExprKind::Literal(Literal::Bool(false)), span),
+                        |a| simplify_pin_bool_arg(a.value),
+                    );
+                    return Expr::new(
+                        ExprKind::Call {
+                            callee: "DIGITAL_WRITE".to_owned(),
+                            args: vec![
+                                CallArg {
+                                    name: None,
+                                    span: pin_or_bus_expr.span,
+                                    value: pin_or_bus_expr,
+                                },
+                                CallArg {
+                                    name: None,
+                                    span: val_expr.span,
+                                    value: val_expr,
+                                },
+                            ],
+                        },
+                        span,
+                    );
+                }
+                (MpyHandleKind::Pin, "on") if args.is_empty() => {
+                    self.imports.insert("std.mpy.*".to_owned());
+                    return Expr::new(
+                        ExprKind::Call {
+                            callee: "DIGITAL_WRITE".to_owned(),
+                            args: vec![
+                                CallArg {
+                                    name: None,
+                                    span: pin_or_bus_expr.span,
+                                    value: pin_or_bus_expr,
+                                },
+                                CallArg {
+                                    name: None,
+                                    span,
+                                    value: Expr::new(ExprKind::Literal(Literal::Bool(true)), span),
+                                },
+                            ],
+                        },
+                        span,
+                    );
+                }
+                (MpyHandleKind::Pin, "off") if args.is_empty() => {
+                    self.imports.insert("std.mpy.*".to_owned());
+                    return Expr::new(
+                        ExprKind::Call {
+                            callee: "DIGITAL_WRITE".to_owned(),
+                            args: vec![
+                                CallArg {
+                                    name: None,
+                                    span: pin_or_bus_expr.span,
+                                    value: pin_or_bus_expr,
+                                },
+                                CallArg {
+                                    name: None,
+                                    span,
+                                    value: Expr::new(ExprKind::Literal(Literal::Bool(false)), span),
+                                },
+                            ],
+                        },
+                        span,
+                    );
+                }
+                (MpyHandleKind::Pin, "toggle") if args.is_empty() => {
+                    self.imports.insert("std.mpy.*".to_owned());
+                    let read_call = Expr::new(
+                        ExprKind::Call {
+                            callee: "DIGITAL_READ".to_owned(),
+                            args: vec![CallArg {
+                                name: None,
+                                span: pin_or_bus_expr.span,
+                                value: pin_or_bus_expr.clone(),
+                            }],
+                        },
+                        span,
+                    );
+                    let inverted = Expr::new(
+                        ExprKind::Unary {
+                            op: UnaryOp::Not,
+                            operand: Box::new(read_call),
+                        },
+                        span,
+                    );
+                    return Expr::new(
+                        ExprKind::Call {
+                            callee: "DIGITAL_WRITE".to_owned(),
+                            args: vec![
+                                CallArg {
+                                    name: None,
+                                    span: pin_or_bus_expr.span,
+                                    value: pin_or_bus_expr,
+                                },
+                                CallArg {
+                                    name: None,
+                                    span,
+                                    value: inverted,
+                                },
+                            ],
+                        },
+                        span,
+                    );
+                }
+                (MpyHandleKind::Pin, "irq") => {
+                    self.imports.insert("std.mpy.*".to_owned());
+                    let (edge_expr, handler_name) = extract_dynamic_irq_args(&args, span);
+                    return Expr::new(
+                        ExprKind::Call {
+                            callee: "IRQ_ATTACH".to_owned(),
+                            args: vec![
+                                CallArg {
+                                    name: None,
+                                    span: pin_or_bus_expr.span,
+                                    value: pin_or_bus_expr,
+                                },
+                                CallArg {
+                                    name: None,
+                                    span: edge_expr.span,
+                                    value: edge_expr,
+                                },
+                                CallArg {
+                                    name: None,
+                                    span,
+                                    value: Expr::new(
+                                        ExprKind::Literal(Literal::String(handler_name)),
+                                        span,
+                                    ),
+                                },
+                            ],
+                        },
+                        span,
+                    );
+                }
+                (MpyHandleKind::Pwm, "freq") if args.len() == 1 => {
+                    self.imports.insert("std.mpy.*".to_owned());
+                    let freq_expr = args.into_iter().next().map_or_else(
+                        || Expr::new(ExprKind::Literal(Literal::Int(50)), span),
+                        |a| a.value,
+                    );
+                    return Expr::new(
+                        ExprKind::Call {
+                            callee: "PWM_SET_FREQ".to_owned(),
+                            args: vec![
+                                CallArg {
+                                    name: None,
+                                    span: pin_or_bus_expr.span,
+                                    value: pin_or_bus_expr,
+                                },
+                                CallArg {
+                                    name: None,
+                                    span: freq_expr.span,
+                                    value: freq_expr,
+                                },
+                            ],
+                        },
+                        span,
+                    );
+                }
+                (MpyHandleKind::Pwm, "duty_u16") if args.len() == 1 => {
+                    self.imports.insert("std.mpy.*".to_owned());
+                    let duty_expr = args.into_iter().next().map_or_else(
+                        || Expr::new(ExprKind::Literal(Literal::Int(0)), span),
+                        |a| a.value,
+                    );
+                    return Expr::new(
+                        ExprKind::Call {
+                            callee: "PWM_WRITE_U16".to_owned(),
+                            args: vec![
+                                CallArg {
+                                    name: None,
+                                    span: pin_or_bus_expr.span,
+                                    value: pin_or_bus_expr,
+                                },
+                                CallArg {
+                                    name: None,
+                                    span: duty_expr.span,
+                                    value: duty_expr,
+                                },
+                            ],
+                        },
+                        span,
+                    );
+                }
+                (MpyHandleKind::Adc, "read_u16") if args.is_empty() => {
+                    self.imports.insert("std.mpy.*".to_owned());
+                    return Expr::new(
+                        ExprKind::Call {
+                            callee: "ADC_READ_U16".to_owned(),
+                            args: vec![CallArg {
+                                name: None,
+                                span: pin_or_bus_expr.span,
+                                value: pin_or_bus_expr,
+                            }],
+                        },
+                        span,
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        // `bus.writeto(addr, bytearray([b]))` / `bus.writeto(addr, bytes([b]))` -> `I2C_WRITE_BYTE(bus, addr, b)`
+        if method == "writeto"
+            && args.len() == 2
+            && let Some(data_arg) = args.get(1)
+            && let ExprKind::Call {
+                callee: ref bc,
+                args: ref bargs,
+            } = data_arg.value.kind
+            && bc == "__BYTE_SINGLETON"
+            && let Some(byte_arg) = bargs.first()
+        {
+            self.imports.insert("std.mpy.*".to_owned());
+            let addr_expr = args.first().map_or_else(
+                || Expr::new(ExprKind::Literal(Literal::Int(0)), span),
+                |a| a.value.clone(),
+            );
+            let byte_expr = byte_arg.value.clone();
+            return Expr::new(
+                ExprKind::Call {
+                    callee: "I2C_WRITE_BYTE".to_owned(),
+                    args: vec![
+                        CallArg {
+                            name: None,
+                            span: receiver.span,
+                            value: receiver,
+                        },
+                        CallArg {
+                            name: None,
+                            span: addr_expr.span,
+                            value: addr_expr,
+                        },
+                        CallArg {
+                            name: None,
+                            span: byte_expr.span,
+                            value: byte_expr,
+                        },
+                    ],
+                },
+                span,
+            );
         }
 
         Expr::new(
@@ -5607,10 +6190,16 @@ impl<'a> MpyParser<'a> {
                 }
             },
             ExprKind::Call { callee, args } => {
-                if matches!(callee.as_str(), "MILLIS" | "MICROS" | "TIME_DIFF") {
+                if matches!(
+                    callee.as_str(),
+                    "MILLIS" | "MICROS" | "TIME_DIFF" | "TO_UDINT"
+                ) {
                     return TypeRef::scalar(ScalarType::Udint);
                 }
-                if callee == "DIGITAL_READ" {
+                if matches!(
+                    callee.as_str(),
+                    "DIGITAL_READ" | "TO_BOOL" | "I2C_WRITE_BYTE"
+                ) {
                     return TypeRef::scalar(ScalarType::Bool);
                 }
                 if callee == "SEL"
@@ -5620,7 +6209,7 @@ impl<'a> MpyParser<'a> {
                 }
                 if matches!(
                     callee.as_str(),
-                    "SIN" | "COS" | "TAN" | "SQRT" | "EXP" | "LN" | "DINT_TO_REAL"
+                    "SIN" | "COS" | "TAN" | "SQRT" | "EXP" | "LN" | "DINT_TO_REAL" | "TO_REAL"
                 ) {
                     return TypeRef::scalar(ScalarType::Real);
                 }
@@ -5662,6 +6251,181 @@ impl<'a> MpyParser<'a> {
             ExprKind::Literal(Literal::TimeUs(_))
             | ExprKind::Index { .. }
             | ExprKind::Foreign { .. } => TypeRef::scalar(self.ctx.c_int_asl_type()),
+        }
+    }
+
+    fn resolve_dynamic_hw_receiver(&self, receiver: &Expr) -> Option<(MpyHandleKind, Expr)> {
+        if let ExprKind::Field { base, field } = &receiver.kind
+            && matches!(&base.kind, ExprKind::Ident(n) if n == "THIS")
+            && let Some(ref owner) = self.in_method_owner
+        {
+            let mut visited = BTreeSet::new();
+            let mut cur = Some(owner.clone());
+            while let Some(fb) = cur {
+                if !visited.insert(fb.clone()) {
+                    break;
+                }
+                if let Some(&kind) = self.fb_hw_handles.get(&(fb.clone(), field.clone())) {
+                    return Some((kind, receiver.clone()));
+                }
+                cur = self.fb_extends.get(&fb).cloned();
+            }
+        }
+        if let ExprKind::Call { callee, args } = &receiver.kind {
+            if callee == "Pin"
+                && let Some(first) = args.first()
+            {
+                return Some((MpyHandleKind::Pin, first.value.clone()));
+            }
+            if callee == "PWM"
+                && let Some((pin_val, _)) = extract_pwm_ctor_args(args)
+            {
+                return Some((MpyHandleKind::Pwm, pin_val));
+            }
+            if callee == "ADC"
+                && let Some(pin_val) = extract_adc_ctor_arg(args)
+            {
+                return Some((MpyHandleKind::Adc, pin_val));
+            }
+        }
+        if let ExprKind::Ident(name) = &receiver.kind
+            && let Some(&kind) = self.local_hw_handles.get(name)
+        {
+            return Some((kind, receiver.clone()));
+        }
+        None
+    }
+
+    fn build_pou_type_env(
+        &self,
+        params: &[ParamDecl],
+        fb_locals: &[DataDecl],
+        inherited_fields: &BTreeMap<String, TypeRef>,
+        locals: &[DataDecl],
+    ) -> BTreeMap<String, TypeRef> {
+        let mut env = BTreeMap::new();
+        for d in &self.data {
+            env.insert(d.name.clone(), d.ty.clone());
+        }
+        for (fname, fty) in inherited_fields {
+            env.insert(format!("THIS.{fname}"), fty.clone());
+        }
+        for d in fb_locals {
+            env.insert(format!("THIS.{}", d.name), d.ty.clone());
+        }
+        for p in params {
+            env.insert(p.name.clone(), p.ty.clone());
+        }
+        for l in locals {
+            env.insert(l.name.clone(), l.ty.clone());
+        }
+        env
+    }
+
+    fn auto_declare_untyped_locals(
+        &mut self,
+        params: &[ParamDecl],
+        locals: &mut Vec<DataDecl>,
+        body: &[Stmt],
+        fb_locals: &[DataDecl],
+        inherited_fields: &BTreeMap<String, TypeRef>,
+        declared_globals: &BTreeSet<String>,
+    ) {
+        let mut for_counters = Vec::new();
+        collect_for_counters(body, &mut for_counters);
+        let for_counter_names: BTreeSet<String> =
+            for_counters.into_iter().map(|(n, _)| n).collect();
+
+        let mut known: BTreeSet<String> = BTreeSet::new();
+        for p in params {
+            known.insert(p.name.clone());
+        }
+        for l in locals.iter() {
+            known.insert(l.name.clone());
+        }
+        for d in &self.data {
+            known.insert(d.name.clone());
+        }
+        for h in &self.hardware {
+            known.insert(h.label.clone());
+        }
+        for g in &self.external_globals {
+            known.insert(g.clone());
+        }
+        for g in declared_globals {
+            known.insert(g.clone());
+        }
+        for c in &for_counter_names {
+            known.insert(c.clone());
+        }
+
+        let mut env = self.build_pou_type_env(params, fb_locals, inherited_fields, locals);
+        let mut assigned: Vec<(String, Span, Expr)> = Vec::new();
+        collect_bare_var_assigns(body, &mut assigned);
+
+        for (vname, vspan, rhs) in assigned {
+            if !known.insert(vname.clone()) {
+                continue;
+            }
+            let ty = infer_expr_type_with_env(&rhs, &env, self.ctx.c_int_asl_type());
+            let initial = default_literal_expr_for_type(&ty, vspan);
+            env.insert(vname.clone(), ty.clone());
+            let id = self.fresh_id();
+            locals.push(DataDecl {
+                id,
+                name: vname,
+                scope: StorageScope::Var,
+                ty,
+                initial,
+                span: vspan,
+            });
+        }
+    }
+
+    fn rewrite_mutated_in_params(
+        &mut self,
+        params: &[ParamDecl],
+        locals: &mut Vec<DataDecl>,
+        body: &mut Vec<Stmt>,
+    ) {
+        let mut assigned = BTreeSet::new();
+        collect_assigned_var_names(body, &mut assigned);
+        let mut prepend_stmts = Vec::new();
+
+        for p in params {
+            if p.direction != ParamDirection::In || !assigned.contains(&p.name) {
+                continue;
+            }
+            let shadow = format!("_mut_{}", p.name);
+            if !locals.iter().any(|l| l.name == shadow) {
+                let lid = self.fresh_id();
+                locals.push(DataDecl {
+                    id: lid,
+                    name: shadow.clone(),
+                    scope: StorageScope::Var,
+                    ty: p.ty.clone(),
+                    initial: default_literal_expr_for_type(&p.ty, Span::default()),
+                    span: Span::default(),
+                });
+            }
+            rewrite_ident_in_stmts(body, &p.name, &shadow);
+            let sid = self.fresh_id();
+            prepend_stmts.push(Stmt::new(
+                sid,
+                StmtKind::Assign {
+                    target: LValue::Var {
+                        name: shadow,
+                        span: Span::default(),
+                    },
+                    value: Expr::new(ExprKind::Ident(p.name.clone()), Span::default()),
+                },
+                Span::default(),
+            ));
+        }
+
+        if !prepend_stmts.is_empty() {
+            prepend_stmts.append(body);
+            *body = prepend_stmts;
         }
     }
 
@@ -6527,6 +7291,11 @@ fn scan_expr_param_hints(
             {
                 mark_bool_expr(&cond_arg.value, bool_params);
             }
+            if matches!(callee.as_str(), "DIGITAL_WRITE" | "PULSE_IN_US")
+                && let Some(val_arg) = args.get(1)
+            {
+                mark_bool_expr(&val_arg.value, bool_params);
+            }
             for a in args {
                 scan_expr_param_hints(&a.value, bool_params, float_params);
             }
@@ -6671,6 +7440,18 @@ fn infer_expr_type_with_env(
             }
         },
         ExprKind::Call { callee, args } => {
+            if matches!(
+                callee.as_str(),
+                "MILLIS" | "MICROS" | "TIME_DIFF" | "TO_UDINT"
+            ) {
+                return TypeRef::scalar(ScalarType::Udint);
+            }
+            if matches!(
+                callee.as_str(),
+                "DIGITAL_READ" | "TO_BOOL" | "I2C_WRITE_BYTE"
+            ) {
+                return TypeRef::scalar(ScalarType::Bool);
+            }
             if callee == "SEL"
                 && let Some(branch) = args.get(2).or_else(|| args.get(1))
             {
@@ -6678,7 +7459,7 @@ fn infer_expr_type_with_env(
             }
             if matches!(
                 callee.as_str(),
-                "SIN" | "COS" | "TAN" | "SQRT" | "EXP" | "LN" | "DINT_TO_REAL"
+                "SIN" | "COS" | "TAN" | "SQRT" | "EXP" | "LN" | "DINT_TO_REAL" | "TO_REAL"
             ) {
                 return TypeRef::scalar(ScalarType::Real);
             }
@@ -6837,5 +7618,733 @@ fn lvalue_uses_only_known(
                 && expr_uses_only_known(index, known_vars, known_fns)
         }
         LValue::Field { base, .. } => lvalue_uses_only_known(base, known_vars, known_fns),
+    }
+}
+
+fn unwrap_pin_ctor_expr(expr: Expr) -> Expr {
+    if let ExprKind::Call { callee, args } = &expr.kind
+        && callee == "Pin"
+        && let Some(first) = args.first()
+    {
+        return first.value.clone();
+    }
+    expr
+}
+
+fn parse_mpy_pin_mode_expr(expr: &Expr) -> Option<i128> {
+    if let ExprKind::Field { field, .. } = &expr.kind {
+        return match field.as_str() {
+            "IN" => Some(0),
+            "OUT" => Some(1),
+            "OPEN_DRAIN" => Some(2),
+            _ => None,
+        };
+    }
+    if let ExprKind::Literal(Literal::Int(n)) = &expr.kind {
+        return Some(*n);
+    }
+    None
+}
+
+fn parse_mpy_pin_pull_expr(expr: &Expr) -> Option<i128> {
+    if let ExprKind::Field { field, .. } = &expr.kind {
+        return match field.as_str() {
+            "PULL_UP" => Some(1),
+            "PULL_DOWN" => Some(2),
+            _ => Some(0),
+        };
+    }
+    if let ExprKind::Literal(Literal::Int(n)) = &expr.kind {
+        return Some(*n);
+    }
+    None
+}
+
+fn extract_pin_ctor_args(args: &[CallArg]) -> Option<(Expr, Option<(i128, i128)>)> {
+    let pin_expr = unwrap_pin_ctor_expr(args.first()?.value.clone());
+    let mut mode: Option<i128> = None;
+    let mut pull: Option<i128> = None;
+    for (idx, a) in args.iter().enumerate().skip(1) {
+        match a.name.as_deref() {
+            Some("mode") => mode = parse_mpy_pin_mode_expr(&a.value),
+            Some("pull") => pull = parse_mpy_pin_pull_expr(&a.value),
+            None if idx == 1 => mode = parse_mpy_pin_mode_expr(&a.value),
+            None if idx == 2 => pull = parse_mpy_pin_pull_expr(&a.value),
+            _ => {}
+        }
+    }
+    let cfg = mode.map(|m| (m, pull.unwrap_or(0)));
+    Some((pin_expr, cfg))
+}
+
+fn extract_pwm_ctor_args(args: &[CallArg]) -> Option<(Expr, Option<Expr>)> {
+    let pin_expr = unwrap_pin_ctor_expr(args.first()?.value.clone());
+    let mut freq: Option<Expr> = None;
+    for (idx, a) in args.iter().enumerate().skip(1) {
+        if a.name.as_deref() == Some("freq") || (a.name.is_none() && idx == 1) {
+            freq = Some(a.value.clone());
+        }
+    }
+    Some((pin_expr, freq))
+}
+
+fn extract_adc_ctor_arg(args: &[CallArg]) -> Option<Expr> {
+    let pin_expr = unwrap_pin_ctor_expr(args.first()?.value.clone());
+    Some(pin_expr)
+}
+
+fn extract_i2c_ctor_args(args: Vec<CallArg>, span: Span) -> (Expr, Expr, Expr, Expr) {
+    let mut bus_e = Expr::new(ExprKind::Literal(Literal::Int(0)), span);
+    let mut sda_e = Expr::new(ExprKind::Literal(Literal::Int(0)), span);
+    let mut scl_e = Expr::new(ExprKind::Literal(Literal::Int(1)), span);
+    let mut freq_e = Expr::new(ExprKind::Literal(Literal::Int(400_000)), span);
+
+    let mut pos_idx = 0usize;
+    for a in args {
+        match a.name.as_deref() {
+            Some("id") => bus_e = a.value,
+            Some("sda") => sda_e = unwrap_pin_ctor_expr(a.value),
+            Some("scl") => scl_e = unwrap_pin_ctor_expr(a.value),
+            Some("freq") => freq_e = a.value,
+            _ => {
+                match pos_idx {
+                    0 => bus_e = a.value,
+                    1 => sda_e = unwrap_pin_ctor_expr(a.value),
+                    2 => scl_e = unwrap_pin_ctor_expr(a.value),
+                    3 => freq_e = a.value,
+                    _ => {}
+                }
+                pos_idx = pos_idx.saturating_add(1);
+            }
+        }
+    }
+    (bus_e, sda_e, scl_e, freq_e)
+}
+
+fn extract_dynamic_irq_args(args: &[CallArg], span: Span) -> (Expr, String) {
+    let mut edge_expr = Expr::new(ExprKind::Literal(Literal::Int(1)), span);
+    let mut handler = String::new();
+    for a in args {
+        match a.name.as_deref() {
+            Some("trigger") => {
+                edge_expr = parse_mpy_irq_trigger_expr(&a.value, span);
+            }
+            Some("handler") => {
+                handler = extract_irq_handler_name(&a.value);
+            }
+            _ => {
+                if let ExprKind::Field { base, field } = &a.value.kind
+                    && matches!(&base.kind, ExprKind::Ident(n) if n == "Pin")
+                    && field.starts_with("IRQ_")
+                {
+                    edge_expr = parse_mpy_irq_trigger_expr(&a.value, span);
+                } else if handler.is_empty() {
+                    let candidate = extract_irq_handler_name(&a.value);
+                    if !candidate.is_empty() {
+                        handler = candidate;
+                    }
+                }
+            }
+        }
+    }
+    (edge_expr, handler)
+}
+
+fn parse_mpy_irq_trigger_expr(expr: &Expr, span: Span) -> Expr {
+    if let ExprKind::Binary {
+        op: BinaryOp::BitOr,
+        ..
+    } = &expr.kind
+    {
+        return Expr::new(ExprKind::Literal(Literal::Int(2)), span);
+    }
+    if let ExprKind::Field { field, .. } = &expr.kind {
+        let code = match field.as_str() {
+            "IRQ_FALLING" => 0_i128,
+            "IRQ_CHANGE" => 2_i128,
+            _ => 1_i128,
+        };
+        return Expr::new(ExprKind::Literal(Literal::Int(code)), span);
+    }
+    expr.clone()
+}
+
+fn extract_irq_handler_name(expr: &Expr) -> String {
+    match &expr.kind {
+        ExprKind::Field { field, .. } => field.clone(),
+        ExprKind::Ident(name) => name.clone(),
+        ExprKind::Literal(Literal::String(s)) => s.clone(),
+        ExprKind::Literal(_)
+        | ExprKind::Index { .. }
+        | ExprKind::Unary { .. }
+        | ExprKind::Binary { .. }
+        | ExprKind::Call { .. }
+        | ExprKind::MethodCall { .. }
+        | ExprKind::Foreign { .. } => String::new(),
+    }
+}
+
+fn simplify_pin_bool_arg(expr: Expr) -> Expr {
+    let sp = expr.span;
+    match expr.kind {
+        ExprKind::Literal(Literal::Int(0)) => {
+            Expr::new(ExprKind::Literal(Literal::Bool(false)), sp)
+        }
+        ExprKind::Literal(Literal::Int(1)) => Expr::new(ExprKind::Literal(Literal::Bool(true)), sp),
+        ExprKind::Call {
+            ref callee,
+            ref args,
+        } if callee == "SEL" && args.len() == 3 => {
+            if let (Some(cond_a), Some(else_a), Some(then_a)) =
+                (args.first(), args.get(1), args.get(2))
+            {
+                if matches!(else_a.value.kind, ExprKind::Literal(Literal::Int(0)))
+                    && matches!(then_a.value.kind, ExprKind::Literal(Literal::Int(1)))
+                {
+                    return cond_a.value.clone();
+                }
+                if matches!(else_a.value.kind, ExprKind::Literal(Literal::Int(1)))
+                    && matches!(then_a.value.kind, ExprKind::Literal(Literal::Int(0)))
+                {
+                    return Expr::new(
+                        ExprKind::Unary {
+                            op: UnaryOp::Not,
+                            operand: Box::new(cond_a.value.clone()),
+                        },
+                        sp,
+                    );
+                }
+            }
+            expr
+        }
+        ExprKind::Literal(_)
+        | ExprKind::Ident(_)
+        | ExprKind::Field { .. }
+        | ExprKind::Index { .. }
+        | ExprKind::Unary { .. }
+        | ExprKind::Binary { .. }
+        | ExprKind::Call { .. }
+        | ExprKind::MethodCall { .. }
+        | ExprKind::Foreign { .. } => expr,
+    }
+}
+
+fn expr_syntactically_float(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Literal(Literal::Float(_)) => true,
+        ExprKind::Call { callee, .. } => matches!(
+            callee.as_str(),
+            "DINT_TO_REAL" | "TO_REAL" | "SIN" | "COS" | "TAN" | "SQRT" | "EXP" | "LN"
+        ),
+        ExprKind::Binary { left, right, .. } => {
+            expr_syntactically_float(left) || expr_syntactically_float(right)
+        }
+        ExprKind::Unary { operand, .. } => expr_syntactically_float(operand),
+        ExprKind::Literal(_)
+        | ExprKind::Ident(_)
+        | ExprKind::Field { .. }
+        | ExprKind::Index { .. }
+        | ExprKind::MethodCall { .. }
+        | ExprKind::Foreign { .. } => false,
+    }
+}
+
+fn promote_expr_to_real(expr: Expr) -> Expr {
+    if expr_syntactically_float(&expr) {
+        return expr;
+    }
+    let sp = expr.span;
+    if let ExprKind::Literal(Literal::Int(n)) = expr.kind {
+        return Expr::new(ExprKind::Literal(Literal::Float(n as f64)), sp);
+    }
+    Expr::new(
+        ExprKind::Call {
+            callee: "TO_REAL".to_owned(),
+            args: vec![CallArg {
+                name: None,
+                span: sp,
+                value: expr,
+            }],
+        },
+        sp,
+    )
+}
+
+fn is_real_type(ty: &TypeRef) -> bool {
+    matches!(
+        ty,
+        TypeRef::Scalar {
+            ty: ScalarType::Real | ScalarType::Lreal
+        }
+    )
+}
+
+fn is_signed_int_type(ty: &TypeRef) -> bool {
+    matches!(
+        ty,
+        TypeRef::Scalar {
+            ty: ScalarType::Sint | ScalarType::Int | ScalarType::Dint | ScalarType::Lint
+        }
+    )
+}
+
+fn is_any_int_type(ty: &TypeRef) -> bool {
+    matches!(
+        ty,
+        TypeRef::Scalar {
+            ty: ScalarType::Sint
+                | ScalarType::Int
+                | ScalarType::Dint
+                | ScalarType::Lint
+                | ScalarType::Usint
+                | ScalarType::Uint
+                | ScalarType::Udint
+                | ScalarType::Ulint
+        }
+    )
+}
+
+fn wrap_dint_to_real(expr: Expr) -> Expr {
+    let sp = expr.span;
+    if let ExprKind::Literal(Literal::Int(n)) = expr.kind {
+        return Expr::new(ExprKind::Literal(Literal::Float(n as f64)), sp);
+    }
+    Expr::new(
+        ExprKind::Call {
+            callee: "DINT_TO_REAL".to_owned(),
+            args: vec![CallArg {
+                name: None,
+                span: sp,
+                value: expr,
+            }],
+        },
+        sp,
+    )
+}
+
+fn wrap_to_udint(expr: Expr) -> Expr {
+    let sp = expr.span;
+    if matches!(expr.kind, ExprKind::Literal(Literal::Int(_))) {
+        return expr;
+    }
+    if let ExprKind::Call { callee, mut args } = expr.kind {
+        if callee == "TO_DINT" && args.len() == 1 {
+            return Expr::new(
+                ExprKind::Call {
+                    callee: "TO_UDINT".to_owned(),
+                    args,
+                },
+                sp,
+            );
+        }
+        return Expr::new(
+            ExprKind::Call {
+                callee: "TO_UDINT".to_owned(),
+                args: vec![CallArg {
+                    name: None,
+                    span: sp,
+                    value: Expr::new(
+                        ExprKind::Call {
+                            callee,
+                            args: std::mem::take(&mut args),
+                        },
+                        sp,
+                    ),
+                }],
+            },
+            sp,
+        );
+    }
+    Expr::new(
+        ExprKind::Call {
+            callee: "TO_UDINT".to_owned(),
+            args: vec![CallArg {
+                name: None,
+                span: sp,
+                value: expr,
+            }],
+        },
+        sp,
+    )
+}
+
+fn coerce_mixed_numeric_stmts(
+    stmts: &mut [Stmt],
+    env: &BTreeMap<String, TypeRef>,
+    default_int: ScalarType,
+) {
+    for stmt in stmts {
+        match &mut stmt.kind {
+            StmtKind::Assign { value, .. } => {
+                coerce_mixed_numeric_expr(value, env, default_int.clone());
+            }
+            StmtKind::Call { callee, args } => {
+                for a in args.iter_mut() {
+                    coerce_mixed_numeric_expr(&mut a.value, env, default_int.clone());
+                }
+                if matches!(callee.as_str(), "DIGITAL_WRITE" | "PULSE_IN_US")
+                    && let Some(val_arg) = args.get_mut(1)
+                {
+                    let vt = infer_expr_type_with_env(&val_arg.value, env, default_int.clone());
+                    if vt != TypeRef::scalar(ScalarType::Bool) {
+                        let sp = val_arg.value.span;
+                        let inner = std::mem::replace(
+                            &mut val_arg.value,
+                            Expr::new(ExprKind::Literal(Literal::Bool(false)), sp),
+                        );
+                        val_arg.value = Expr::new(
+                            ExprKind::Call {
+                                callee: "TO_BOOL".to_owned(),
+                                args: vec![CallArg {
+                                    name: None,
+                                    span: sp,
+                                    value: inner,
+                                }],
+                            },
+                            sp,
+                        );
+                    }
+                }
+            }
+            StmtKind::MethodCall { args, .. } => {
+                for a in args.iter_mut() {
+                    coerce_mixed_numeric_expr(&mut a.value, env, default_int.clone());
+                }
+            }
+            StmtKind::FbInvoke { inputs, .. } => {
+                for (_, v) in inputs.iter_mut() {
+                    coerce_mixed_numeric_expr(v, env, default_int.clone());
+                }
+            }
+            StmtKind::If {
+                condition,
+                then_body,
+                elif_arms,
+                else_body,
+            } => {
+                coerce_mixed_numeric_expr(condition, env, default_int.clone());
+                coerce_mixed_numeric_stmts(then_body, env, default_int.clone());
+                for arm in elif_arms.iter_mut() {
+                    coerce_mixed_numeric_expr(&mut arm.condition, env, default_int.clone());
+                    coerce_mixed_numeric_stmts(&mut arm.body, env, default_int.clone());
+                }
+                coerce_mixed_numeric_stmts(else_body, env, default_int.clone());
+            }
+            StmtKind::While { condition, body } => {
+                coerce_mixed_numeric_expr(condition, env, default_int.clone());
+                coerce_mixed_numeric_stmts(body, env, default_int.clone());
+            }
+            StmtKind::For {
+                from,
+                to,
+                step,
+                body,
+                ..
+            } => {
+                coerce_mixed_numeric_expr(from, env, default_int.clone());
+                coerce_mixed_numeric_expr(to, env, default_int.clone());
+                coerce_mixed_numeric_expr(step, env, default_int.clone());
+                coerce_mixed_numeric_stmts(body, env, default_int.clone());
+            }
+            StmtKind::Switch {
+                scrutinee,
+                cases,
+                default,
+            } => {
+                coerce_mixed_numeric_expr(scrutinee, env, default_int.clone());
+                for c in cases.iter_mut() {
+                    coerce_mixed_numeric_stmts(&mut c.body, env, default_int.clone());
+                }
+                if let Some(d) = default {
+                    coerce_mixed_numeric_stmts(d, env, default_int.clone());
+                }
+            }
+            StmtKind::Return { value: Some(v) } => {
+                coerce_mixed_numeric_expr(v, env, default_int.clone());
+            }
+            StmtKind::Return { value: None }
+            | StmtKind::Wait { .. }
+            | StmtKind::Break
+            | StmtKind::Continue
+            | StmtKind::Foreign { .. } => {}
+        }
+    }
+}
+
+fn coerce_mixed_numeric_expr(
+    expr: &mut Expr,
+    env: &BTreeMap<String, TypeRef>,
+    default_int: ScalarType,
+) {
+    match &mut expr.kind {
+        ExprKind::Unary { operand, .. } => {
+            coerce_mixed_numeric_expr(operand, env, default_int);
+        }
+        ExprKind::Index { base, index } => {
+            coerce_mixed_numeric_expr(base, env, default_int.clone());
+            coerce_mixed_numeric_expr(index, env, default_int);
+        }
+        ExprKind::Field { base, .. } => {
+            coerce_mixed_numeric_expr(base, env, default_int);
+        }
+        ExprKind::MethodCall { receiver, args, .. } => {
+            coerce_mixed_numeric_expr(receiver, env, default_int.clone());
+            for a in args.iter_mut() {
+                coerce_mixed_numeric_expr(&mut a.value, env, default_int.clone());
+            }
+        }
+        ExprKind::Call { callee, args } => {
+            for a in args.iter_mut() {
+                coerce_mixed_numeric_expr(&mut a.value, env, default_int.clone());
+            }
+            if callee == "TO_REAL"
+                && args.len() == 1
+                && let Some(arg0) = args.first()
+            {
+                let inner_ty = infer_expr_type_with_env(&arg0.value, env, default_int.clone());
+                if is_real_type(&inner_ty) {
+                    let unwrapped = arg0.value.clone();
+                    *expr = unwrapped;
+                    return;
+                }
+                if let ExprKind::Literal(Literal::Int(n)) = arg0.value.kind {
+                    *expr = Expr::new(ExprKind::Literal(Literal::Float(n as f64)), expr.span);
+                    return;
+                }
+                *callee = "DINT_TO_REAL".to_owned();
+                return;
+            }
+            if matches!(callee.as_str(), "DIGITAL_WRITE" | "PULSE_IN_US")
+                && let Some(val_arg) = args.get_mut(1)
+            {
+                let vt = infer_expr_type_with_env(&val_arg.value, env, default_int);
+                if vt != TypeRef::scalar(ScalarType::Bool) {
+                    let sp = val_arg.value.span;
+                    let inner = std::mem::replace(
+                        &mut val_arg.value,
+                        Expr::new(ExprKind::Literal(Literal::Bool(false)), sp),
+                    );
+                    val_arg.value = Expr::new(
+                        ExprKind::Call {
+                            callee: "TO_BOOL".to_owned(),
+                            args: vec![CallArg {
+                                name: None,
+                                span: sp,
+                                value: inner,
+                            }],
+                        },
+                        sp,
+                    );
+                }
+            }
+        }
+        ExprKind::Binary { op, left, right } => {
+            coerce_mixed_numeric_expr(left, env, default_int.clone());
+            coerce_mixed_numeric_expr(right, env, default_int.clone());
+            let lt = infer_expr_type_with_env(left, env, default_int.clone());
+            let rt = infer_expr_type_with_env(right, env, default_int);
+            let is_numeric_op = matches!(
+                op,
+                BinaryOp::Add
+                    | BinaryOp::Sub
+                    | BinaryOp::Mul
+                    | BinaryOp::Div
+                    | BinaryOp::Eq
+                    | BinaryOp::Ne
+                    | BinaryOp::Lt
+                    | BinaryOp::Le
+                    | BinaryOp::Gt
+                    | BinaryOp::Ge
+            );
+            if is_numeric_op {
+                if is_real_type(&lt) && is_any_int_type(&rt) {
+                    let dummy = Expr::new(ExprKind::Literal(Literal::Float(0.0)), right.span);
+                    let r_val = std::mem::replace(right.as_mut(), dummy);
+                    **right = wrap_dint_to_real(r_val);
+                } else if is_any_int_type(&lt) && is_real_type(&rt) {
+                    let dummy = Expr::new(ExprKind::Literal(Literal::Float(0.0)), left.span);
+                    let l_val = std::mem::replace(left.as_mut(), dummy);
+                    **left = wrap_dint_to_real(l_val);
+                } else if lt == TypeRef::scalar(ScalarType::Udint) && is_signed_int_type(&rt) {
+                    let dummy = Expr::new(ExprKind::Literal(Literal::Int(0)), right.span);
+                    let r_val = std::mem::replace(right.as_mut(), dummy);
+                    **right = wrap_to_udint(r_val);
+                } else if is_signed_int_type(&lt) && rt == TypeRef::scalar(ScalarType::Udint) {
+                    let dummy = Expr::new(ExprKind::Literal(Literal::Int(0)), left.span);
+                    let l_val = std::mem::replace(left.as_mut(), dummy);
+                    **left = wrap_to_udint(l_val);
+                }
+            }
+        }
+        ExprKind::Literal(_) | ExprKind::Ident(_) | ExprKind::Foreign { .. } => {}
+    }
+}
+
+fn collect_bare_var_assigns(stmts: &[Stmt], out: &mut Vec<(String, Span, Expr)>) {
+    for stmt in stmts {
+        match &stmt.kind {
+            StmtKind::Assign {
+                target: LValue::Var { name, span },
+                value,
+            } => {
+                out.push((name.clone(), *span, value.clone()));
+            }
+            StmtKind::If {
+                then_body,
+                elif_arms,
+                else_body,
+                ..
+            } => {
+                collect_bare_var_assigns(then_body, out);
+                for arm in elif_arms {
+                    collect_bare_var_assigns(&arm.body, out);
+                }
+                collect_bare_var_assigns(else_body, out);
+            }
+            StmtKind::While { body, .. } | StmtKind::For { body, .. } => {
+                collect_bare_var_assigns(body, out);
+            }
+            StmtKind::Switch { cases, default, .. } => {
+                for c in cases {
+                    collect_bare_var_assigns(&c.body, out);
+                }
+                if let Some(d) = default {
+                    collect_bare_var_assigns(d, out);
+                }
+            }
+            StmtKind::Assign { .. }
+            | StmtKind::Call { .. }
+            | StmtKind::MethodCall { .. }
+            | StmtKind::FbInvoke { .. }
+            | StmtKind::Return { .. }
+            | StmtKind::Wait { .. }
+            | StmtKind::Break
+            | StmtKind::Continue
+            | StmtKind::Foreign { .. } => {}
+        }
+    }
+}
+
+fn rewrite_ident_in_stmts(stmts: &mut [Stmt], from: &str, to: &str) {
+    for stmt in stmts {
+        match &mut stmt.kind {
+            StmtKind::Assign { target, value } => {
+                rewrite_ident_in_lvalue(target, from, to);
+                rewrite_ident_in_expr(value, from, to);
+            }
+            StmtKind::Call { args, .. } => {
+                for a in args {
+                    rewrite_ident_in_expr(&mut a.value, from, to);
+                }
+            }
+            StmtKind::MethodCall { receiver, args, .. } => {
+                rewrite_ident_in_lvalue(receiver, from, to);
+                for a in args {
+                    rewrite_ident_in_expr(&mut a.value, from, to);
+                }
+            }
+            StmtKind::FbInvoke { instance, inputs } => {
+                rewrite_ident_in_lvalue(instance, from, to);
+                for (_, v) in inputs {
+                    rewrite_ident_in_expr(v, from, to);
+                }
+            }
+            StmtKind::If {
+                condition,
+                then_body,
+                elif_arms,
+                else_body,
+            } => {
+                rewrite_ident_in_expr(condition, from, to);
+                rewrite_ident_in_stmts(then_body, from, to);
+                for arm in elif_arms {
+                    rewrite_ident_in_expr(&mut arm.condition, from, to);
+                    rewrite_ident_in_stmts(&mut arm.body, from, to);
+                }
+                rewrite_ident_in_stmts(else_body, from, to);
+            }
+            StmtKind::While { condition, body } => {
+                rewrite_ident_in_expr(condition, from, to);
+                rewrite_ident_in_stmts(body, from, to);
+            }
+            StmtKind::For {
+                from: f,
+                to: t,
+                step,
+                body,
+                ..
+            } => {
+                rewrite_ident_in_expr(f, from, to);
+                rewrite_ident_in_expr(t, from, to);
+                rewrite_ident_in_expr(step, from, to);
+                rewrite_ident_in_stmts(body, from, to);
+            }
+            StmtKind::Switch {
+                scrutinee,
+                cases,
+                default,
+            } => {
+                rewrite_ident_in_expr(scrutinee, from, to);
+                for c in cases {
+                    rewrite_ident_in_stmts(&mut c.body, from, to);
+                }
+                if let Some(d) = default {
+                    rewrite_ident_in_stmts(d, from, to);
+                }
+            }
+            StmtKind::Return { value: Some(v) } => rewrite_ident_in_expr(v, from, to),
+            StmtKind::Wait { duration } => rewrite_ident_in_expr(duration, from, to),
+            StmtKind::Return { value: None }
+            | StmtKind::Break
+            | StmtKind::Continue
+            | StmtKind::Foreign { .. } => {}
+        }
+    }
+}
+
+fn rewrite_ident_in_lvalue(lv: &mut LValue, from: &str, to: &str) {
+    match lv {
+        LValue::Var { name, .. } => {
+            if name == from {
+                *name = to.to_owned();
+            }
+        }
+        LValue::Field { base, .. } => rewrite_ident_in_lvalue(base, from, to),
+        LValue::Index { base, index, .. } => {
+            rewrite_ident_in_lvalue(base, from, to);
+            rewrite_ident_in_expr(index, from, to);
+        }
+    }
+}
+
+fn rewrite_ident_in_expr(expr: &mut Expr, from: &str, to: &str) {
+    match &mut expr.kind {
+        ExprKind::Ident(name) => {
+            if name == from {
+                *name = to.to_owned();
+            }
+        }
+        ExprKind::Field { base, .. } => rewrite_ident_in_expr(base, from, to),
+        ExprKind::Index { base, index } => {
+            rewrite_ident_in_expr(base, from, to);
+            rewrite_ident_in_expr(index, from, to);
+        }
+        ExprKind::Unary { operand, .. } => rewrite_ident_in_expr(operand, from, to),
+        ExprKind::Binary { left, right, .. } => {
+            rewrite_ident_in_expr(left, from, to);
+            rewrite_ident_in_expr(right, from, to);
+        }
+        ExprKind::Call { args, .. } => {
+            for a in args {
+                rewrite_ident_in_expr(&mut a.value, from, to);
+            }
+        }
+        ExprKind::MethodCall { receiver, args, .. } => {
+            rewrite_ident_in_expr(receiver, from, to);
+            for a in args {
+                rewrite_ident_in_expr(&mut a.value, from, to);
+            }
+        }
+        ExprKind::Literal(_) | ExprKind::Foreign { .. } => {}
     }
 }

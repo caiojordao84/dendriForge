@@ -527,7 +527,7 @@ impl<'a> StChecker<'a> {
         }
         let empty_locals = BTreeMap::new();
         for d in &all_data {
-            self.validate_data_decl(d, &empty_locals, &program.imports);
+            self.validate_data_decl(d, &empty_locals, &program.imports, None);
         }
 
         // 7. Validate every POU body
@@ -994,6 +994,7 @@ impl<'a> StChecker<'a> {
         d: &DataDecl,
         locals: &BTreeMap<String, SymbolEntry>,
         imports: &[String],
+        current_fb_owner: Option<&str>,
     ) {
         self.check_type_ref(&d.ty, d.span);
         if let Some(init) = &d.initial {
@@ -1005,7 +1006,7 @@ impl<'a> StChecker<'a> {
                 pou_name: &d.name,
                 pou_id: &d.id,
                 imports,
-                current_fb_owner: None,
+                current_fb_owner,
             };
             if let Some(init_ty) = self.infer_expr(init, Some(&d.ty), locals, &sctx)
                 && !self.types_compat(&d.ty, &init_ty)
@@ -1129,7 +1130,7 @@ impl<'a> StChecker<'a> {
             );
         }
         for l in &pou.locals {
-            self.validate_data_decl(l, &locals, imports);
+            self.validate_data_decl(l, &locals, imports, current_fb_owner);
         }
 
         let in_isr = matches!(

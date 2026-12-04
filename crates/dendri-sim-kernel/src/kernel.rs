@@ -784,6 +784,7 @@ impl SimKernel {
             // Detect edge transitions deterministically across all boards and update baselines
             // BEFORE executing handlers so multiple ISRs on one pin share a consistent snapshot.
             let mut triggered: Vec<(usize, usize)> = Vec::new();
+            let mut triggered_dynamic: Vec<(usize, String, InterruptEdge)> = Vec::new();
             for (board_idx, br) in self.boards.iter_mut().enumerate() {
                 let mut pin_transitions: BTreeMap<String, (bool, bool)> = BTreeMap::new();
                 let hw_ints: Vec<(usize, String, InterruptEdge)> = br
@@ -813,12 +814,39 @@ impl SimKernel {
                     }
                 }
 
+                let dyn_irqs: Vec<(String, InterruptEdge)> = br
+                    .vm
+                    .dynamic_method_irqs()
+                    .iter()
+                    .map(|d| (d.pin.clone(), d.edge))
+                    .collect();
+                for (pin, edge) in dyn_irqs {
+                    let (prev, next) = *pin_transitions.entry(pin.clone()).or_insert_with(|| {
+                        let old_val = br.last_hw_int_pin.get(&pin).copied().unwrap_or(false);
+                        let raw = self.backend.read_board_digital_in(&br.board_id, &pin);
+                        let new_val = match raw {
+                            ElectricalDigitalLevel::High => true,
+                            ElectricalDigitalLevel::Low => false,
+                            ElectricalDigitalLevel::Indeterminate => old_val,
+                        };
+                        (old_val, new_val)
+                    });
+                    if edge_matches(edge, prev, next) {
+                        let actual_edge = if !prev && next {
+                            InterruptEdge::Rising
+                        } else {
+                            InterruptEdge::Falling
+                        };
+                        triggered_dynamic.push((board_idx, pin, actual_edge));
+                    }
+                }
+
                 for (pin, (_, new_val)) in pin_transitions {
                     br.last_hw_int_pin.insert(pin, new_val);
                 }
             }
 
-            if triggered.is_empty() && comm_events.is_empty() {
+            if triggered.is_empty() && triggered_dynamic.is_empty() && comm_events.is_empty() {
                 return Ok(());
             }
 
@@ -827,6 +855,19 @@ impl SimKernel {
                 let changed = self.with_board_io(board_idx, |vm, bid, bridge| {
                     vm.sync_to_time_us(time_us);
                     vm.run_interrupt_ob(pou_idx, bridge)
+                        .map_err(|source| KernelError::Vm {
+                            board_id: bid.to_owned(),
+                            source,
+                        })
+                })?;
+                self.sync_board_trace(board_idx);
+                any_output |= changed;
+            }
+            for (board_idx, pin, actual_edge) in triggered_dynamic {
+                let changed = self.with_board_io(board_idx, |vm, bid, bridge| {
+                    vm.sync_to_time_us(time_us);
+                    vm.trigger_dynamic_irq(&pin, actual_edge, bridge)
+                        .map(|_| ())
                         .map_err(|source| KernelError::Vm {
                             board_id: bid.to_owned(),
                             source,

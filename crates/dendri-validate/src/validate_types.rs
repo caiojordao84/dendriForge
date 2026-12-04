@@ -67,7 +67,9 @@ pub(crate) struct BoardTypeEnv<'a> {
     pub user_fbs: BTreeMap<String, BTreeMap<String, TypeRef>>,
     pub user_fb_all_fields: BTreeMap<String, BTreeMap<String, TypeRef>>,
     pub fb_methods: BTreeMap<(String, String), MethodDef>,
+    pub blocking_fb_methods: BTreeSet<(String, String)>,
     pub user_fcs: BTreeMap<String, (Vec<ParamDecl>, TypeRef)>,
+    pub blocking_fcs: BTreeSet<String>,
     pub globals: BTreeMap<String, SymbolEntry>,
 }
 
@@ -1919,6 +1921,51 @@ impl<'a> BoardTypeEnv<'a> {
                     codec_arg.span,
                     format!("unknown codec `{codec_id}` in `{callee}`"),
                 );
+            }
+            // Validate `IRQ_ATTACH(pin, edge, handler_name)`: target method/FC must exist and
+            // must not contain blocking waits (`ERR_UNRESOLVED_ISR` / `ERR_ISR_FORBIDDEN_OP`).
+            if callee == "IRQ_ATTACH"
+                && let Some(handler_arg) = args.get(2)
+                && let ExprKind::Literal(Literal::String(handler_name)) = &handler_arg.value.kind
+            {
+                if let Some(fb_owner) = owner {
+                    let key = (fb_owner.to_owned(), handler_name.clone());
+                    if !self.fb_methods.contains_key(&key) {
+                        self.push_diag(
+                            bag,
+                            ErrorCode::ErrUnresolvedIsr,
+                            handler_arg.span,
+                            format!(
+                                "IRQ handler method `{fb_owner}.{handler_name}` does not exist"
+                            ),
+                        );
+                    } else if self.blocking_fb_methods.contains(&key) {
+                        self.push_diag(
+                            bag,
+                            ErrorCode::ErrIsrForbiddenOp,
+                            handler_arg.span,
+                            format!(
+                                "IRQ handler method `{fb_owner}.{handler_name}` contains a forbidden blocking wait"
+                            ),
+                        );
+                    }
+                } else if !self.user_fcs.contains_key(handler_name) {
+                    self.push_diag(
+                        bag,
+                        ErrorCode::ErrUnresolvedIsr,
+                        handler_arg.span,
+                        format!("IRQ handler function `{handler_name}` does not exist"),
+                    );
+                } else if self.blocking_fcs.contains(handler_name) {
+                    self.push_diag(
+                        bag,
+                        ErrorCode::ErrIsrForbiddenOp,
+                        handler_arg.span,
+                        format!(
+                            "IRQ handler function `{handler_name}` contains a forbidden blocking wait"
+                        ),
+                    );
+                }
             }
             if matches!(sig.return_type, StdTypeRef::Any | StdTypeRef::AnyNum)
                 && let Some(resolved) = unified_any_ty

@@ -1143,19 +1143,119 @@ impl<'a> RustEmitter<'a> {
     ) -> Result<String, Vec<Diagnostic>> {
         match callee {
             "DIGITAL_WRITE" if args.len() == 2 => {
-                let pin = self.format_pin_arg(
-                    &args
-                        .first()
-                        .map(|a| a.value.clone())
-                        .unwrap_or_else(dummy_expr),
-                )?;
+                let pin_expr = args
+                    .first()
+                    .map(|a| a.value.clone())
+                    .unwrap_or_else(dummy_expr);
+                let is_static_hw = matches!(
+                    &pin_expr.kind,
+                    ExprKind::Ident(l) if self.hw_labels.contains(l.as_str())
+                );
+                let pin = self.format_pin_arg(&pin_expr)?;
                 let val = self.format_expr(
                     &args
                         .get(1)
                         .map(|a| a.value.clone())
                         .unwrap_or_else(dummy_expr),
                 )?;
-                Ok(format!("{pin}.write({val})"))
+                if is_static_hw {
+                    Ok(format!("{pin}.write({val})"))
+                } else {
+                    Ok(format!("digital_write({pin}, {val})"))
+                }
+            }
+            "PIN_CONFIG" if args.len() == 3 => {
+                let p = self.format_pin_arg(
+                    &args
+                        .first()
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                let m = self.format_expr(
+                    &args
+                        .get(1)
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                let pull = self.format_expr(
+                    &args
+                        .get(2)
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                Ok(format!("pin_config({p}, {m}, {pull})"))
+            }
+            "PWM_SET_FREQ" if args.len() == 2 => {
+                let p = self.format_pin_arg(
+                    &args
+                        .first()
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                let f = self.format_expr(
+                    &args
+                        .get(1)
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                Ok(format!("pwm_set_freq({p}, {f})"))
+            }
+            "PWM_WRITE_U16" if args.len() == 2 => {
+                let p = self.format_pin_arg(
+                    &args
+                        .first()
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                let d = self.format_expr(
+                    &args
+                        .get(1)
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                Ok(format!("pwm_write_u16({p}, {d})"))
+            }
+            "I2C_WRITE_BYTE" if args.len() == 3 => {
+                let b = self.format_expr(
+                    &args
+                        .first()
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                let addr = self.format_expr(
+                    &args
+                        .get(1)
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                let data = self.format_expr(
+                    &args
+                        .get(2)
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                Ok(format!("i2c_write_byte({b}, {addr}, {data})"))
+            }
+            "IRQ_ATTACH" if args.len() == 3 => {
+                let p = self.format_pin_arg(
+                    &args
+                        .first()
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                let e = self.format_expr(
+                    &args
+                        .get(1)
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                let h = self.format_expr(
+                    &args
+                        .get(2)
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                Ok(format!("irq_attach({p}, {e}, {h})"))
             }
             "PWM_WRITE" if args.len() == 2 => {
                 let pin = self.format_pin_arg(
@@ -1420,13 +1520,98 @@ impl<'a> RustEmitter<'a> {
     ) -> Result<String, Vec<Diagnostic>> {
         match callee {
             "DIGITAL_READ" if args.len() == 1 => {
+                let pin_expr = args
+                    .first()
+                    .map(|a| a.value.clone())
+                    .unwrap_or_else(dummy_expr);
+                let is_static_hw = matches!(
+                    &pin_expr.kind,
+                    ExprKind::Ident(l) if self.hw_labels.contains(l.as_str())
+                );
+                let p = self.format_pin_arg(&pin_expr)?;
+                if is_static_hw {
+                    Ok(format!("{p}.read()"))
+                } else {
+                    Ok(format!("digital_read({p})"))
+                }
+            }
+            "ADC_READ_U16" if args.len() == 1 => {
                 let p = self.format_pin_arg(
                     &args
                         .first()
                         .map(|a| a.value.clone())
                         .unwrap_or_else(dummy_expr),
                 )?;
-                Ok(format!("{p}.read()"))
+                Ok(format!("adc_read_u16({p})"))
+            }
+            "PULSE_IN_US" if args.len() == 3 => {
+                let p = self.format_pin_arg(
+                    &args
+                        .first()
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                let lvl = self.format_expr(
+                    &args
+                        .get(1)
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                let to = self.format_expr(
+                    &args
+                        .get(2)
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                Ok(format!("pulse_in_us({p}, {lvl}, {to})"))
+            }
+            "I2C_INIT" if args.len() == 4 => {
+                let bus = self.format_expr(
+                    &args
+                        .first()
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                let sda = self.format_pin_arg(
+                    &args
+                        .get(1)
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                let scl = self.format_pin_arg(
+                    &args
+                        .get(2)
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                let freq = self.format_expr(
+                    &args
+                        .get(3)
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                Ok(format!("i2c_init({bus}, {sda}, {scl}, {freq})"))
+            }
+            "I2C_WRITE_BYTE" if args.len() == 3 => {
+                let bus = self.format_expr(
+                    &args
+                        .first()
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                let addr = self.format_expr(
+                    &args
+                        .get(1)
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                let data = self.format_expr(
+                    &args
+                        .get(2)
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                Ok(format!("i2c_write_byte({bus}, {addr}, {data})"))
             }
             "ANALOG_TO_CODE" if args.len() == 2 => {
                 let src_expr = &args
@@ -1508,7 +1693,7 @@ impl<'a> RustEmitter<'a> {
                 )?;
                 Ok(format!("({a}).wrapping_sub({b})"))
             }
-            "DINT_TO_REAL" if args.len() == 1 => {
+            "DINT_TO_REAL" | "TO_REAL" if args.len() == 1 => {
                 let v = self.format_expr(
                     &args
                         .first()
@@ -1517,7 +1702,25 @@ impl<'a> RustEmitter<'a> {
                 )?;
                 Ok(format!("({v} as f32)"))
             }
-            "REAL_TO_DINT" | "INT_TO_DINT" | "BOOL_TO_INT" if args.len() == 1 => {
+            "TO_BOOL" if args.len() == 1 => {
+                let v = self.format_expr(
+                    &args
+                        .first()
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                Ok(format!("to_bool({v})"))
+            }
+            "TO_UDINT" if args.len() == 1 => {
+                let v = self.format_expr(
+                    &args
+                        .first()
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                Ok(format!("({v} as u32)"))
+            }
+            "TO_DINT" | "REAL_TO_DINT" | "INT_TO_DINT" | "BOOL_TO_INT" if args.len() == 1 => {
                 let v = self.format_expr(
                     &args
                         .first()

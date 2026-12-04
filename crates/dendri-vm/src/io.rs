@@ -68,6 +68,34 @@ pub trait BoardIoInterface {
     fn display_print(&mut self, target: &str, text: &str) {
         let _ = (target, text);
     }
+
+    /// Configures GPIO pin direction (`0=IN`, `1=OUT`, `2=BIDIR`) and pull (`0=NONE`, `1=UP`, `2=DOWN`).
+    fn configure_pin(&mut self, pin: &str, mode: i32, pull: i32) {
+        let _ = (pin, mode, pull);
+    }
+
+    /// Configures PWM carrier frequency in Hz on a PWM-capable pin (`PWM_SET_FREQ`).
+    fn set_pwm_freq(&mut self, pin: &str, freq_hz: i32) {
+        let _ = (pin, freq_hz);
+    }
+
+    /// Measures pulse width in microseconds on `pin` at logic `level` up to `timeout_us` (`PULSE_IN_US`).
+    /// Returns `-1` / `-2` on timeout (matching MicroPython `time_pulse_us` convention).
+    fn measure_pulse_us(&mut self, pin: &str, level: bool, timeout_us: i32) -> i32 {
+        let _ = (pin, level, timeout_us);
+        0
+    }
+
+    /// Initializes a hardware I2C peripheral bus (`I2C_INIT`).
+    fn i2c_init(&mut self, bus_id: i32, sda: &str, scl: &str, freq_hz: i32) {
+        let _ = (bus_id, sda, scl, freq_hz);
+    }
+
+    /// Writes a single byte to 7-bit I2C slave `addr` on `bus_id` (`I2C_WRITE_BYTE`), returning ACK.
+    fn i2c_write_byte(&mut self, bus_id: i32, addr: u8, data: u8) -> bool {
+        let _ = (bus_id, addr, data);
+        true
+    }
 }
 
 /// Deterministic in-memory [`BoardIoInterface`] for unit tests and standalone VM execution.
@@ -78,6 +106,11 @@ pub struct MemoryBoardIo {
     pub analog_inputs: BTreeMap<String, AnalogReading>,
     pub analog_outputs: BTreeMap<String, i32>,
     pub pwm_outputs: BTreeMap<String, u32>,
+    pub pin_configs: BTreeMap<String, (i32, i32)>,
+    pub pwm_freqs: BTreeMap<String, i32>,
+    pub pulse_inputs: BTreeMap<String, i32>,
+    pub i2c_configs: BTreeMap<i32, (String, String, i32)>,
+    pub i2c_tx_log: Vec<(i32, u8, u8)>,
     pub uart_tx_log: Vec<(String, String)>,
     pub uart_rx_queue: BTreeMap<String, Vec<String>>,
     pub display_log: Vec<(String, String)>,
@@ -103,6 +136,11 @@ impl MemoryBoardIo {
     pub fn set_analog_in(&mut self, pin: impl Into<String>, analog: i32, status: AnalogStatus) {
         self.analog_inputs
             .insert(pin.into(), AnalogReading { analog, status });
+    }
+
+    /// Sets a deterministic pulse-width measurement in microseconds returned by `PULSE_IN_US`.
+    pub fn set_pulse_in_us(&mut self, pin: impl Into<String>, duration_us: i32) {
+        self.pulse_inputs.insert(pin.into(), duration_us);
     }
 }
 
@@ -155,5 +193,32 @@ impl BoardIoInterface for MemoryBoardIo {
 
     fn display_print(&mut self, target: &str, text: &str) {
         self.display_log.push((target.to_owned(), text.to_owned()));
+    }
+
+    fn configure_pin(&mut self, pin: &str, mode: i32, pull: i32) {
+        self.pin_configs.insert(pin.to_owned(), (mode, pull));
+    }
+
+    fn set_pwm_freq(&mut self, pin: &str, freq_hz: i32) {
+        self.pwm_freqs.insert(pin.to_owned(), freq_hz);
+    }
+
+    fn measure_pulse_us(&mut self, pin: &str, _level: bool, timeout_us: i32) -> i32 {
+        let raw = self.pulse_inputs.get(pin).copied().unwrap_or(0);
+        if timeout_us > 0 && raw > timeout_us {
+            -1
+        } else {
+            raw
+        }
+    }
+
+    fn i2c_init(&mut self, bus_id: i32, sda: &str, scl: &str, freq_hz: i32) {
+        self.i2c_configs
+            .insert(bus_id, (sda.to_owned(), scl.to_owned(), freq_hz));
+    }
+
+    fn i2c_write_byte(&mut self, bus_id: i32, addr: u8, data: u8) -> bool {
+        self.i2c_tx_log.push((bus_id, addr, data));
+        true
     }
 }

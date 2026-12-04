@@ -334,6 +334,96 @@ impl Value {
         Ok((out, duty_clamped))
     }
 
+    /// Performs an explicit IEC 61131-3 scalar conversion (`TO_<DST>` / `<SRC>_TO_<DST>`).
+    pub fn cast_to_scalar(self, dst: &ScalarType) -> Result<Self, RuntimeError> {
+        match dst {
+            ScalarType::Bool => {
+                if let Self::Bool(b) = self {
+                    Ok(Self::Bool(b))
+                } else if let Self::Real(f) = self {
+                    Ok(Self::Bool(f != 0.0))
+                } else if let Self::Lreal(f) = self {
+                    Ok(Self::Bool(f != 0.0))
+                } else {
+                    Ok(Self::Bool(self.as_i128()? != 0))
+                }
+            }
+            ScalarType::Real => {
+                if let Self::Real(f) = self {
+                    Ok(Self::Real(f))
+                } else if let Self::Lreal(f) = self {
+                    Ok(Self::Real(f as f32))
+                } else if let Self::Bool(b) = self {
+                    Ok(Self::Real(if b { 1.0 } else { 0.0 }))
+                } else {
+                    Ok(Self::Real(self.as_i128()? as f32))
+                }
+            }
+            ScalarType::Lreal => {
+                if let Self::Real(f) = self {
+                    Ok(Self::Lreal(f64::from(f)))
+                } else if let Self::Lreal(f) = self {
+                    Ok(Self::Lreal(f))
+                } else if let Self::Bool(b) = self {
+                    Ok(Self::Lreal(if b { 1.0 } else { 0.0 }))
+                } else {
+                    Ok(Self::Lreal(self.as_i128()? as f64))
+                }
+            }
+            ScalarType::Sint
+            | ScalarType::Int
+            | ScalarType::Dint
+            | ScalarType::Lint
+            | ScalarType::Usint
+            | ScalarType::Uint
+            | ScalarType::Udint
+            | ScalarType::Ulint
+            | ScalarType::Byte
+            | ScalarType::Word
+            | ScalarType::Dword
+            | ScalarType::Lword => {
+                let n: i128 = if let Self::Bool(b) = self {
+                    i128::from(b)
+                } else if let Self::Real(f) = self {
+                    f as i128
+                } else if let Self::Lreal(f) = self {
+                    f as i128
+                } else {
+                    self.as_i128()?
+                };
+                Ok(match dst {
+                    ScalarType::Sint => Self::Sint(n as i8),
+                    ScalarType::Int => Self::Int(n as i16),
+                    ScalarType::Dint => Self::Dint(n as i32),
+                    ScalarType::Lint => Self::Lint(n as i64),
+                    ScalarType::Usint => Self::Usint(n as u8),
+                    ScalarType::Uint => Self::Uint(n as u16),
+                    ScalarType::Udint => Self::Udint(n as u32),
+                    ScalarType::Ulint => Self::Ulint(n as u64),
+                    ScalarType::Byte => Self::Byte(n as u8),
+                    ScalarType::Word => Self::Word(n as u16),
+                    ScalarType::Dword => Self::Dword(n as u32),
+                    ScalarType::Lword => Self::Lword(n as u64),
+                    ScalarType::Bool
+                    | ScalarType::Real
+                    | ScalarType::Lreal
+                    | ScalarType::Time
+                    | ScalarType::String { .. }
+                    | ScalarType::Analog
+                    | ScalarType::Duty
+                    | ScalarType::Code { .. } => unreachable!(),
+                })
+            }
+            ScalarType::Time
+            | ScalarType::String { .. }
+            | ScalarType::Analog
+            | ScalarType::Duty
+            | ScalarType::Code { .. } => self
+                .coerce_to_type(&TypeRef::scalar(dst.clone()))
+                .map(|(v, _)| v),
+        }
+    }
+
     /// Extracts boolean value or returns [`RuntimeError::TypeError`].
     pub fn as_bool(&self) -> Result<bool, RuntimeError> {
         if let Self::Bool(b) = self {

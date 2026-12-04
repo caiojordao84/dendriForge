@@ -2605,6 +2605,134 @@ void loop() {
     );
 }
 
+#[test]
+fn cpp_phase3_hardware_handle_fbs_hal_and_roundtrip() {
+    let fe = CppFrontend::new();
+    let ctx = BoardContext::raspberry_pi_pico("pico_cpp_hal");
+    let src = r#"#include <Arduino.h>
+
+class HalDevice {
+public:
+  int32_t _pwm = 15;
+  int32_t _led = 12;
+  int32_t _adc = 26;
+  int32_t _btn = 19;
+  int32_t _echo = 14;
+  int32_t _bus = 0;
+  int32_t _hits = 0;
+
+  HalDevice(int32_t pwm_pin, int32_t led_pin) : _pwm(pwm_pin), _led(led_pin) {
+    pinMode(this->_led, OUTPUT);
+    pinMode(this->_btn, INPUT_PULLDOWN);
+    pwmSetFreq(this->_pwm, 50);
+    this->_bus = i2cInit(0, 0, 1, 400000);
+    irqAttach(this->_btn, RISING, "_isr");
+  }
+
+  void set_open(bool opened) {
+    digitalWrite(this->_led, static_cast<bool>(opened));
+    pwmWriteU16(this->_pwm, opened ? 4915 : 1638);
+    i2cWriteByte(this->_bus, 39, opened ? 12 : 8);
+  }
+
+  int32_t read_sensor() {
+    return adcReadU16(this->_adc) + pulseIn(this->_echo, HIGH, 30000);
+  }
+
+  bool read_led() {
+    return digitalRead(this->_led);
+  }
+
+private:
+  void _isr(int32_t pin) {
+    this->_hits = this->_hits + 1;
+  }
+};
+
+HalDevice dev(15, 12);
+int32_t reading = 0;
+bool led_state = false;
+
+void setup() {
+  dev.set_open(true);
+}
+
+void loop() {
+  reading = dev.read_sensor();
+  led_state = dev.read_led();
+}
+"#;
+    let parsed = fe.parse(src, &ctx).expect("parse C++ Phase 3 HAL");
+    assert!(
+        collect_foreign_sites(&parsed.value.program).is_empty(),
+        "C++ Phase 3 HAL must have zero Foreign nodes: {:#?}",
+        collect_foreign_sites(&parsed.value.program)
+    );
+
+    // Must validate cleanly with dendri-validate
+    let proj = Project {
+        meta: ProjectMeta {
+            schema_version: "2.0".to_owned(),
+            asl_version: "0.1.0".to_owned(),
+            requires: vec!["asl-core@1".to_owned(), "asl-oop@1".to_owned()],
+            name: "CppPhase3Hal".to_owned(),
+            author: "Test".to_owned(),
+            description: "C++ Phase 3 HAL conformance".to_owned(),
+        },
+        libraries: vec![],
+        packs: vec![],
+        comments: vec![],
+        boards: vec![Board {
+            id: "pico_cpp_hal".to_owned(),
+            profile: "raspberry-pi-pico".to_owned(),
+            authoring_language: AuthoringLanguage::Cpp,
+            execution: ExecutionKind::Cooperative,
+            scan_period_us: None,
+            layout: BoardLayout::default(),
+            program: parsed.value.program.clone(),
+            comments: parsed.value.comments.clone(),
+            assumptions: parsed.value.assumptions.clone(),
+            presentation: parsed.value.presentation.clone(),
+            span: Span::default(),
+        }],
+        components: vec![],
+        wires: vec![],
+    };
+    let catalog = MemoryProfileCatalog::builtin_reference();
+    let bag = validate_project(&proj, &catalog, &ValidateOptions::default());
+    assert!(
+        !bag.has_errors(),
+        "C++ Phase 3 HAL failed dendri-validate: {:#?}",
+        bag.all()
+    );
+
+    // Emit and re-parse losslessly
+    let emitted = fe
+        .emit(&parsed.value, &ctx)
+        .expect("emit C++ Phase 3 HAL")
+        .value;
+    assert!(emitted.contains("pinMode(this->_led, OUTPUT)"), "{emitted}");
+    assert!(
+        emitted.contains("pinMode(this->_btn, INPUT_PULLDOWN)"),
+        "{emitted}"
+    );
+    assert!(emitted.contains("pwmSetFreq(this->_pwm, 50)"), "{emitted}");
+    assert!(emitted.contains("pwmWriteU16(this->_pwm"), "{emitted}");
+    assert!(emitted.contains("adcReadU16(this->_adc)"), "{emitted}");
+    assert!(
+        emitted.contains("pulseIn(this->_echo, HIGH, 30000)"),
+        "{emitted}"
+    );
+    assert!(emitted.contains("i2cInit(0, 0, 1, 400000)"), "{emitted}");
+    assert!(emitted.contains("i2cWriteByte(this->_bus"), "{emitted}");
+    assert!(
+        emitted.contains("irqAttach(this->_btn, RISING, \"_isr\")"),
+        "{emitted}"
+    );
+    let reparsed = fe.parse(&emitted, &ctx).expect("re-parse C++ Phase 3 HAL");
+    assert!(collect_foreign_sites(&reparsed.value.program).is_empty());
+}
+
 proptest! {
     #[test]
     fn proptest_lossless_asl_roundtrip_16bit_and_32bit(

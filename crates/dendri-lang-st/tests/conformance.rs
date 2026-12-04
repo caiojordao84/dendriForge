@@ -3646,3 +3646,127 @@ END_PROGRAM
     assert_eq!(vm.get_global("angle_out"), Some(&Value::Dint(90)));
     assert_eq!(vm.get_global("total_out"), Some(&Value::Dint(97)));
 }
+
+#[test]
+fn st_phase3_hardware_handle_fbs_hal_and_roundtrip() {
+    use dendri_ast::{AuthoringLanguage, Board, BoardLayout, ExecutionKind, Project, ProjectMeta};
+    use dendri_validate::{MemoryProfileCatalog, ValidateOptions, validate_project};
+
+    let ctx = BoardContext::raspberry_pi_pico("pico_st_hal");
+    let frontend = StFrontend::new();
+    let src = r#"
+USING std.iec.*;
+USING std.mpy.*;
+
+FUNCTION_BLOCK HalDevice
+    VAR
+        _pwm : DINT := 15;
+        _led : DINT := 12;
+        _adc : DINT := 26;
+        _btn : DINT := 19;
+        _echo : DINT := 14;
+        _bus : DINT := 0;
+        _hits : DINT := 0;
+    END_VAR
+
+    METHOD PUBLIC init
+        VAR_INPUT
+            pwm_pin : DINT;
+            led_pin : DINT;
+        END_VAR
+        THIS^._pwm := pwm_pin;
+        THIS^._led := led_pin;
+        PIN_CONFIG(THIS^._led, 1, 0);
+        PIN_CONFIG(THIS^._btn, 0, 2);
+        PWM_SET_FREQ(THIS^._pwm, 50);
+        THIS^._bus := I2C_INIT(0, 0, 1, 400000);
+        IRQ_ATTACH(THIS^._btn, 1, '_isr');
+    END_METHOD
+
+    METHOD PUBLIC set_open
+        VAR_INPUT
+            opened : BOOL;
+        END_VAR
+        DIGITAL_WRITE(THIS^._led, TO_BOOL(opened));
+        PWM_WRITE_U16(THIS^._pwm, SEL(opened, 1638, 4915));
+        I2C_WRITE_BYTE(THIS^._bus, 39, SEL(opened, 8, 12));
+    END_METHOD
+
+    METHOD PUBLIC read_sensor : DINT
+        read_sensor := ADC_READ_U16(THIS^._adc) + PULSE_IN_US(THIS^._echo, TRUE, 30000);
+        RETURN;
+    END_METHOD
+
+    METHOD PUBLIC read_led : BOOL
+        read_led := DIGITAL_READ(THIS^._led);
+        RETURN;
+    END_METHOD
+
+    METHOD PRIVATE _isr
+        VAR_INPUT
+            pin : DINT;
+        END_VAR
+        THIS^._hits := THIS^._hits + 1;
+    END_METHOD
+END_FUNCTION_BLOCK
+
+VAR_GLOBAL
+    dev : HalDevice;
+    reading : DINT := 0;
+    led_state : BOOL := FALSE;
+END_VAR
+
+PROGRAM OB_STARTUP
+    dev.init(15, 12);
+    dev.set_open(TRUE);
+END_PROGRAM
+
+PROGRAM OB_MAIN
+    reading := dev.read_sensor();
+    led_state := dev.read_led();
+END_PROGRAM
+"#;
+
+    let parsed = frontend
+        .parse(src, &ctx)
+        .expect("ST Phase 3 HAL must parse cleanly");
+    let _reparsed = verify_frontend_roundtrip(&frontend, &parsed.value, &ctx)
+        .expect("ST Phase 3 HAL roundtrip must be lossless");
+
+    let board = Board {
+        id: "pico_st_hal".to_owned(),
+        profile: "raspberry-pi-pico".to_owned(),
+        authoring_language: AuthoringLanguage::St,
+        execution: ExecutionKind::Cooperative,
+        scan_period_us: None,
+        layout: BoardLayout::default(),
+        program: parsed.value.program,
+        comments: parsed.value.comments,
+        assumptions: parsed.value.assumptions,
+        presentation: parsed.value.presentation,
+        span: Span::default(),
+    };
+    let project = Project {
+        meta: ProjectMeta {
+            schema_version: "2.0".to_owned(),
+            asl_version: "0.1.0".to_owned(),
+            requires: vec!["asl-core@1".to_owned(), "asl-oop@1".to_owned()],
+            name: "StPhase3Hal".to_owned(),
+            author: "Test".to_owned(),
+            description: "ST Phase 3 HAL conformance".to_owned(),
+        },
+        libraries: Vec::new(),
+        packs: Vec::new(),
+        boards: vec![board],
+        components: Vec::new(),
+        wires: Vec::new(),
+        comments: Vec::new(),
+    };
+    let cat = MemoryProfileCatalog::builtin_reference();
+    let diag_bag = validate_project(&project, &cat, &ValidateOptions::default());
+    assert!(
+        !diag_bag.has_errors(),
+        "expected zero validation errors for ST Phase 3 HAL, got: {:?}",
+        diag_bag.all()
+    );
+}

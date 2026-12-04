@@ -183,6 +183,7 @@ pub(crate) struct CompiledPou {
 #[derive(Debug, Clone)]
 pub(crate) struct CompiledBoard {
     pub board_id: String,
+    pub profile: String,
     pub hardware: BTreeMap<String, HardwareBinding>,
     pub struct_defs: BTreeMap<String, BTreeMap<String, TypeRef>>,
     pub user_fb_fields: BTreeMap<String, BTreeMap<String, TypeRef>>,
@@ -390,6 +391,7 @@ pub(crate) fn compile_board(board: &Board) -> Result<CompiledBoard, RuntimeError
 
     Ok(CompiledBoard {
         board_id: board.id.clone(),
+        profile: board.profile.clone(),
         hardware,
         struct_defs,
         user_fb_fields,

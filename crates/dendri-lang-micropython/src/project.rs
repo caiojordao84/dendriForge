@@ -316,6 +316,11 @@ pub fn parse_multi_file_project(
             .into_iter()
             .filter(|imp| imp != &format!("project.{mod_name}"))
             .collect();
+        for imp in &imports {
+            if imp.starts_with("std.") && !main_out.value.program.imports.contains(imp) {
+                main_out.value.program.imports.push(imp.clone());
+            }
+        }
 
         main_out.value.program.modules.push(ModuleDecl {
             id: mod_id,

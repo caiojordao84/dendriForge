@@ -2646,7 +2646,7 @@ END_NETWORK
         let files = [
             (
                 "driver.py",
-                "from machine import I2C\n\nclass Lcd:\n    def __init__(self, bus):\n        self.bus = bus\n        self.bus.writeto(0x27, bytearray([0]))\n",
+                "from machine import I2C\n\nclass Lcd:\n    def __init__(self, bus):\n        self.bus = bus\n        self.bus.writeto(0x27, bytearray([0]))\n    def stream(self):\n        yield 0\n",
             ),
             (
                 "main.py",

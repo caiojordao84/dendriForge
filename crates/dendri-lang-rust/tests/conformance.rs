@@ -1175,3 +1175,143 @@ pub fn main() {
         "expected `pub const BASE_OFFSET: i32 = 7;`:\n{emitted}"
     );
 }
+
+#[test]
+fn rust_phase3_hardware_handle_fbs_hal_and_roundtrip() {
+    use dendri_frontend_core::collect_foreign_sites;
+    let fe = RustFrontend::new();
+    let ctx = BoardContext::raspberry_pi_pico("pico_rs_hal");
+    let src = r#"use dendri_hal::prelude::*;
+
+pub struct HalDevice {
+    pub _pwm: i32,
+    pub _led: i32,
+    pub _adc: i32,
+    pub _btn: i32,
+    pub _echo: i32,
+    pub _bus: i32,
+    pub _hits: i32,
+}
+
+impl Default for HalDevice {
+    fn default() -> Self {
+        Self {
+            _pwm: 15,
+            _led: 12,
+            _adc: 26,
+            _btn: 19,
+            _echo: 14,
+            _bus: 0,
+            _hits: 0,
+        }
+    }
+}
+
+impl HalDevice {
+    pub fn init(&mut self, pwm_pin: i32, led_pin: i32) {
+        self._pwm = pwm_pin;
+        self._led = led_pin;
+        pin_config(self._led, 1, 0);
+        pin_config(self._btn, 0, 2);
+        pwm_set_freq(self._pwm, 50);
+        self._bus = i2c_init(0, 0, 1, 400000);
+        irq_attach(self._btn, 1, "_isr");
+    }
+
+    pub fn set_open(&mut self, opened: bool) {
+        digital_write(self._led, to_bool(opened));
+        pwm_write_u16(self._pwm, if opened { 4915 } else { 1638 });
+        i2c_write_byte(self._bus, 39, if opened { 12 } else { 8 });
+    }
+
+    pub fn read_sensor(&mut self) -> i32 {
+        return adc_read_u16(self._adc) + pulse_in_us(self._echo, true, 30000);
+    }
+
+    pub fn read_led(&mut self) -> bool {
+        return digital_read(self._led);
+    }
+
+    fn _isr(&mut self, pin: i32) {
+        self._hits = self._hits + 1;
+    }
+}
+
+pub fn main() {
+    let mut dev = HalDevice::new(15, 12);
+    let mut reading: i32 = 0;
+    let mut led_state: bool = false;
+    dev.set_open(true);
+    loop {
+        reading = dev.read_sensor();
+        led_state = dev.read_led();
+    }
+}
+"#;
+
+    let parsed = fe
+        .parse(src, &ctx)
+        .expect("Rust Phase 3 HAL must parse cleanly");
+    assert!(
+        collect_foreign_sites(&parsed.value.program).is_empty(),
+        "expected zero Foreign nodes, got: {:#?}",
+        collect_foreign_sites(&parsed.value.program)
+    );
+
+    let board = Board {
+        id: "pico_rs_hal".to_owned(),
+        profile: "raspberry-pi-pico".to_owned(),
+        authoring_language: AuthoringLanguage::Rust,
+        execution: ExecutionKind::Cooperative,
+        scan_period_us: None,
+        layout: BoardLayout::default(),
+        program: parsed.value.program.clone(),
+        comments: parsed.value.comments.clone(),
+        assumptions: Vec::new(),
+        presentation: parsed.value.presentation.clone(),
+        span: Span::default(),
+    };
+    let project = Project {
+        meta: ProjectMeta {
+            schema_version: "2.0".to_owned(),
+            asl_version: "0.1.0".to_owned(),
+            requires: vec!["asl-core@1".to_owned(), "asl-oop@1".to_owned()],
+            name: "RustPhase3Hal".to_owned(),
+            author: "Test".to_owned(),
+            description: "Rust Phase 3 HAL conformance".to_owned(),
+        },
+        libraries: Vec::new(),
+        packs: Vec::new(),
+        boards: vec![board],
+        components: Vec::new(),
+        wires: Vec::new(),
+        comments: Vec::new(),
+    };
+    let catalog = MemoryProfileCatalog::builtin_reference();
+    let bag = validate_project(&project, &catalog, &ValidateOptions::default());
+    assert!(
+        !bag.has_errors(),
+        "Rust Phase 3 HAL failed dendri-validate: {:#?}",
+        bag.all()
+    );
+
+    let emitted = fe.emit(&parsed.value, &ctx).expect("emit Rust").value;
+    assert!(emitted.contains("pin_config(self._led, 1, 0)"), "{emitted}");
+    assert!(emitted.contains("pwm_set_freq(self._pwm, 50)"), "{emitted}");
+    assert!(emitted.contains("pwm_write_u16(self._pwm"), "{emitted}");
+    assert!(emitted.contains("adc_read_u16(self._adc)"), "{emitted}");
+    assert!(
+        emitted.contains("pulse_in_us(self._echo, true, 30000)"),
+        "{emitted}"
+    );
+    assert!(emitted.contains("i2c_init(0, 0, 1, 400000)"), "{emitted}");
+    assert!(emitted.contains("i2c_write_byte(self._bus"), "{emitted}");
+    assert!(
+        emitted.contains("irq_attach(self._btn, 1, \"_isr\")"),
+        "{emitted}"
+    );
+    assert!(emitted.contains("digital_write(self._led"), "{emitted}");
+    assert!(emitted.contains("digital_read(self._led)"), "{emitted}");
+    let reparsed = fe.parse(&emitted, &ctx).expect("re-parse Rust Phase 3 HAL");
+    assert!(collect_foreign_sites(&reparsed.value.program).is_empty());
+}
