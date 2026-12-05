@@ -58,5 +58,6 @@ pub use pratt::{
 pub use traits::{
     AslModule, BoardContext, BoardProgramBundle, CommentPlacement, FrontendOutput, FrontendResult,
     LanguageCapabilities, LanguageFrontend, LanguageId, Paradigm, ParseLanguageIdError,
-    RenderedComment, StCommentDialect, StDialectCapabilityRow,
+    RenderedComment, SiblingFbSummary, SiblingModuleSummary, StCommentDialect,
+    StDialectCapabilityRow,
 };

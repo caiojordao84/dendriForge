@@ -164,6 +164,9 @@ impl<'a> StChecker<'a> {
                 );
             }
         }
+        for sib in &self.ctx.sibling_modules {
+            module_names.insert(sib.name.to_ascii_uppercase());
+        }
         for imp in &program.imports {
             self.check_import_path(imp, Span::default(), &module_names);
         }
@@ -506,6 +509,109 @@ impl<'a> StChecker<'a> {
                             format!("duplicate POU declaration `{}`", pou.name),
                         );
                     }
+                }
+            }
+        }
+
+        // 5a. Absorb read-only sibling module signatures (when parsing a single module/root file
+        //     via SyncEngine with `ctx.sibling_modules`), giving local declarations precedence.
+        for sib in &self.ctx.sibling_modules {
+            for (sname, fields) in &sib.structs {
+                let skey = sname.to_ascii_uppercase();
+                self.structs.entry(skey).or_insert_with(|| {
+                    fields
+                        .iter()
+                        .map(|(fname, fty)| (fname.to_ascii_uppercase(), fty.clone()))
+                        .collect()
+                });
+            }
+            for (ename, backing, variants) in &sib.enums {
+                let ekey = ename.to_ascii_uppercase();
+                self.enums
+                    .entry(ekey.clone())
+                    .or_insert_with(|| backing.clone());
+                let vset = self.enum_variants.entry(ekey).or_default();
+                for (vname, _) in variants {
+                    let vkey = vname.to_ascii_uppercase();
+                    vset.insert(vkey.clone());
+                    self.globals.entry(vkey).or_insert(SymbolEntry::EnumConst {
+                        enum_name: ename.clone(),
+                    });
+                }
+            }
+            for (iname, extends, methods) in &sib.interfaces {
+                let ikey = iname.to_ascii_uppercase();
+                self.interfaces
+                    .entry(ikey)
+                    .or_insert_with(|| StInterfaceDef {
+                        extends: extends.iter().map(|e| e.to_ascii_uppercase()).collect(),
+                        methods: methods
+                            .iter()
+                            .map(|sig| (sig.name.to_ascii_uppercase(), sig.clone()))
+                            .collect(),
+                        span: Span::default(),
+                    });
+            }
+            for (fb_name, base_fb) in &sib.fb_extends {
+                let fb_key = fb_name.to_ascii_uppercase();
+                let base_key = base_fb.to_ascii_uppercase();
+                if !pending_extends.iter().any(|(f, _, _)| f == &fb_key) {
+                    pending_extends.push((fb_key, base_key, Span::default()));
+                }
+            }
+            for (fb_name, ifaces) in &sib.fb_implements {
+                let fb_key = fb_name.to_ascii_uppercase();
+                if !pending_implements.iter().any(|(f, _, _)| f == &fb_key) {
+                    pending_implements.push((
+                        fb_key,
+                        ifaces.iter().map(|i| i.to_ascii_uppercase()).collect(),
+                        Span::default(),
+                    ));
+                }
+            }
+            for (gname, gty, gscope) in &sib.globals {
+                self.globals
+                    .entry(gname.to_ascii_uppercase())
+                    .or_insert_with(|| SymbolEntry::Data {
+                        ty: gty.clone(),
+                        scope: *gscope,
+                    });
+            }
+            for (fname, fparams, fret) in &sib.functions {
+                self.user_fcs
+                    .entry(fname.to_ascii_uppercase())
+                    .or_insert_with(|| (fparams.clone(), fret.clone()));
+            }
+            for fb in &sib.fbs {
+                let key = fb.name.to_ascii_uppercase();
+                self.fb_canonical_names
+                    .entry(key.clone())
+                    .or_insert_with(|| fb.name.clone());
+                if !self.user_fbs.contains_key(&key) {
+                    let mut fb_fields = BTreeMap::new();
+                    for p in &fb.params {
+                        fb_fields.insert(p.name.to_ascii_uppercase(), p.ty.clone());
+                    }
+                    let mut fb_all_fields = fb_fields.clone();
+                    for (lname, lty, lscope) in &fb.fields {
+                        let lkey = lname.to_ascii_uppercase();
+                        fb_all_fields.insert(lkey.clone(), lty.clone());
+                        if *lscope != StorageScope::Temp && !lname.starts_with('_') {
+                            fb_fields.insert(lkey, lty.clone());
+                        }
+                    }
+                    self.user_fbs.insert(key.clone(), fb_fields);
+                    self.user_fb_all_fields.insert(key.clone(), fb_all_fields);
+                }
+                for (mname, access, mparams, mret) in &fb.methods {
+                    self.fb_methods
+                        .entry((key.clone(), mname.to_ascii_uppercase()))
+                        .or_insert_with(|| StMethodDef {
+                            access: *access,
+                            params: mparams.clone(),
+                            return_type: mret.clone(),
+                            span: Span::default(),
+                        });
                 }
             }
         }
@@ -1935,11 +2041,20 @@ impl<'a> StChecker<'a> {
                     );
                     return None;
                 };
-                if def.access != AccessModifier::Public
-                    && !sctx
+                let access_allowed = match def.access {
+                    AccessModifier::Public => true,
+                    AccessModifier::Protected => sctx.current_fb_owner.is_some_and(|o| {
+                        o.eq_ignore_ascii_case(fb_name)
+                            || self.fb_extends_base(
+                                &o.to_ascii_uppercase(),
+                                &fb_name.to_ascii_uppercase(),
+                            )
+                    }),
+                    AccessModifier::Private => sctx
                         .current_fb_owner
-                        .is_some_and(|o| o.eq_ignore_ascii_case(fb_name))
-                {
+                        .is_some_and(|o| o.eq_ignore_ascii_case(fb_name)),
+                };
+                if !access_allowed {
                     self.push_diag(
                         ErrorCode::ErrTypeMismatch,
                         span,

@@ -28,6 +28,7 @@ use dendri_frontend_core::cursor::LineIndex;
 use dendri_frontend_core::foreign::{ForeignLevel, ForeignSite, foreign_untyped_diagnostic};
 use dendri_frontend_core::{
     BoardContext, BoardProgramBundle, FrontendOutput, FrontendResult, LanguageId,
+    SiblingModuleSummary,
 };
 use dendri_span::{Diagnostic, ErrorCode, Span};
 use dendri_stdlib::{ParamDir, StdCatalog, StdSymbol, StdTypeRef};
@@ -173,6 +174,147 @@ impl ExternalCppDecls {
                     );
                 }
                 PouKind::Ob { .. } => {}
+            }
+        }
+        self.propagate_inherited_fb_members();
+    }
+
+    pub(crate) fn absorb_siblings(&mut self, siblings: &[SiblingModuleSummary]) {
+        for sib in siblings {
+            for (sname, fields) in &sib.structs {
+                let f: BTreeMap<String, TypeRef> = fields
+                    .iter()
+                    .map(|(fnm, fty)| (fnm.clone(), fty.clone()))
+                    .collect();
+                self.structs.entry(sname.clone()).or_insert(f);
+            }
+            for (ename, backing, variants) in &sib.enums {
+                self.enums
+                    .entry(ename.clone())
+                    .or_insert_with(|| backing.clone());
+                for (vname, vval) in variants {
+                    self.enum_variants
+                        .entry(vname.clone())
+                        .or_insert_with(|| (ename.clone(), *vval));
+                    self.enum_variants
+                        .entry(format!("{ename}::{vname}"))
+                        .or_insert_with(|| (ename.clone(), *vval));
+                }
+            }
+            for (iname, extends, methods) in &sib.interfaces {
+                let mut m = BTreeMap::new();
+                for sig in methods {
+                    m.insert(sig.name.clone(), sig.clone());
+                }
+                self.interfaces
+                    .entry(iname.clone())
+                    .or_insert_with(|| CppInterfaceInfo {
+                        extends: extends.clone(),
+                        methods: m,
+                    });
+            }
+            for (fb_name, base_fb) in &sib.fb_extends {
+                self.fb_extends
+                    .entry(fb_name.clone())
+                    .or_insert_with(|| base_fb.clone());
+            }
+            for (fb_name, ifaces) in &sib.fb_implements {
+                let entry = self.fb_implements.entry(fb_name.clone()).or_default();
+                for i in ifaces {
+                    if !entry.contains(i) {
+                        entry.push(i.clone());
+                    }
+                }
+            }
+            for (gname, gty, gscope) in &sib.globals {
+                self.globals
+                    .entry(gname.clone())
+                    .or_insert_with(|| (gty.clone(), *gscope));
+            }
+            for (fname, fparams, fret) in &sib.functions {
+                self.user_fcs
+                    .entry(fname.clone())
+                    .or_insert_with(|| (fparams.clone(), fret.clone()));
+            }
+            for fb in &sib.fbs {
+                let mut pub_fields = BTreeMap::new();
+                for p in &fb.params {
+                    pub_fields.insert(p.name.clone(), p.ty.clone());
+                }
+                let mut all_fields = pub_fields.clone();
+                for (lname, lty, lscope) in &fb.fields {
+                    all_fields.insert(lname.clone(), lty.clone());
+                    if *lscope != StorageScope::Temp && !lname.starts_with('_') {
+                        pub_fields.insert(lname.clone(), lty.clone());
+                    }
+                }
+                self.user_fbs.entry(fb.name.clone()).or_insert(pub_fields);
+                self.user_fb_all_fields
+                    .entry(fb.name.clone())
+                    .or_insert(all_fields);
+                for (mname, access, mparams, mret) in &fb.methods {
+                    self.fb_methods
+                        .entry((fb.name.clone(), mname.clone()))
+                        .or_insert_with(|| CppMethodInfo {
+                            access: *access,
+                            params: mparams.clone(),
+                            return_type: mret.clone(),
+                        });
+                }
+            }
+        }
+        self.propagate_inherited_fb_members();
+    }
+
+    fn propagate_inherited_fb_members(&mut self) {
+        let derived: Vec<String> = self.fb_extends.keys().cloned().collect();
+        for fb_name in &derived {
+            let mut visited = BTreeSet::new();
+            visited.insert(fb_name.clone());
+            let mut cur = fb_name.as_str();
+            while let Some(base) = self.fb_extends.get(cur).cloned() {
+                if !visited.insert(base.clone()) {
+                    break;
+                }
+                if let Some(base_pub) = self.user_fbs.get(&base).cloned() {
+                    let entry = self.user_fbs.entry(fb_name.clone()).or_default();
+                    for (k, v) in base_pub {
+                        entry.entry(k).or_insert(v);
+                    }
+                }
+                if let Some(base_all) = self.user_fb_all_fields.get(&base).cloned() {
+                    let entry = self.user_fb_all_fields.entry(fb_name.clone()).or_default();
+                    for (k, v) in base_all {
+                        entry.entry(k).or_insert(v);
+                    }
+                }
+                let base_methods: Vec<(String, CppMethodInfo)> = self
+                    .fb_methods
+                    .iter()
+                    .filter(|((owner, _), _)| owner == &base)
+                    .map(|((_, m), info)| (m.clone(), info.clone()))
+                    .collect();
+                for (m, info) in base_methods {
+                    self.fb_methods.entry((fb_name.clone(), m)).or_insert(info);
+                }
+                let base_consts: Vec<(String, (Expr, TypeRef))> = self
+                    .fb_const_inits
+                    .iter()
+                    .filter(|((owner, _), _)| owner == &base)
+                    .map(|((_, cname), init)| (cname.clone(), init.clone()))
+                    .collect();
+                for (cname, init) in base_consts {
+                    self.fb_const_inits
+                        .entry((fb_name.clone(), cname))
+                        .or_insert(init);
+                }
+                cur = self
+                    .fb_extends
+                    .get_key_value(&base)
+                    .map_or("", |(k, _)| k.as_str());
+                if cur.is_empty() {
+                    break;
+                }
             }
         }
     }
@@ -5321,6 +5463,132 @@ impl<'a> Lowerer<'a> {
                     });
                 }
                 return ("IRQ_ATTACH".to_owned(), asl_args, Some(TypeRef::Void));
+            }
+            "strLen" | "STR_LEN" => {
+                if args.len() != 1 {
+                    self.push_err(
+                        ErrorCode::ErrArityMismatch,
+                        span,
+                        format!("`strLen` expects 1 argument, found {}", args.len()),
+                    );
+                }
+                let str_ty = TypeRef::scalar(ScalarType::String { max_len: 255 });
+                let asl_args = args
+                    .iter()
+                    .map(|a| {
+                        let (v, _) = self.lower_expr(a, Some(&str_ty), scopes);
+                        CallArg {
+                            name: None,
+                            value: v,
+                            span: a.span,
+                        }
+                    })
+                    .collect();
+                return (
+                    "STR_LEN".to_owned(),
+                    asl_args,
+                    Some(TypeRef::scalar(ScalarType::Dint)),
+                );
+            }
+            "strCharAt" | "STR_CHAR_AT" => {
+                if args.len() != 2 {
+                    self.push_err(
+                        ErrorCode::ErrArityMismatch,
+                        span,
+                        format!("`strCharAt` expects 2 arguments, found {}", args.len()),
+                    );
+                }
+                let str_ty = TypeRef::scalar(ScalarType::String { max_len: 255 });
+                let dint_ty = TypeRef::scalar(ScalarType::Dint);
+                let mut asl_args = Vec::with_capacity(args.len());
+                if let Some(a0) = args.first() {
+                    let (v, _) = self.lower_expr(a0, Some(&str_ty), scopes);
+                    asl_args.push(CallArg {
+                        name: None,
+                        value: v,
+                        span: a0.span,
+                    });
+                }
+                if let Some(a1) = args.get(1) {
+                    let (v, _) = self.lower_expr(a1, Some(&dint_ty), scopes);
+                    asl_args.push(CallArg {
+                        name: None,
+                        value: v,
+                        span: a1.span,
+                    });
+                }
+                return ("STR_CHAR_AT".to_owned(), asl_args, Some(str_ty));
+            }
+            "strOrd" | "STR_ORD" => {
+                if args.len() != 1 {
+                    self.push_err(
+                        ErrorCode::ErrArityMismatch,
+                        span,
+                        format!("`strOrd` expects 1 argument, found {}", args.len()),
+                    );
+                }
+                let str_ty = TypeRef::scalar(ScalarType::String { max_len: 255 });
+                let asl_args = args
+                    .iter()
+                    .map(|a| {
+                        let (v, _) = self.lower_expr(a, Some(&str_ty), scopes);
+                        CallArg {
+                            name: None,
+                            value: v,
+                            span: a.span,
+                        }
+                    })
+                    .collect();
+                return (
+                    "STR_ORD".to_owned(),
+                    asl_args,
+                    Some(TypeRef::scalar(ScalarType::Dint)),
+                );
+            }
+            "strConcat" | "STR_CONCAT" => {
+                if args.len() != 2 {
+                    self.push_err(
+                        ErrorCode::ErrArityMismatch,
+                        span,
+                        format!("`strConcat` expects 2 arguments, found {}", args.len()),
+                    );
+                }
+                let str_ty = TypeRef::scalar(ScalarType::String { max_len: 255 });
+                let asl_args = args
+                    .iter()
+                    .map(|a| {
+                        let (v, _) = self.lower_expr(a, Some(&str_ty), scopes);
+                        CallArg {
+                            name: None,
+                            value: v,
+                            span: a.span,
+                        }
+                    })
+                    .collect();
+                return ("STR_CONCAT".to_owned(), asl_args, Some(str_ty));
+            }
+            "intToStrPad" | "INT_TO_STR_PAD" => {
+                if args.len() != 2 {
+                    self.push_err(
+                        ErrorCode::ErrArityMismatch,
+                        span,
+                        format!("`intToStrPad` expects 2 arguments, found {}", args.len()),
+                    );
+                }
+                let dint_ty = TypeRef::scalar(ScalarType::Dint);
+                let str_ty = TypeRef::scalar(ScalarType::String { max_len: 255 });
+                let asl_args = args
+                    .iter()
+                    .map(|a| {
+                        let (v, _) = self.lower_expr(a, Some(&dint_ty), scopes);
+                        CallArg {
+                            name: None,
+                            value: v,
+                            span: a.span,
+                        }
+                    })
+                    .collect();
+                return ("INT_TO_STR_PAD".to_owned(), asl_args, Some(str_ty));
             }
             "analogRead" => {
                 let codec_id =

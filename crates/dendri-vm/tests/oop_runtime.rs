@@ -754,3 +754,262 @@ value = "dev.get_hits()"
     assert_eq!(vm.get_global("irq_hits"), Some(&Value::Dint(1)));
     Ok(())
 }
+
+#[test]
+fn phase4_string_primitives_recursive_subfb_init_and_sync_wait_clock() -> Result<(), String> {
+    let toml = r#"
+[project]
+schema_version = "2.0"
+asl_version = "0.1.0"
+requires = ["asl-core@1", "asl-oop@1"]
+name = "phase4_string_subfb_vm"
+
+[[boards]]
+id = "pico"
+profile = "raspberry-pi-pico"
+authoring_language = "micropython"
+execution = "cooperative"
+[boards.program]
+imports = ["std.iec.*", "std.mpy.*"]
+
+[[boards.program.types]]
+kind = "extends"
+id = "n_ext1"
+fb_name = "I2cLcd"
+base_fb = "LcdApi"
+
+[[boards.program.data]]
+id = "n_disp"
+name = "disp"
+scope = "var"
+ty = { kind = "fb", fb_kind = { name = "user", fb_name = "LcdDisplay" } }
+
+[[boards.program.data]]
+id = "n_fmt"
+name = "formatted"
+scope = "var"
+ty = { kind = "scalar", ty = { name = "string", max_len = 255 } }
+
+[[boards.program.data]]
+id = "n_sum"
+name = "ord_sum"
+scope = "var"
+ty = { kind = "scalar", ty = { name = "dint" } }
+
+[[boards.program.pous]]
+id = "n_fb_api"
+name = "LcdApi"
+kind = { pou_kind = "fb" }
+body_kind = "statements"
+[[boards.program.pous.locals]]
+id = "n_a1"
+name = "LCD_CLR"
+scope = "const"
+ty = { kind = "scalar", ty = { name = "dint" } }
+initial = "1"
+[[boards.program.pous.locals]]
+id = "n_a2"
+name = "backlight"
+scope = "var"
+ty = { kind = "scalar", ty = { name = "bool" } }
+initial = "true"
+
+[[boards.program.pous]]
+id = "n_fb_i2c"
+name = "I2cLcd"
+kind = { pou_kind = "fb" }
+body_kind = "statements"
+[[boards.program.pous.locals]]
+id = "n_i1"
+name = "bus"
+scope = "var"
+ty = { kind = "scalar", ty = { name = "dint" } }
+[[boards.program.pous.locals]]
+id = "n_i2"
+name = "addr"
+scope = "var"
+ty = { kind = "scalar", ty = { name = "dint" } }
+
+[[boards.program.pous]]
+id = "n_m_i2c_init"
+name = "init"
+kind = { pou_kind = "method", owner_fb = "I2cLcd", access = "public", return_type = { kind = "void" } }
+body_kind = "statements"
+[[boards.program.pous.params]]
+name = "bus_id"
+direction = "in"
+ty = { kind = "scalar", ty = { name = "dint" } }
+[[boards.program.pous.params]]
+name = "addr"
+direction = "in"
+ty = { kind = "scalar", ty = { name = "dint" } }
+[[boards.program.pous.body]]
+kind = "assign"
+id = "n_ii1"
+target = "THIS.bus"
+value = "bus_id"
+[[boards.program.pous.body]]
+kind = "assign"
+id = "n_ii2"
+target = "THIS.addr"
+value = "addr"
+[[boards.program.pous.body]]
+kind = "call"
+id = "n_ii3"
+callee = "WAIT_TIME"
+args = [{ value = "20" }]
+[[boards.program.pous.body]]
+kind = "call"
+id = "n_ii4"
+callee = "I2C_WRITE_BYTE"
+args = [{ value = "THIS.bus" }, { value = "THIS.addr" }, { value = "THIS.LCD_CLR BIT_OR (TO_DINT(THIS.backlight) SHL 3)" }]
+
+[[boards.program.pous]]
+id = "n_m_i2c_putstr"
+name = "putstr_sum"
+kind = { pou_kind = "method", owner_fb = "I2cLcd", access = "public", return_type = { kind = "scalar", ty = { name = "dint" } } }
+body_kind = "statements"
+[[boards.program.pous.params]]
+name = "s"
+direction = "in"
+ty = { kind = "scalar", ty = { name = "string", max_len = 255 } }
+[[boards.program.pous.locals]]
+id = "n_pi"
+name = "i"
+scope = "temp"
+ty = { kind = "scalar", ty = { name = "dint" } }
+[[boards.program.pous.locals]]
+id = "n_pt"
+name = "acc"
+scope = "temp"
+ty = { kind = "scalar", ty = { name = "dint" } }
+[[boards.program.pous.locals]]
+id = "n_pc"
+name = "ch"
+scope = "temp"
+ty = { kind = "scalar", ty = { name = "string", max_len = 255 } }
+[[boards.program.pous.body]]
+kind = "call"
+id = "n_pw"
+callee = "WAIT_TIME_US"
+args = [{ value = "15" }]
+[[boards.program.pous.body]]
+kind = "for"
+id = "n_pf1"
+counter = "i"
+from = "0"
+to = "STR_LEN(s)"
+step = "1"
+inclusive = false
+[[boards.program.pous.body.body]]
+kind = "assign"
+id = "n_pf2"
+target = "ch"
+value = "STR_CHAR_AT(s, i)"
+[[boards.program.pous.body.body]]
+kind = "assign"
+id = "n_pf3"
+target = "acc"
+value = "acc + STR_ORD(ch)"
+[[boards.program.pous.body]]
+kind = "return"
+id = "n_pr"
+value = "acc"
+
+[[boards.program.pous]]
+id = "n_fb_disp"
+name = "LcdDisplay"
+kind = { pou_kind = "fb" }
+body_kind = "statements"
+[[boards.program.pous.locals]]
+id = "n_d1"
+name = "_lcd"
+scope = "var"
+ty = { kind = "fb", fb_kind = { name = "user", fb_name = "I2cLcd" } }
+
+[[boards.program.pous]]
+id = "n_m_disp_init"
+name = "init"
+kind = { pou_kind = "method", owner_fb = "LcdDisplay", access = "public", return_type = { kind = "void" } }
+body_kind = "statements"
+[[boards.program.pous.body]]
+kind = "method_call"
+id = "n_di1"
+receiver = "THIS._lcd"
+method = "init"
+args = [{ value = "0" }, { value = "39" }]
+
+[[boards.program.pous]]
+id = "n_m_disp_sum"
+name = "emit_label"
+kind = { pou_kind = "method", owner_fb = "LcdDisplay", access = "public", return_type = { kind = "scalar", ty = { name = "dint" } } }
+body_kind = "statements"
+[[boards.program.pous.params]]
+name = "s"
+direction = "in"
+ty = { kind = "scalar", ty = { name = "string", max_len = 255 } }
+[[boards.program.pous.body]]
+kind = "return"
+id = "n_dr"
+value = "THIS._lcd.putstr_sum(s)"
+
+[[boards.program.pous]]
+id = "n_ob_startup"
+name = "OB_STARTUP"
+kind = { pou_kind = "ob", ob = { type = "startup" } }
+body_kind = "statements"
+[[boards.program.pous.body]]
+kind = "method_call"
+id = "n_st1"
+receiver = "disp"
+method = "init"
+args = []
+
+[[boards.program.pous]]
+id = "n_ob_main"
+name = "OB_MAIN"
+kind = { pou_kind = "ob", ob = { type = "main" } }
+body_kind = "statements"
+[[boards.program.pous.body]]
+kind = "assign"
+id = "n_m1"
+target = "formatted"
+value = "STR_CONCAT(STR_CONCAT(\"Pret: \", INT_TO_STR_PAD(50, 3)), \"cm\")"
+[[boards.program.pous.body]]
+kind = "assign"
+id = "n_m2"
+target = "ord_sum"
+value = "disp.emit_label(formatted)"
+"#;
+
+    let mut vm = load_board(toml, VmConfig::default())?;
+    let mut io = MemoryBoardIo::default();
+    vm.boot(&mut io).map_err(|e| format!("{e:?}"))?;
+    // Boot ran OB_STARTUP to completion including WAIT_TIME(20) AND recursive LcdApi field defaults
+    // (LCD_CLR = 1, backlight = true -> 1 | (1 << 3) = 9)!
+    assert!(
+        vm.time_us() >= 20_000,
+        "boot must advance virtual clock across WAIT_TIME(20), got {}us",
+        vm.time_us()
+    );
+    assert_eq!(io.i2c_tx_log, vec![(0, 39, 9)]);
+
+    let before_main_us = vm.time_us();
+    vm.step_cooperative_until(None, false, 10_000, &mut io)
+        .map_err(|e| format!("{e:?}"))?;
+    assert!(
+        vm.time_us() >= before_main_us + 15,
+        "sync method WAIT_TIME_US(15) must advance virtual clock"
+    );
+    let expected_str = "Pret:  50cm";
+    assert_eq!(
+        vm.get_global("formatted"),
+        Some(&Value::String {
+            text: expected_str.to_owned(),
+            max_len: 255
+        })
+    );
+    let expected_sum: i32 = expected_str.bytes().map(i32::from).sum();
+    assert_eq!(vm.get_global("ord_sum"), Some(&Value::Dint(expected_sum)));
+    Ok(())
+}

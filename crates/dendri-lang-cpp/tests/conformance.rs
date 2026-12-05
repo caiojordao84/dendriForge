@@ -2733,6 +2733,303 @@ void loop() {
     assert!(collect_foreign_sites(&reparsed.value.program).is_empty());
 }
 
+#[test]
+fn cpp_phase4_string_primitives_subfb_composition_and_arrays() {
+    let fe = CppFrontend::new();
+    let ctx = BoardContext::raspberry_pi_pico("pico_cpp_p4");
+    let src = r#"#include <stdint.h>
+
+class LcdApi {
+public:
+    static constexpr int32_t LCD_CLR = 1;
+    bool backlight = true;
+    int32_t last_ord = 0;
+
+protected:
+    virtual void hal_write_data(int32_t data) {
+        this->last_ord = data;
+    }
+
+public:
+    void putchar(const char* ch) {
+        if (ch == "\n") {
+            this->hal_write_data(10);
+        } else {
+            this->hal_write_data(strOrd(ch));
+        }
+    }
+
+    void putstr(const char* text) {
+        int32_t i = 0;
+        char ch[255];
+        for (i = 0; i < strLen(text); i++) {
+            ch = strCharAt(text, i);
+            this->putchar(ch);
+        }
+    }
+
+    void custom_char(int32_t loc, int32_t charmap[8]) {
+        int32_t i = 0;
+        for (i = 0; i < 8; i++) {
+            this->hal_write_data(charmap[i] + loc);
+        }
+    }
+};
+
+class I2cLcd : public LcdApi {
+public:
+    int32_t _bus = 0;
+    int32_t _addr = 39;
+
+    void init(int32_t bus_id, int32_t addr = 39) {
+        this->_bus = bus_id;
+        this->_addr = addr;
+        i2cWriteByte(this->_bus, this->_addr, this->LCD_CLR | ((int32_t)(this->backlight) << 3));
+    }
+};
+
+class LcdDisplay {
+public:
+    I2cLcd _lcd;
+
+    void init(int32_t bus_id) {
+        this->_lcd.init(bus_id);
+    }
+
+    void show_status(int32_t sp) {
+        this->_lcd.putstr(strConcat(strConcat("Pret: ", intToStrPad(sp, 3)), "cm\n"));
+    }
+};
+
+LcdDisplay disp;
+
+void setup() {
+    disp.init(0);
+}
+
+void loop() {
+    disp.show_status(50);
+}
+"#;
+
+    let parsed = fe.parse(src, &ctx).expect("parse C++ Phase 4");
+    assert!(
+        collect_foreign_sites(&parsed.value.program).is_empty(),
+        "expected 0 Foreign nodes, got: {:#?}",
+        collect_foreign_sites(&parsed.value.program)
+    );
+    let proj = Project {
+        meta: ProjectMeta {
+            schema_version: "2.0".to_owned(),
+            asl_version: "0.1.0".to_owned(),
+            requires: vec!["asl-core@1".to_owned(), "asl-oop@1".to_owned()],
+            name: "CppPhase4Strings".to_owned(),
+            author: "Test".to_owned(),
+            description: "C++ Phase 4 string primitives and sub-FB composition".to_owned(),
+        },
+        libraries: vec![],
+        packs: vec![],
+        comments: vec![],
+        boards: vec![Board {
+            id: "pico_cpp_p4".to_owned(),
+            profile: "raspberry-pi-pico".to_owned(),
+            authoring_language: AuthoringLanguage::Cpp,
+            execution: ExecutionKind::Cooperative,
+            scan_period_us: None,
+            layout: BoardLayout::default(),
+            program: parsed.value.program.clone(),
+            comments: parsed.value.comments.clone(),
+            assumptions: parsed.value.assumptions.clone(),
+            presentation: parsed.value.presentation.clone(),
+            span: Span::default(),
+        }],
+        components: vec![],
+        wires: vec![],
+    };
+    let catalog = MemoryProfileCatalog::builtin_reference();
+    let bag = validate_project(&proj, &catalog, &ValidateOptions::default());
+    assert!(
+        !bag.has_errors(),
+        "C++ Phase 4 failed dendri-validate: {:#?}",
+        bag.all()
+    );
+
+    let emitted = fe
+        .emit(&parsed.value, &ctx)
+        .expect("emit C++ Phase 4")
+        .value;
+    assert!(emitted.contains("strLen(text)"), "{emitted}");
+    assert!(emitted.contains("strCharAt(text, i)"), "{emitted}");
+    assert!(emitted.contains("strOrd(ch)"), "{emitted}");
+    assert!(emitted.contains("strConcat("), "{emitted}");
+    assert!(emitted.contains("intToStrPad(sp, 3)"), "{emitted}");
+    assert!(emitted.contains("\"\\n\""), "{emitted}");
+    assert!(emitted.contains("int32_t charmap[8]"), "{emitted}");
+    let reparsed = fe.parse(&emitted, &ctx).expect("re-parse C++ Phase 4");
+    assert!(collect_foreign_sites(&reparsed.value.program).is_empty());
+}
+
+#[test]
+fn cpp_phase5_multifile_toposort_and_cross_module_oop() {
+    let ctx = BoardContext::raspberry_pi_pico("pico_cpp_p5");
+    // Deliberately supply modules in reverse dependency order (`display/lcd_display.h` before
+    // `drivers/pico_i2c_lcd.h` before `drivers/lcd_api.h` and `ui/base.h`) so Kahn's topological
+    // `#include` ordering and cross-module `virtual` / `override` resolution are both exercised.
+    let files: &[(&str, &str)] = &[
+        (
+            "display/lcd_display.h",
+            r#"#include <stdint.h>
+#include "drivers/pico_i2c_lcd.h"
+#include "ui/base.h"
+
+class LcdDisplay : public Display {
+public:
+  I2cLcd _lcd;
+  void init(int32_t bus_id) {
+    this->_lcd.init(bus_id);
+  }
+  void show_message(const char* text) override {
+    this->_lcd.write_cmd(1);
+    this->_lcd.putstr(text);
+  }
+};
+"#,
+        ),
+        (
+            "drivers/pico_i2c_lcd.h",
+            r#"#include <stdint.h>
+#include "drivers/lcd_api.h"
+
+class I2cLcd : public LcdApi {
+public:
+  int32_t _bus = 0;
+  void init(int32_t bus_id) {
+    this->_bus = bus_id;
+    this->write_cmd(this->LCD_CLR);
+  }
+  void write_cmd(int32_t cmd) override {
+    i2cWriteByte(this->_bus, 39, cmd);
+  }
+};
+"#,
+        ),
+        (
+            "drivers/lcd_api.h",
+            r#"#include <stdint.h>
+
+class LcdApi {
+public:
+  static constexpr int32_t LCD_CLR = 1;
+  int32_t last_len = 0;
+  virtual void write_cmd(int32_t cmd) {
+    this->last_len = cmd;
+  }
+  void putstr(const char* text) {
+    this->last_len = strLen(text);
+  }
+};
+"#,
+        ),
+        (
+            "ui/base.h",
+            r#"#include <stdint.h>
+
+struct Display {
+  virtual ~Display() = default;
+  virtual void show_message(const char* text) = 0;
+};
+"#,
+        ),
+        (
+            "main.ino",
+            r#"#include "display/lcd_display.h"
+#include <stdint.h>
+#include <Arduino.h>
+
+LcdDisplay disp;
+
+void setup() {
+  disp.init(0);
+  disp.show_message("OK");
+}
+
+void loop() {
+  delay(100);
+}
+"#,
+        ),
+    ];
+
+    let parsed = dendri_lang_cpp::parse_multi_file_sketch(files, &ctx)
+        .expect("parse multi-file C++ OOP sketch");
+    assert!(
+        collect_foreign_sites(&parsed.value.program).is_empty(),
+        "expected 0 Foreign nodes, got: {:#?}",
+        collect_foreign_sites(&parsed.value.program)
+    );
+    assert_eq!(parsed.value.program.modules.len(), 4);
+
+    let catalog = MemoryProfileCatalog::builtin_reference();
+    let proj = Project {
+        meta: ProjectMeta {
+            schema_version: "2.0".to_owned(),
+            asl_version: "0.1.0".to_owned(),
+            requires: vec!["asl-core@1".to_owned(), "asl-oop@1".to_owned()],
+            name: "CppPhase5MultiFile".to_owned(),
+            author: "Test".to_owned(),
+            description: "C++ Phase 5 multi-file OOP toposort".to_owned(),
+        },
+        libraries: vec![],
+        packs: vec![],
+        comments: vec![],
+        boards: vec![Board {
+            id: "pico_cpp_p5".to_owned(),
+            profile: "raspberry-pi-pico".to_owned(),
+            authoring_language: AuthoringLanguage::Cpp,
+            execution: ExecutionKind::Cooperative,
+            scan_period_us: None,
+            layout: BoardLayout::default(),
+            program: parsed.value.program.clone(),
+            comments: parsed.value.comments.clone(),
+            assumptions: parsed.value.assumptions.clone(),
+            presentation: parsed.value.presentation.clone(),
+            span: Span::default(),
+        }],
+        components: vec![],
+        wires: vec![],
+    };
+    let bag = validate_project(&proj, &catalog, &ValidateOptions::default());
+    assert!(
+        !bag.has_errors(),
+        "multi-file C++ OOP failed dendri-validate: {:#?}",
+        bag.all()
+    );
+
+    // Emit multi-file C++ and verify cross-module `virtual` / `override` + clean roundtrip
+    let emitted = dendri_lang_cpp::emit_multi_file_sketch(&parsed.value, &ctx)
+        .expect("emit multi-file C++ OOP")
+        .value;
+    let lcd_api_h = emitted.get("drivers/lcd_api.h").expect("drivers/lcd_api.h");
+    assert!(
+        lcd_api_h.contains("virtual void write_cmd"),
+        "expected cross-module `virtual` in drivers/lcd_api.h:\n{lcd_api_h}"
+    );
+    let lcd_disp_h = emitted
+        .get("display/lcd_display.h")
+        .expect("display/lcd_display.h");
+    assert!(
+        lcd_disp_h.contains("override"),
+        "expected cross-module `override` in display/lcd_display.h:\n{lcd_disp_h}"
+    );
+    let refs: Vec<(&str, &str)> = emitted
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let reparsed =
+        dendri_lang_cpp::parse_multi_file_sketch(&refs, &ctx).expect("re-parse multi-file C++");
+    assert!(collect_foreign_sites(&reparsed.value.program).is_empty());
+}
+
 proptest! {
     #[test]
     fn proptest_lossless_asl_roundtrip_16bit_and_32bit(

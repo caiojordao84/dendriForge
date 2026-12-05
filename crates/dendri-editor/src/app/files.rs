@@ -1495,8 +1495,17 @@ impl DendriEditorApp {
         let mut py_files: Vec<(String, String)> = Vec::new();
         let mut cpp_files: Vec<(String, String)> = Vec::new();
         let mut rs_files: Vec<(String, String)> = Vec::new();
-        collect_folder_sources(dir, dir, 0, &mut py_files, &mut cpp_files, &mut rs_files)
-            .map_err(|err| self.note_err(err))?;
+        let mut st_files: Vec<(String, String)> = Vec::new();
+        collect_folder_sources(
+            dir,
+            dir,
+            0,
+            &mut py_files,
+            &mut cpp_files,
+            &mut rs_files,
+            &mut st_files,
+        )
+        .map_err(|err| self.note_err(err))?;
 
         let (profile, language, execution, bundle) = if !py_files.is_empty() {
             let refs: Vec<(&str, &str)> = py_files
@@ -1548,16 +1557,56 @@ impl DendriEditorApp {
                 .iter()
                 .map(|(p, c)| (p.as_str(), c.as_str()))
                 .collect();
-            let ctx = BoardContext::arduino_uno_r3("board");
-            let parsed = match dendri_lang_cpp::parse_multi_file_sketch(&refs, &ctx) {
-                Ok(parsed) => parsed,
-                Err(diagnostics) => return Err(self.note_err(render_diagnostics(&diagnostics))),
+            let prefers_pico = cpp_files.iter().any(|(p, c)| {
+                let pl = p.to_ascii_lowercase();
+                pl.contains("pico")
+                    || c.contains("pico_i2c_lcd")
+                    || c.contains("POT_PIN = 26")
+                    || c.contains("GP25")
+            });
+            let candidates = if prefers_pico {
+                [
+                    (
+                        "raspberry-pi-pico",
+                        BoardContext::raspberry_pi_pico("board"),
+                    ),
+                    ("arduino-uno-r3", BoardContext::arduino_uno_r3("board")),
+                    ("esp32-devkitc-v4", BoardContext::esp32_devkitc_v4("board")),
+                ]
+            } else {
+                [
+                    ("arduino-uno-r3", BoardContext::arduino_uno_r3("board")),
+                    (
+                        "raspberry-pi-pico",
+                        BoardContext::raspberry_pi_pico("board"),
+                    ),
+                    ("esp32-devkitc-v4", BoardContext::esp32_devkitc_v4("board")),
+                ]
+            };
+            let mut chosen: Option<(&str, BoardProgramBundle)> = None;
+            let mut first_err: Option<Vec<dendri_span::Diagnostic>> = None;
+            for (prof, ctx) in candidates {
+                match dendri_lang_cpp::parse_multi_file_sketch(&refs, &ctx) {
+                    Ok(parsed) => {
+                        chosen = Some((prof, parsed.value));
+                        break;
+                    }
+                    Err(diags) => {
+                        if first_err.is_none() {
+                            first_err = Some(diags);
+                        }
+                    }
+                }
+            }
+            let Some((profile, bundle)) = chosen else {
+                let msg = render_diagnostics(first_err.as_deref().unwrap_or(&[]));
+                return Err(self.note_err(msg));
             };
             (
-                "arduino-uno-r3",
+                profile,
                 AuthoringLanguage::Cpp,
                 ExecutionKind::Cooperative,
-                parsed.value,
+                bundle,
             )
         } else if !rs_files.is_empty() {
             let refs: Vec<(&str, &str)> = rs_files
@@ -1582,16 +1631,45 @@ impl DendriEditorApp {
                 ExecutionKind::Cooperative,
                 parsed.value,
             )
+        } else if !st_files.is_empty() {
+            let combined = st_files
+                .iter()
+                .map(|(_, content)| content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            let fe = StFrontend::new();
+            let ctx = BoardContext::plc_1200_open_1214("board");
+            let parsed = match fe.parse(&combined, &ctx) {
+                Ok(parsed) => parsed,
+                Err(diagnostics) => return Err(self.note_err(render_diagnostics(&diagnostics))),
+            };
+            (
+                "plc-1200-open-1214",
+                AuthoringLanguage::St,
+                ExecutionKind::PlcScan,
+                parsed.value,
+            )
         } else {
             return Err(self.note_err(format!(
-                "{} contains no supported MicroPython (.py), C++ (.ino/.cpp/.h), or Rust (.rs) files",
+                "{} contains no supported MicroPython (.py), C++ (.ino/.cpp/.h), Rust (.rs), or IEC ST (.st) files",
                 dir.display()
             )));
         };
 
         let mod_count = bundle.program.modules.len();
-        let project =
-            project_from_bundle(&folder_label, profile, language, execution, None, bundle);
+        let scan_period_us = if execution == ExecutionKind::PlcScan {
+            Some(10_000)
+        } else {
+            None
+        };
+        let project = project_from_bundle(
+            &folder_label,
+            profile,
+            language,
+            execution,
+            scan_period_us,
+            bundle,
+        );
         if let Err(err) = dendri_project::save_project_atomic(&dest, &project) {
             return Err(self.note_err(err));
         }
@@ -1699,6 +1777,7 @@ fn collect_folder_sources(
     py_files: &mut Vec<(String, String)>,
     cpp_files: &mut Vec<(String, String)>,
     rs_files: &mut Vec<(String, String)>,
+    st_files: &mut Vec<(String, String)>,
 ) -> Result<(), String> {
     if depth > 16 {
         return Ok(());
@@ -1727,6 +1806,7 @@ fn collect_folder_sources(
                 py_files,
                 cpp_files,
                 rs_files,
+                st_files,
             )?;
         } else if path.is_file() {
             let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
@@ -1747,6 +1827,9 @@ fn collect_folder_sources(
             } else if ext.eq_ignore_ascii_case("rs") {
                 let content = std::fs::read_to_string(&path).map_err(|err| err.to_string())?;
                 rs_files.push((rel, content));
+            } else if ext.eq_ignore_ascii_case("st") {
+                let content = std::fs::read_to_string(&path).map_err(|err| err.to_string())?;
+                st_files.push((rel, content));
             }
         }
     }
@@ -2194,5 +2277,52 @@ void loop() {
         assert!(export_dir.join("config.py").is_file());
         assert!(export_dir.join("control/level_ctrl.py").is_file());
         assert!(export_dir.join("control/__init__.py").is_file());
+
+        // Also export to C++, Rust, and IEC ST and re-import every exported output cleanly!
+        app.files.name = "tank_cpp".to_owned();
+        app.export_language(ExportLang::Cpp)
+            .expect("export modular cpp");
+        let cpp_dir = workspace.path().join("tank_cpp_export");
+        assert!(cpp_dir.join("config.h").is_file());
+        assert!(cpp_dir.join("control/level_ctrl.h").is_file());
+
+        app.files.name = "tank_rust".to_owned();
+        app.export_language(ExportLang::Rust)
+            .expect("export modular rust");
+        let rust_dir = workspace.path().join("tank_rust_export");
+        assert!(rust_dir.join("src/main.rs").is_file());
+        assert!(rust_dir.join("src/config.rs").is_file());
+        assert!(rust_dir.join("src/control/level_ctrl.rs").is_file());
+
+        app.files.name = "tank_st.st".to_owned();
+        app.export_language(ExportLang::St)
+            .expect("export modular st");
+        let st_file = workspace.path().join("tank_st.st");
+        assert!(st_file.is_file());
+
+        // Re-import the exported C++ and Rust folders directly via `import_folder`
+        app.files.name = "reimported_cpp.toml".to_owned();
+        app.import_folder(&cpp_dir).expect("re-import cpp folder");
+        let cpp_board = app
+            .session
+            .project()
+            .expect("reimported cpp project")
+            .boards
+            .first()
+            .expect("cpp board");
+        assert_eq!(cpp_board.authoring_language, AuthoringLanguage::Cpp);
+        assert_eq!(cpp_board.program.modules.len(), 2);
+
+        app.files.name = "reimported_rust.toml".to_owned();
+        app.import_folder(&rust_dir).expect("re-import rust folder");
+        let rust_board = app
+            .session
+            .project()
+            .expect("reimported rust project")
+            .boards
+            .first()
+            .expect("rust board");
+        assert_eq!(rust_board.authoring_language, AuthoringLanguage::Rust);
+        assert_eq!(rust_board.program.modules.len(), 2);
     }
 }

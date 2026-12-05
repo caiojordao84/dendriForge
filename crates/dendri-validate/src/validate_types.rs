@@ -1615,7 +1615,13 @@ impl<'a> BoardTypeEnv<'a> {
                     );
                     return None;
                 };
-                if def.access != AccessModifier::Public && owner != Some(fb_name.as_str()) {
+                let access_allowed = match def.access {
+                    AccessModifier::Public => true,
+                    AccessModifier::Protected => owner
+                        .is_some_and(|o| o == fb_name.as_str() || self.fb_extends_base(o, fb_name)),
+                    AccessModifier::Private => owner == Some(fb_name.as_str()),
+                };
+                if !access_allowed {
                     self.push_diag(
                         bag,
                         ErrorCode::ErrTypeMismatch,

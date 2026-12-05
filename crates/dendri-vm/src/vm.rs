@@ -340,13 +340,27 @@ impl BoardVm {
     }
 
     /// Evaluates default field initializers for a user Function Block along its `EXTENDS` chain
-    /// (base-most first so derived defaults override base defaults).
+    /// (base-most first so derived defaults override base defaults), recursively initializing
+    /// nested user Function Block sub-fields.
     fn eval_user_fb_field_inits(
         &mut self,
         fb_name: &str,
         instance_label: &str,
         io: &mut dyn BoardIoInterface,
     ) -> Result<BTreeMap<String, Value>, RuntimeError> {
+        self.eval_user_fb_field_inits_depth(fb_name, instance_label, io, 0)
+    }
+
+    fn eval_user_fb_field_inits_depth(
+        &mut self,
+        fb_name: &str,
+        instance_label: &str,
+        io: &mut dyn BoardIoInterface,
+        depth: usize,
+    ) -> Result<BTreeMap<String, Value>, RuntimeError> {
+        if depth > 16 {
+            return Ok(BTreeMap::new());
+        }
         let mut chain = Vec::new();
         let mut visited = BTreeSet::new();
         let mut cur = fb_name;
@@ -378,6 +392,33 @@ impl BoardVm {
                             );
                         }
                         evaluated_fields.insert(local.name.clone(), coerced);
+                    } else if let TypeRef::Fb {
+                        fb_kind:
+                            FbKind::User {
+                                fb_name: sub_fb_name,
+                            },
+                    } = &local.ty
+                    {
+                        let mut sub_val = Value::default_for_type(
+                            &local.ty,
+                            &self.compiled.struct_defs,
+                            &self.compiled.user_fb_fields,
+                        );
+                        let sub_label = format!("{instance_label}.{}", local.name);
+                        let sub_fields = self.eval_user_fb_field_inits_depth(
+                            sub_fb_name,
+                            &sub_label,
+                            io,
+                            depth + 1,
+                        )?;
+                        if !sub_fields.is_empty()
+                            && let Value::Fb(FbState::User { fields, .. }) = &mut sub_val
+                        {
+                            for (fname, fval) in sub_fields {
+                                fields.insert(fname, fval);
+                            }
+                        }
+                        evaluated_fields.insert(local.name.clone(), sub_val);
                     }
                 }
             }
@@ -422,10 +463,19 @@ impl BoardVm {
             }
         }
 
-        // 2. Execute `OB_STARTUP` (`OB100`) if present
+        // 2. Execute `OB_STARTUP` (`OB100`) to completion if present, advancing virtual time
+        // across boot-time `WAIT_TIME` / `WAIT_TIME_US` sequences (e.g. LCD power-on init).
         if let Some(startup_idx) = self.compiled.startup_pou {
             self.push_frame(startup_idx, BTreeMap::new(), io)?;
-            let _ = self.run_stack_until_yield_or_done(io)?;
+            loop {
+                match self.run_stack_until_yield_or_done(io)? {
+                    StepOutcome::Completed => break,
+                    StepOutcome::YieldWait { wake_cycles, .. } => {
+                        self.fiber_cycles = self.fiber_cycles.max(wake_cycles);
+                    }
+                    StepOutcome::IoOutputChanged { .. } | StepOutcome::TimeSliceReached { .. } => {}
+                }
+            }
         }
         Ok(())
     }
@@ -2026,8 +2076,10 @@ impl BoardVm {
                     ret_val = evaluated;
                 }
                 self.pop_frame_with_writebacks(io)?;
-            } else {
-                let _ = self.exec_instr(&instr, io)?;
+            } else if let Some(StepOutcome::YieldWait { wake_cycles, .. }) =
+                self.exec_instr(&instr, io)?
+            {
+                self.fiber_cycles = self.fiber_cycles.max(wake_cycles);
             }
         }
         Ok(ret_val)
@@ -2573,6 +2625,157 @@ impl BoardVm {
                 } else {
                     Ok(Value::Duty(a as u32))
                 }
+            }
+            "STR_LEN" => {
+                self.charge_step(self.config.cost.stmt_cycles)?;
+                let s = self
+                    .eval_expr(
+                        &args
+                            .first()
+                            .ok_or_else(|| {
+                                RuntimeError::TypeError("STR_LEN expects 1 arg".to_owned())
+                            })?
+                            .value,
+                        io,
+                        expr_depth,
+                    )?
+                    .as_str()?
+                    .to_owned();
+                Ok(Value::Dint(
+                    i32::try_from(s.chars().count()).unwrap_or(i32::MAX),
+                ))
+            }
+            "STR_CHAR_AT" => {
+                self.charge_step(self.config.cost.stmt_cycles)?;
+                let s = self
+                    .eval_expr(
+                        &args
+                            .first()
+                            .ok_or_else(|| {
+                                RuntimeError::TypeError("STR_CHAR_AT expects 2 args".to_owned())
+                            })?
+                            .value,
+                        io,
+                        expr_depth,
+                    )?
+                    .as_str()?
+                    .to_owned();
+                let idx = self
+                    .eval_expr(
+                        &args
+                            .get(1)
+                            .ok_or_else(|| {
+                                RuntimeError::TypeError("STR_CHAR_AT expects 2 args".to_owned())
+                            })?
+                            .value,
+                        io,
+                        expr_depth,
+                    )?
+                    .as_i128()?;
+                let text = usize::try_from(idx)
+                    .ok()
+                    .and_then(|i| s.chars().nth(i))
+                    .map(|c| c.to_string())
+                    .unwrap_or_default();
+                Ok(Value::String { text, max_len: 255 })
+            }
+            "STR_ORD" => {
+                self.charge_step(self.config.cost.stmt_cycles)?;
+                let s = self
+                    .eval_expr(
+                        &args
+                            .first()
+                            .ok_or_else(|| {
+                                RuntimeError::TypeError("STR_ORD expects 1 arg".to_owned())
+                            })?
+                            .value,
+                        io,
+                        expr_depth,
+                    )?
+                    .as_str()?
+                    .to_owned();
+                let code = s
+                    .chars()
+                    .next()
+                    .map_or(0_i32, |c| i32::try_from(u32::from(c)).unwrap_or(0));
+                Ok(Value::Dint(code))
+            }
+            "STR_CONCAT" => {
+                self.charge_step(self.config.cost.stmt_cycles)?;
+                let a = self
+                    .eval_expr(
+                        &args
+                            .first()
+                            .ok_or_else(|| {
+                                RuntimeError::TypeError("STR_CONCAT expects 2 args".to_owned())
+                            })?
+                            .value,
+                        io,
+                        expr_depth,
+                    )?
+                    .as_str()?
+                    .to_owned();
+                let b = self
+                    .eval_expr(
+                        &args
+                            .get(1)
+                            .ok_or_else(|| {
+                                RuntimeError::TypeError("STR_CONCAT expects 2 args".to_owned())
+                            })?
+                            .value,
+                        io,
+                        expr_depth,
+                    )?
+                    .as_str()?
+                    .to_owned();
+                let mut text = String::with_capacity((a.len() + b.len()).min(255));
+                for ch in a.chars().chain(b.chars()) {
+                    if text.len() + ch.len_utf8() > 255 {
+                        break;
+                    }
+                    text.push(ch);
+                }
+                Ok(Value::String { text, max_len: 255 })
+            }
+            "INT_TO_STR_PAD" => {
+                self.charge_step(self.config.cost.stmt_cycles)?;
+                let val = self
+                    .eval_expr(
+                        &args
+                            .first()
+                            .ok_or_else(|| {
+                                RuntimeError::TypeError("INT_TO_STR_PAD expects 2 args".to_owned())
+                            })?
+                            .value,
+                        io,
+                        expr_depth,
+                    )?
+                    .as_i128()?;
+                let width = self
+                    .eval_expr(
+                        &args
+                            .get(1)
+                            .ok_or_else(|| {
+                                RuntimeError::TypeError("INT_TO_STR_PAD expects 2 args".to_owned())
+                            })?
+                            .value,
+                        io,
+                        expr_depth,
+                    )?
+                    .as_i128()?;
+                let digits = val.to_string();
+                let target_w = usize::try_from(width.max(0)).unwrap_or(0).min(255);
+                let text = if digits.len() < target_w {
+                    let mut out = String::with_capacity(target_w);
+                    for _ in 0..(target_w - digits.len()) {
+                        out.push(' ');
+                    }
+                    out.push_str(&digits);
+                    out
+                } else {
+                    digits.chars().take(255).collect()
+                };
+                Ok(Value::String { text, max_len: 255 })
             }
             other => {
                 let mut eval_args = Vec::with_capacity(args.len());

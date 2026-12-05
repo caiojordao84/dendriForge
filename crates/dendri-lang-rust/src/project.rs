@@ -68,11 +68,86 @@ pub fn parse_multi_file_project(
             non_entry.push((rel.clone(), mod_name, src));
         }
     }
+    let ordered_non_entry = sort_rust_modules_by_uses(&non_entry, &known_modules);
+
+    let mut parsed_modules: Vec<ModuleDecl> = Vec::with_capacity(ordered_non_entry.len());
+    let mut mod_comments: Vec<Comment> = Vec::new();
+    let mut mod_assumptions = Vec::new();
+    let mut mod_origin_files: BTreeMap<NodeId, String> = BTreeMap::new();
+    let mut mod_diags = Vec::new();
+
+    for (idx, (rel_path, mod_name, mod_src)) in ordered_non_entry.iter().enumerate() {
+        let mod_ctx = ctx.with_sibling_modules(&parsed_modules, None);
+        let mut mod_out = crate::parser::parse_rust_with_context(
+            mod_src,
+            &mod_ctx,
+            &external_fbs,
+            &external_ifaces,
+            &known_modules,
+            Some(mod_name.as_str()),
+        )?;
+        mod_diags.extend(mod_out.diagnostics);
+
+        let mod_num = idx.saturating_add(1);
+        let prefix = format!("rsm{mod_num}_");
+        prefix_bundle_ids(&mut mod_out.value, &prefix);
+
+        let mod_id = NodeId::new(format!("rs_mod_{mod_num:04}"));
+        mod_origin_files.insert(mod_id.clone(), rel_path.clone());
+        for p in &mod_out.value.program.pous {
+            mod_origin_files.insert(p.id.clone(), rel_path.clone());
+        }
+        for c in &mut mod_out.value.comments {
+            if matches!(c.anchor, CommentAnchor::Board { .. }) {
+                c.anchor = CommentAnchor::Node { id: mod_id.clone() };
+            }
+        }
+
+        let mut exports = Vec::new();
+        for td in &mod_out.value.program.types {
+            match td {
+                TypeDecl::Struct { name, .. }
+                | TypeDecl::Enum { name, .. }
+                | TypeDecl::Interface { name, .. } => {
+                    if !exports.contains(name) {
+                        exports.push(name.clone());
+                    }
+                }
+                TypeDecl::Extends { .. }
+                | TypeDecl::Implements { .. }
+                | TypeDecl::Foreign { .. } => {}
+            }
+        }
+        for p in &mod_out.value.program.pous {
+            if !matches!(p.kind, dendri_ast::PouKind::Method { .. }) && !exports.contains(&p.name) {
+                exports.push(p.name.clone());
+            }
+        }
+        for d in &mod_out.value.program.data {
+            if !exports.contains(&d.name) {
+                exports.push(d.name.clone());
+            }
+        }
+
+        parsed_modules.push(ModuleDecl {
+            id: mod_id,
+            name: mod_name.clone(),
+            imports: mod_out.value.program.imports,
+            exports,
+            types: mod_out.value.program.types,
+            data: mod_out.value.program.data,
+            pous: mod_out.value.program.pous,
+            span: Span::default(),
+        });
+        mod_comments.extend(mod_out.value.comments);
+        mod_assumptions.extend(mod_out.value.assumptions);
+    }
 
     let entry_src = normalized.get(&entry_path).copied().unwrap_or("");
+    let entry_ctx = ctx.with_sibling_modules(&parsed_modules, None);
     let mut main_out = crate::parser::parse_rust_with_context(
         entry_src,
-        ctx,
+        &entry_ctx,
         &external_fbs,
         &external_ifaces,
         &known_modules,
@@ -85,71 +160,96 @@ pub fn parse_multi_file_project(
             .origin_files
             .insert(p.id.clone(), entry_path.clone());
     }
-
-    for (idx, (rel_path, mod_name, mod_src)) in non_entry.iter().enumerate() {
-        let mut mod_out = crate::parser::parse_rust_with_context(
-            mod_src,
-            ctx,
-            &external_fbs,
-            &external_ifaces,
-            &known_modules,
-            Some(mod_name.as_str()),
-        )?;
-        main_out.diagnostics.extend(mod_out.diagnostics);
-
-        let mod_num = idx.saturating_add(1);
-        let prefix = format!("rsm{mod_num}_");
-        prefix_bundle_ids(&mut mod_out.value, &prefix);
-
-        let mod_id = NodeId::new(format!("rs_mod_{mod_num:04}"));
-        main_out
-            .value
-            .presentation
-            .origin_files
-            .insert(mod_id.clone(), rel_path.clone());
-        for p in &mod_out.value.program.pous {
-            main_out
-                .value
-                .presentation
-                .origin_files
-                .insert(p.id.clone(), rel_path.clone());
-        }
-        for c in &mut mod_out.value.comments {
-            if matches!(c.anchor, CommentAnchor::Board { .. }) {
-                c.anchor = CommentAnchor::Node { id: mod_id.clone() };
-            }
-        }
-
-        let mut exports = Vec::new();
-        for p in &mod_out.value.program.pous {
-            if !matches!(p.kind, dendri_ast::PouKind::Method { .. }) && !exports.contains(&p.name) {
-                exports.push(p.name.clone());
-            }
-        }
-        for d in &mod_out.value.program.data {
-            if !exports.contains(&d.name) {
-                exports.push(d.name.clone());
-            }
-        }
-
-        main_out.value.program.modules.push(ModuleDecl {
-            id: mod_id,
-            name: mod_name.clone(),
-            imports: mod_out.value.program.imports,
-            exports,
-            types: mod_out.value.program.types,
-            data: mod_out.value.program.data,
-            pous: mod_out.value.program.pous,
-            span: Span::default(),
-        });
-        main_out.value.comments.extend(mod_out.value.comments);
-        main_out.value.assumptions.extend(mod_out.value.assumptions);
-    }
+    main_out
+        .value
+        .presentation
+        .origin_files
+        .extend(mod_origin_files);
+    main_out.value.program.modules.extend(parsed_modules);
+    main_out.value.comments.extend(mod_comments);
+    main_out.value.assumptions.extend(mod_assumptions);
+    main_out.diagnostics.extend(mod_diags);
 
     Ok(FrontendOutput::with_diagnostics(
         main_out.value,
         main_out.diagnostics,
     ))
+}
+
+fn sort_rust_modules_by_uses<'a>(
+    modules: &[(String, String, &'a str)],
+    known_modules: &BTreeSet<String>,
+) -> Vec<(String, String, &'a str)> {
+    let mut by_name: BTreeMap<String, (String, &'a str)> = BTreeMap::new();
+    let mut deps_by_mod: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut rev_deps: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (rel, name, src) in modules {
+        by_name.insert(name.clone(), (rel.clone(), *src));
+        deps_by_mod.insert(name.clone(), BTreeSet::new());
+    }
+
+    for (_, name, src) in modules {
+        for line in src.lines() {
+            let trimmed = line.trim_start();
+            let Some(rest) = trimmed.strip_prefix("use crate::") else {
+                continue;
+            };
+            let path_part = rest.split(';').next().unwrap_or("").trim();
+            let segs: Vec<&str> = path_part
+                .split("::")
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "*")
+                .collect();
+            for prefix_len in (1..=segs.len()).rev() {
+                let candidate = segs
+                    .get(..prefix_len)
+                    .map(|sl| sl.join("."))
+                    .unwrap_or_default();
+                if known_modules.contains(&candidate) && candidate != *name {
+                    if let Some(entry) = deps_by_mod.get_mut(name)
+                        && entry.insert(candidate.clone())
+                    {
+                        rev_deps.entry(candidate).or_default().push(name.clone());
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut in_deg: BTreeMap<String, usize> = deps_by_mod
+        .iter()
+        .map(|(k, ds)| (k.clone(), ds.len()))
+        .collect();
+    let mut ready: BTreeSet<String> = in_deg
+        .iter()
+        .filter(|(_, d)| **d == 0)
+        .map(|(k, _)| k.clone())
+        .collect();
+    let mut ordered = Vec::with_capacity(modules.len());
+    while let Some(next) = ready.pop_first() {
+        if let Some((rel, src)) = by_name.get(&next) {
+            ordered.push((rel.clone(), next.clone(), *src));
+        }
+        if let Some(dependents) = rev_deps.get(&next) {
+            for dep_mod in dependents {
+                if let Some(deg) = in_deg.get_mut(dep_mod) {
+                    *deg = deg.saturating_sub(1);
+                    if *deg == 0 {
+                        ready.insert(dep_mod.clone());
+                    }
+                }
+            }
+        }
+    }
+    if ordered.len() < modules.len() {
+        for (rel, name, src) in modules {
+            if !ordered.iter().any(|(_, n, _)| n == name) {
+                ordered.push((rel.clone(), name.clone(), *src));
+            }
+        }
+    }
+    ordered
 }
 
 /// Emits a modular [`BoardProgramBundle`] back into a map of relative `.rs` file paths.
@@ -178,6 +278,7 @@ pub fn emit_multi_file_project(
         })
         .cloned()
         .collect();
+    let root_ctx = ctx.with_sibling_modules(&bundle.program.modules, None);
     let root_bundle = BoardProgramBundle {
         program: BoardProgram {
             imports: bundle.program.imports.clone(),
@@ -191,7 +292,7 @@ pub fn emit_multi_file_project(
         assumptions: bundle.assumptions.clone(),
         presentation: bundle.presentation.clone(),
     };
-    let root_out = fe.emit(&root_bundle, ctx)?;
+    let root_out = fe.emit(&root_bundle, &root_ctx)?;
     diagnostics.extend(root_out.diagnostics);
     files.insert("src/main.rs".to_owned(), root_out.value);
 
@@ -218,6 +319,7 @@ pub fn emit_multi_file_project(
                 c
             })
             .collect();
+        let mod_ctx = ctx.with_sibling_modules(&bundle.program.modules, Some(&m.name));
         let mod_bundle = BoardProgramBundle {
             program: BoardProgram {
                 imports: m.imports.clone(),
@@ -234,7 +336,7 @@ pub fn emit_multi_file_project(
                 ..BoardPresentation::default()
             },
         };
-        let mod_out = fe.emit(&mod_bundle, ctx)?;
+        let mod_out = fe.emit(&mod_bundle, &mod_ctx)?;
         diagnostics.extend(mod_out.diagnostics);
         let rel = bundle
             .presentation

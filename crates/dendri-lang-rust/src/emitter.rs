@@ -60,6 +60,7 @@ struct RustEmitter<'a> {
     fc_params: BTreeMap<String, Vec<ParamDecl>>,
     fb_method_params: BTreeMap<(String, String), Vec<ParamDecl>>,
     fb_const_owners: BTreeMap<(String, String), String>,
+    fb_field_types: BTreeMap<(String, String), String>,
     global_types: BTreeMap<String, TypeRef>,
     /// `Some(fb_name)` when emitting inside an FB `impl`; `None` when emitting inside `impl Program` or top-level FC.
     in_fb_owner: Option<String>,
@@ -125,9 +126,17 @@ impl<'a> RustEmitter<'a> {
                 extends_map.insert(fb_name.clone(), base_fb.clone());
             }
         }
+        for sib in &ctx.sibling_modules {
+            for (fb_name, base_fb) in &sib.fb_extends {
+                extends_map
+                    .entry(fb_name.clone())
+                    .or_insert_with(|| base_fb.clone());
+            }
+        }
         let mut fc_params: BTreeMap<String, Vec<ParamDecl>> = BTreeMap::new();
         let mut fb_method_params: BTreeMap<(String, String), Vec<ParamDecl>> = BTreeMap::new();
         let mut fb_const_owners: BTreeMap<(String, String), String> = BTreeMap::new();
+        let mut fb_field_types: BTreeMap<(String, String), String> = BTreeMap::new();
         for pou in bundle
             .program
             .pous
@@ -148,9 +157,45 @@ impl<'a> RustEmitter<'a> {
                             fb_const_owners
                                 .insert((pou.name.clone(), l.name.clone()), pou.name.clone());
                         }
+                        if let TypeRef::Fb {
+                            fb_kind: FbKind::User { fb_name },
+                        } = &l.ty
+                        {
+                            fb_field_types
+                                .insert((pou.name.clone(), l.name.clone()), fb_name.clone());
+                        }
                     }
                 }
                 PouKind::Ob { .. } => {}
+            }
+        }
+        for sib in &ctx.sibling_modules {
+            for (fname, fparams, _) in &sib.functions {
+                fc_params
+                    .entry(fname.clone())
+                    .or_insert_with(|| fparams.clone());
+            }
+            for fb in &sib.fbs {
+                for (lname, lty, lscope) in &fb.fields {
+                    if *lscope == StorageScope::Const {
+                        fb_const_owners
+                            .entry((fb.name.clone(), lname.clone()))
+                            .or_insert_with(|| fb.name.clone());
+                    }
+                    if let TypeRef::Fb {
+                        fb_kind: FbKind::User { fb_name },
+                    } = lty
+                    {
+                        fb_field_types
+                            .entry((fb.name.clone(), lname.clone()))
+                            .or_insert_with(|| fb_name.clone());
+                    }
+                }
+                for (mname, _, mparams, _) in &fb.methods {
+                    fb_method_params
+                        .entry((fb.name.clone(), mname.clone()))
+                        .or_insert_with(|| mparams.clone());
+                }
             }
         }
         let derived_fbs: Vec<String> = extends_map.keys().cloned().collect();
@@ -180,6 +225,16 @@ impl<'a> RustEmitter<'a> {
                         .entry((fb_name.clone(), cname))
                         .or_insert(def_owner);
                 }
+                let anc_fields: Vec<(String, String)> = fb_field_types
+                    .iter()
+                    .filter(|((owner, _), _)| owner == base)
+                    .map(|((_, fname), sub_fb)| (fname.clone(), sub_fb.clone()))
+                    .collect();
+                for (fname, sub_fb) in anc_fields {
+                    fb_field_types
+                        .entry((fb_name.clone(), fname))
+                        .or_insert(sub_fb);
+                }
                 cur = base.as_str();
             }
         }
@@ -191,6 +246,13 @@ impl<'a> RustEmitter<'a> {
             .chain(bundle.program.modules.iter().flat_map(|m| m.data.iter()))
         {
             global_types.insert(d.name.clone(), d.ty.clone());
+        }
+        for sib in &ctx.sibling_modules {
+            for (gname, gty, _) in &sib.globals {
+                global_types
+                    .entry(gname.clone())
+                    .or_insert_with(|| gty.clone());
+            }
         }
 
         Self {
@@ -208,6 +270,7 @@ impl<'a> RustEmitter<'a> {
             fc_params,
             fb_method_params,
             fb_const_owners,
+            fb_field_types,
             global_types,
             in_fb_owner: None,
             in_program_impl: false,
@@ -324,7 +387,10 @@ impl<'a> RustEmitter<'a> {
                     default_value_for_type(&decl.ty)
                 };
                 let trail = self.format_trailing(&decl.id);
-                out.push_str(&format!("pub const {}: {ty} = {val};{trail}\n", decl.name));
+                out.push_str(&format!(
+                    "pub const {}: {ty} = {val};{trail}\n",
+                    escape_rust_ident(&decl.name)
+                ));
                 emitted_consts = true;
             }
         }
@@ -382,13 +448,19 @@ impl<'a> RustEmitter<'a> {
                 self.emit_leading(&hw.id, "    ", &mut out);
                 let ty = hardware_rust_type(hw.kind);
                 let trail = self.format_trailing(&hw.id);
-                out.push_str(&format!("    pub {}: {ty},{trail}\n", hw.label));
+                out.push_str(&format!(
+                    "    pub {}: {ty},{trail}\n",
+                    escape_rust_ident(&hw.label)
+                ));
             }
             for decl in &non_const_data {
                 self.emit_leading(&decl.id, "    ", &mut out);
                 let ty = format_type_ref(&decl.ty);
                 let trail = self.format_trailing(&decl.id);
-                out.push_str(&format!("    pub {}: {ty},{trail}\n", decl.name));
+                out.push_str(&format!(
+                    "    pub {}: {ty},{trail}\n",
+                    escape_rust_ident(&decl.name)
+                ));
             }
             out.push_str("}\n\n");
 
@@ -397,7 +469,10 @@ impl<'a> RustEmitter<'a> {
             out.push_str("        Self {\n");
             for hw in &prog.hardware {
                 let ctor = format_hardware_ctor(hw);
-                out.push_str(&format!("            {}: {ctor},\n", hw.label));
+                out.push_str(&format!(
+                    "            {}: {ctor},\n",
+                    escape_rust_ident(&hw.label)
+                ));
             }
             for decl in &non_const_data {
                 let val = if let Some(init) = &decl.initial {
@@ -405,7 +480,10 @@ impl<'a> RustEmitter<'a> {
                 } else {
                     default_value_for_type(&decl.ty)
                 };
-                out.push_str(&format!("            {}: {val},\n", decl.name));
+                out.push_str(&format!(
+                    "            {}: {val},\n",
+                    escape_rust_ident(&decl.name)
+                ));
             }
             out.push_str("        }\n");
             out.push_str("    }\n");
@@ -483,7 +561,7 @@ impl<'a> RustEmitter<'a> {
                 for f in fields {
                     out.push_str(&format!(
                         "    pub {}: {},\n",
-                        f.name,
+                        escape_rust_ident(&f.name),
                         format_type_ref(&f.ty)
                     ));
                 }
@@ -577,7 +655,7 @@ impl<'a> RustEmitter<'a> {
             let ltrail = self.format_trailing(&loc.id);
             out.push_str(&format!(
                 "    pub {}: {},{ltrail}\n",
-                loc.name,
+                escape_rust_ident(&loc.name),
                 format_type_ref(&loc.ty)
             ));
         }
@@ -596,7 +674,10 @@ impl<'a> RustEmitter<'a> {
             } else {
                 default_value_for_type(&loc.ty)
             };
-            out.push_str(&format!("            {}: {init_s},\n", loc.name));
+            out.push_str(&format!(
+                "            {}: {init_s},\n",
+                escape_rust_ident(&loc.name)
+            ));
         }
         out.push_str("        }\n");
         out.push_str("    }\n");
@@ -614,15 +695,31 @@ impl<'a> RustEmitter<'a> {
             ));
         }
 
-        // Determine which method names belong to which implemented interface
+        // Determine which method names belong to which implemented interface (local or sibling modules)
         let mut iface_method_names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for td in &self.bundle.program.types {
+        for td in self.bundle.program.types.iter().chain(
+            self.bundle
+                .program
+                .modules
+                .iter()
+                .flat_map(|m| m.types.iter()),
+        ) {
             if let TypeDecl::Interface { name, methods, .. } = td
                 && interfaces.contains(name)
             {
                 let set = iface_method_names.entry(name.clone()).or_default();
                 for ms in methods {
                     set.insert(ms.name.clone());
+                }
+            }
+        }
+        for sib in &self.ctx.sibling_modules {
+            for (iname, _, methods) in &sib.interfaces {
+                if interfaces.contains(iname) {
+                    let set = iface_method_names.entry(iname.clone()).or_default();
+                    for ms in methods {
+                        set.insert(ms.name.clone());
+                    }
                 }
             }
         }
@@ -665,7 +762,7 @@ impl<'a> RustEmitter<'a> {
                 };
                 out.push_str(&format!(
                     "    pub const {}: {} = {val};{ltrail}\n",
-                    loc.name,
+                    escape_rust_ident(&loc.name),
                     format_type_ref(&loc.ty)
                 ));
             }
@@ -890,7 +987,7 @@ impl<'a> RustEmitter<'a> {
         };
         out.push_str(&format!(
             "{indent}{kw} {}: {ty} = {val};{trail}\n",
-            decl.name
+            escape_rust_ident(&decl.name)
         ));
         Ok(())
     }
@@ -1022,7 +1119,8 @@ impl<'a> RustEmitter<'a> {
                     )
                 };
                 let trail = self.format_trailing(&st.id);
-                out.push_str(&format!("{indent}for {counter} in {iter_s} {{{trail}\n"));
+                let cnt = escape_rust_ident(counter);
+                out.push_str(&format!("{indent}for {cnt} in {iter_s} {{{trail}\n"));
                 let child = format!("{indent}    ");
                 self.emit_stmts(body, &child, out)?;
                 out.push_str(&format!("{indent}}}\n"));
@@ -1326,21 +1424,24 @@ impl<'a> RustEmitter<'a> {
         if name == "SUPER" && self.in_fb_owner.is_some() {
             return "self.base".to_owned();
         }
+        let escaped = escape_rust_ident(name);
         if self.in_program_impl
             && self.program_fields.contains(name)
             && !self.active_locals.contains(name)
         {
-            return format!("self.{name}");
+            return format!("self.{escaped}");
         }
-        name.to_owned()
+        escaped
     }
 
     fn format_lvalue(&mut self, lv: &LValue) -> Result<String, Vec<Diagnostic>> {
         match lv {
             LValue::Var { name, .. } => Ok(self.format_var_name(name)),
-            LValue::Field { base, field, .. } => {
-                Ok(format!("{}.{field}", self.format_lvalue(base)?))
-            }
+            LValue::Field { base, field, .. } => Ok(format!(
+                "{}.{}",
+                self.format_lvalue(base)?,
+                escape_rust_ident(field)
+            )),
             LValue::Index { base, index, .. } => Ok(format!(
                 "{}[({} as usize)]",
                 self.format_lvalue(base)?,
@@ -1350,17 +1451,29 @@ impl<'a> RustEmitter<'a> {
     }
 
     fn resolve_lvalue_fb_name(&self, lv: &LValue) -> Option<String> {
-        if let LValue::Var { name, .. } = lv {
-            return self.resolve_ident_fb_name(name);
+        match lv {
+            LValue::Var { name, .. } => self.resolve_ident_fb_name(name),
+            LValue::Field { base, field, .. } => self
+                .resolve_lvalue_fb_name(base)
+                .and_then(|owner| self.fb_field_types.get(&(owner, field.clone())).cloned()),
+            LValue::Index { .. } => None,
         }
-        None
     }
 
     fn resolve_expr_fb_name(&self, expr: &Expr) -> Option<String> {
-        if let ExprKind::Ident(name) = &expr.kind {
-            return self.resolve_ident_fb_name(name);
+        match &expr.kind {
+            ExprKind::Ident(name) => self.resolve_ident_fb_name(name),
+            ExprKind::Field { base, field } => self
+                .resolve_expr_fb_name(base)
+                .and_then(|owner| self.fb_field_types.get(&(owner, field.clone())).cloned()),
+            ExprKind::Literal(_)
+            | ExprKind::Index { .. }
+            | ExprKind::Unary { .. }
+            | ExprKind::Binary { .. }
+            | ExprKind::Call { .. }
+            | ExprKind::MethodCall { .. }
+            | ExprKind::Foreign { .. } => None,
         }
-        None
     }
 
     fn resolve_ident_fb_name(&self, name: &str) -> Option<String> {
@@ -1428,12 +1541,13 @@ impl<'a> RustEmitter<'a> {
                 }
             }
             ExprKind::Field { base, field } => {
+                let ef = escape_rust_ident(field);
                 if let Some(fb_name) = self.resolve_expr_fb_name(base)
                     && let Some(def_owner) = self.fb_const_owners.get(&(fb_name, field.clone()))
                 {
-                    return Ok(format!("{def_owner}::{field}"));
+                    return Ok(format!("{def_owner}::{ef}"));
                 }
-                Ok(format!("{}.{field}", self.format_expr(base)?))
+                Ok(format!("{}.{ef}", self.format_expr(base)?))
             }
             ExprKind::Index { base, index } => Ok(format!(
                 "{}[({} as usize)]",
@@ -1612,6 +1726,69 @@ impl<'a> RustEmitter<'a> {
                         .unwrap_or_else(dummy_expr),
                 )?;
                 Ok(format!("i2c_write_byte({bus}, {addr}, {data})"))
+            }
+            "STR_LEN" if args.len() == 1 => {
+                let s = self.format_expr(
+                    &args
+                        .first()
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                Ok(format!("str_len({s})"))
+            }
+            "STR_CHAR_AT" if args.len() == 2 => {
+                let s = self.format_expr(
+                    &args
+                        .first()
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                let idx = self.format_expr(
+                    &args
+                        .get(1)
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                Ok(format!("str_char_at({s}, {idx})"))
+            }
+            "STR_ORD" if args.len() == 1 => {
+                let s = self.format_expr(
+                    &args
+                        .first()
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                Ok(format!("str_ord({s})"))
+            }
+            "STR_CONCAT" if args.len() == 2 => {
+                let a = self.format_expr(
+                    &args
+                        .first()
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                let b = self.format_expr(
+                    &args
+                        .get(1)
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                Ok(format!("str_concat({a}, {b})"))
+            }
+            "INT_TO_STR_PAD" if args.len() == 2 => {
+                let v = self.format_expr(
+                    &args
+                        .first()
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                let w = self.format_expr(
+                    &args
+                        .get(1)
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                Ok(format!("int_to_str_pad({v}, {w})"))
             }
             "ANALOG_TO_CODE" if args.len() == 2 => {
                 let src_expr = &args
@@ -1849,13 +2026,87 @@ fn format_hardware_ctor(hw: &HardwareBinding) -> String {
     }
 }
 
+/// Escapes reserved Rust keywords and primitive type names deterministically
+/// (`char` -> `char_`, `match` -> `match_`, `type` -> `type_`).
+fn escape_rust_ident(name: &str) -> String {
+    let is_reserved = matches!(
+        name,
+        "as" | "async"
+            | "await"
+            | "box"
+            | "break"
+            | "const"
+            | "continue"
+            | "crate"
+            | "dyn"
+            | "else"
+            | "enum"
+            | "extern"
+            | "false"
+            | "fn"
+            | "for"
+            | "if"
+            | "impl"
+            | "in"
+            | "let"
+            | "loop"
+            | "match"
+            | "mod"
+            | "move"
+            | "mut"
+            | "pub"
+            | "ref"
+            | "return"
+            | "self"
+            | "Self"
+            | "static"
+            | "struct"
+            | "super"
+            | "trait"
+            | "true"
+            | "try"
+            | "type"
+            | "unsafe"
+            | "use"
+            | "where"
+            | "while"
+            | "yield"
+            | "bool"
+            | "char"
+            | "str"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+            | "f32"
+            | "f64"
+    );
+    if is_reserved {
+        format!("{name}_")
+    } else {
+        name.to_owned()
+    }
+}
+
 fn format_param_list(params: &[ParamDecl], include_self: bool) -> String {
     let mut parts = Vec::new();
     if include_self {
         parts.push("&mut self".to_owned());
     }
     for p in params {
-        parts.push(format!("{}: {}", p.name, format_type_ref(&p.ty)));
+        parts.push(format!(
+            "{}: {}",
+            escape_rust_ident(&p.name),
+            format_type_ref(&p.ty)
+        ));
     }
     parts.join(", ")
 }

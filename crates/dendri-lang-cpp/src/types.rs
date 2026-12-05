@@ -179,6 +179,79 @@ pub(crate) fn type_ref_to_cpp_type_name(ty: &TypeRef, ctx: &BoardContext) -> Str
     }
 }
 
+/// Returns `true` iff `word` is a reserved C++ / Arduino keyword or primitive type name that
+/// cannot safely appear as a C++ identifier.
+#[must_use]
+pub(crate) fn is_cpp_reserved_ident(word: &str) -> bool {
+    is_cpp_primitive_type_keyword(word)
+        || matches!(
+            word,
+            "const"
+                | "constexpr"
+                | "static"
+                | "struct"
+                | "class"
+                | "enum"
+                | "return"
+                | "if"
+                | "else"
+                | "for"
+                | "while"
+                | "do"
+                | "switch"
+                | "case"
+                | "default"
+                | "break"
+                | "continue"
+                | "true"
+                | "false"
+                | "new"
+                | "delete"
+                | "this"
+                | "public"
+                | "private"
+                | "protected"
+                | "virtual"
+                | "override"
+                | "auto"
+                | "namespace"
+                | "using"
+                | "template"
+                | "typename"
+                | "try"
+                | "catch"
+                | "throw"
+                | "register"
+                | "volatile"
+                | "extern"
+                | "inline"
+                | "operator"
+                | "sizeof"
+                | "typedef"
+                | "union"
+                | "goto"
+                | "and"
+                | "or"
+                | "not"
+                | "xor"
+                | "bitand"
+                | "bitor"
+                | "compl"
+                | "nullptr"
+                | "String"
+        )
+}
+
+/// Escapes reserved C++ / Arduino keywords deterministically (`char` -> `char_`, `byte` -> `byte_`).
+#[must_use]
+pub(crate) fn escape_cpp_ident(name: &str) -> String {
+    if is_cpp_reserved_ident(name) {
+        format!("{name}_")
+    } else {
+        name.to_owned()
+    }
+}
+
 /// Formats a variable or struct field declaration `<type> <name>[<len>]` cleanly in idiomatic C++.
 #[must_use]
 pub(crate) fn format_cpp_var_declarator(
@@ -187,19 +260,20 @@ pub(crate) fn format_cpp_var_declarator(
     scope: Option<StorageScope>,
     ctx: &BoardContext,
 ) -> String {
+    let ident = escape_cpp_ident(name);
     match ty {
         TypeRef::Scalar {
             ty: ScalarType::String { max_len },
         } => {
             if *max_len == 255 && scope == Some(StorageScope::Const) {
-                format!("const char* {name}")
+                format!("const char* {ident}")
             } else {
                 let prefix = if scope == Some(StorageScope::Const) {
                     "const "
                 } else {
                     ""
                 };
-                format!("{prefix}char {name}[{max_len}]")
+                format!("{prefix}char {ident}[{max_len}]")
             }
         }
         TypeRef::Array { elem, len } => {
@@ -209,7 +283,7 @@ pub(crate) fn format_cpp_var_declarator(
                 ""
             };
             format!(
-                "{prefix}{} {name}[{len}]",
+                "{prefix}{} {ident}[{len}]",
                 type_ref_to_cpp_type_name(elem, ctx)
             )
         }
@@ -219,7 +293,7 @@ pub(crate) fn format_cpp_var_declarator(
             } else {
                 ""
             };
-            format!("{prefix}{} {name}", type_ref_to_cpp_type_name(ty, ctx))
+            format!("{prefix}{} {ident}", type_ref_to_cpp_type_name(ty, ctx))
         }
     }
 }
@@ -229,23 +303,20 @@ pub(crate) fn format_cpp_var_declarator(
 #[must_use]
 pub(crate) fn format_cpp_param(param: &ParamDecl, ctx: &BoardContext) -> String {
     let by_ref = matches!(param.direction, ParamDirection::InOut | ParamDirection::Out);
+    let pname = escape_cpp_ident(&param.name);
     let mut base = match &param.ty {
         TypeRef::Scalar {
             ty: ScalarType::String { .. },
-        } => format!("const char* {}", param.name),
+        } => format!("const char* {pname}"),
         TypeRef::Array { elem, len } => {
-            format!(
-                "{} {}[{len}]",
-                type_ref_to_cpp_type_name(elem, ctx),
-                param.name
-            )
+            format!("{} {pname}[{len}]", type_ref_to_cpp_type_name(elem, ctx))
         }
         TypeRef::Void | TypeRef::Scalar { .. } | TypeRef::Named { .. } | TypeRef::Fb { .. } => {
             let ty_str = type_ref_to_cpp_type_name(&param.ty, ctx);
             if by_ref {
-                format!("{ty_str}& {}", param.name)
+                format!("{ty_str}& {pname}")
             } else {
-                format!("{ty_str} {}", param.name)
+                format!("{ty_str} {pname}")
             }
         }
     };
@@ -268,7 +339,21 @@ pub(crate) fn format_cpp_param(param: &ParamDecl, ctx: &BoardContext) -> String 
                 }
             }
             dendri_ast::Literal::TimeUs(us) => (us / 1_000).to_string(),
-            dendri_ast::Literal::String(s) => format!("\"{}\"", s.replace('"', "\\\"")),
+            dendri_ast::Literal::String(s) => {
+                let mut esc = String::with_capacity(s.len());
+                for ch in s.chars() {
+                    match ch {
+                        '\\' => esc.push_str("\\\\"),
+                        '"' => esc.push_str("\\\""),
+                        '\n' => esc.push_str("\\n"),
+                        '\r' => esc.push_str("\\r"),
+                        '\t' => esc.push_str("\\t"),
+                        '\0' => esc.push_str("\\0"),
+                        other => esc.push(other),
+                    }
+                }
+                format!("\"{esc}\"")
+            }
         };
         base.push_str(" = ");
         base.push_str(&lit_str);

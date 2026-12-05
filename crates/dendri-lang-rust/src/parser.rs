@@ -46,6 +46,18 @@ pub(crate) fn parse_rust_with_context(
     let eol_style = detect_eol_style(src);
     let lexed = lex_rust(src)?;
     let mut parser = RustParser::new(src, lexed.tokens, lexed.comments, ctx);
+    for sib in &ctx.sibling_modules {
+        parser.known_modules.insert(sib.name.clone());
+        for (sname, _) in &sib.structs {
+            parser.struct_names.insert(sname.clone());
+        }
+        for (iname, _, _) in &sib.interfaces {
+            parser.iface_names.insert(iname.clone());
+        }
+        for fb in &sib.fbs {
+            parser.fb_names.insert(fb.name.clone());
+        }
+    }
     parser.fb_names.extend(external_fbs.iter().cloned());
     parser.iface_names.extend(external_ifaces.iter().cloned());
     parser.known_modules.extend(known_modules.iter().cloned());
@@ -148,20 +160,44 @@ struct LetBindingSpec {
     explicit_ty: Option<TypeRef>,
     init_expr: Option<Expr>,
     name_sp: Span,
+    has_prior_stmts: bool,
 }
 
-fn resolve_fb_const_stmts(stmts: &mut [Stmt], consts: &BTreeMap<(String, String), Expr>) {
+fn fb_extends_ancestor(owner: &str, target: &str, fb_extends: &BTreeMap<String, String>) -> bool {
+    let mut visited = BTreeSet::new();
+    let mut cur = owner;
+    while visited.insert(cur.to_owned()) {
+        if let Some(base) = fb_extends.get(cur) {
+            if base == target {
+                return true;
+            }
+            cur = base.as_str();
+        } else {
+            break;
+        }
+    }
+    false
+}
+
+fn resolve_fb_const_stmts(
+    stmts: &mut [Stmt],
+    consts: &BTreeMap<(String, String), Expr>,
+    owner_fb: Option<&str>,
+    fb_extends: &BTreeMap<String, String>,
+) {
     for stmt in stmts {
         match &mut stmt.kind {
-            StmtKind::Assign { value, .. } => resolve_fb_const_expr(value, consts),
+            StmtKind::Assign { value, .. } => {
+                resolve_fb_const_expr(value, consts, owner_fb, fb_extends);
+            }
             StmtKind::Call { args, .. } | StmtKind::MethodCall { args, .. } => {
                 for a in args {
-                    resolve_fb_const_expr(&mut a.value, consts);
+                    resolve_fb_const_expr(&mut a.value, consts, owner_fb, fb_extends);
                 }
             }
             StmtKind::FbInvoke { inputs, .. } => {
                 for (_, e) in inputs {
-                    resolve_fb_const_expr(e, consts);
+                    resolve_fb_const_expr(e, consts, owner_fb, fb_extends);
                 }
             }
             StmtKind::If {
@@ -170,25 +206,25 @@ fn resolve_fb_const_stmts(stmts: &mut [Stmt], consts: &BTreeMap<(String, String)
                 elif_arms,
                 else_body,
             } => {
-                resolve_fb_const_expr(condition, consts);
-                resolve_fb_const_stmts(then_body, consts);
+                resolve_fb_const_expr(condition, consts, owner_fb, fb_extends);
+                resolve_fb_const_stmts(then_body, consts, owner_fb, fb_extends);
                 for arm in elif_arms {
-                    resolve_fb_const_expr(&mut arm.condition, consts);
-                    resolve_fb_const_stmts(&mut arm.body, consts);
+                    resolve_fb_const_expr(&mut arm.condition, consts, owner_fb, fb_extends);
+                    resolve_fb_const_stmts(&mut arm.body, consts, owner_fb, fb_extends);
                 }
-                resolve_fb_const_stmts(else_body, consts);
+                resolve_fb_const_stmts(else_body, consts, owner_fb, fb_extends);
             }
             StmtKind::Switch {
                 scrutinee,
                 cases,
                 default,
             } => {
-                resolve_fb_const_expr(scrutinee, consts);
+                resolve_fb_const_expr(scrutinee, consts, owner_fb, fb_extends);
                 for c in cases {
-                    resolve_fb_const_stmts(&mut c.body, consts);
+                    resolve_fb_const_stmts(&mut c.body, consts, owner_fb, fb_extends);
                 }
                 if let Some(d) = default {
-                    resolve_fb_const_stmts(d, consts);
+                    resolve_fb_const_stmts(d, consts, owner_fb, fb_extends);
                 }
             }
             StmtKind::For {
@@ -198,55 +234,72 @@ fn resolve_fb_const_stmts(stmts: &mut [Stmt], consts: &BTreeMap<(String, String)
                 body,
                 ..
             } => {
-                resolve_fb_const_expr(from, consts);
-                resolve_fb_const_expr(to, consts);
-                resolve_fb_const_expr(step, consts);
-                resolve_fb_const_stmts(body, consts);
+                resolve_fb_const_expr(from, consts, owner_fb, fb_extends);
+                resolve_fb_const_expr(to, consts, owner_fb, fb_extends);
+                resolve_fb_const_expr(step, consts, owner_fb, fb_extends);
+                resolve_fb_const_stmts(body, consts, owner_fb, fb_extends);
             }
             StmtKind::While { condition, body } => {
-                resolve_fb_const_expr(condition, consts);
-                resolve_fb_const_stmts(body, consts);
+                resolve_fb_const_expr(condition, consts, owner_fb, fb_extends);
+                resolve_fb_const_stmts(body, consts, owner_fb, fb_extends);
             }
             StmtKind::Return { value } => {
                 if let Some(v) = value {
-                    resolve_fb_const_expr(v, consts);
+                    resolve_fb_const_expr(v, consts, owner_fb, fb_extends);
                 }
             }
-            StmtKind::Wait { duration } => resolve_fb_const_expr(duration, consts),
+            StmtKind::Wait { duration } => {
+                resolve_fb_const_expr(duration, consts, owner_fb, fb_extends);
+            }
             StmtKind::Break | StmtKind::Continue | StmtKind::Foreign { .. } => {}
         }
     }
 }
 
-fn resolve_fb_const_expr(expr: &mut Expr, consts: &BTreeMap<(String, String), Expr>) {
+fn resolve_fb_const_expr(
+    expr: &mut Expr,
+    consts: &BTreeMap<(String, String), Expr>,
+    owner_fb: Option<&str>,
+    fb_extends: &BTreeMap<String, String>,
+) {
     if let ExprKind::Ident(s) = &expr.kind
         && let Some((cls, member)) = s.split_once("::")
-        && let Some(val) = consts.get(&(cls.to_owned(), member.to_owned()))
     {
-        expr.kind = val.kind.clone();
-        return;
+        if let Some(val) = consts.get(&(cls.to_owned(), member.to_owned())) {
+            expr.kind = val.kind.clone();
+            return;
+        }
+        if let Some(owner) = owner_fb
+            && (cls == owner || fb_extends_ancestor(owner, cls, fb_extends))
+        {
+            expr.kind = ExprKind::Field {
+                base: Box::new(Expr::new(ExprKind::Ident("THIS".to_owned()), expr.span)),
+                field: member.to_owned(),
+            };
+            return;
+        }
     }
     match &mut expr.kind {
         ExprKind::Index { base, index } => {
-            resolve_fb_const_expr(base, consts);
-            resolve_fb_const_expr(index, consts);
+            resolve_fb_const_expr(base, consts, owner_fb, fb_extends);
+            resolve_fb_const_expr(index, consts, owner_fb, fb_extends);
         }
         ExprKind::Field { base, .. } | ExprKind::Unary { operand: base, .. } => {
-            resolve_fb_const_expr(base, consts);
+            resolve_fb_const_expr(base, consts, owner_fb, fb_extends);
         }
         ExprKind::Binary { left, right, .. } => {
-            resolve_fb_const_expr(left, consts);
-            resolve_fb_const_expr(right, consts);
+            resolve_fb_const_expr(left, consts, owner_fb, fb_extends);
+            resolve_fb_const_expr(right, consts, owner_fb, fb_extends);
         }
         ExprKind::Call { args, .. } => {
             for a in args {
-                resolve_fb_const_expr(&mut a.value, consts);
+                resolve_fb_const_expr(&mut a.value, consts, owner_fb, fb_extends);
             }
         }
         ExprKind::MethodCall { receiver, args, .. } => {
-            resolve_fb_const_expr(receiver, consts);
+            resolve_fb_const_expr(receiver, consts, owner_fb, fb_extends);
             for a in args {
-                resolve_fb_const_expr(&mut a.value, consts);
+                resolve_fb_const_expr(&mut a.value, consts, owner_fb, fb_extends);
             }
         }
         ExprKind::Literal(_) | ExprKind::Ident(_) | ExprKind::Foreign { .. } => {}
@@ -1571,7 +1624,7 @@ impl<'a> RustParser<'a> {
         while !self.is_eof() && !matches!(self.peek().kind, TokenKind::RBrace) {
             let before = self.pos;
             if matches!(self.peek().kind, TokenKind::KwLet) && main_loop.is_none() {
-                let (mut decls, mut stmts) = self.parse_local_let_many();
+                let (mut decls, mut stmts) = self.parse_local_let_many(!prefix_stmts.is_empty());
                 prefix_locals.append(&mut decls);
                 prefix_stmts.append(&mut stmts);
             } else if matches!(self.peek().kind, TokenKind::KwLoop)
@@ -1742,20 +1795,51 @@ impl<'a> RustParser<'a> {
     }
 
     fn reconcile_loop_vars_and_code_types(&mut self) {
-        if !self.fb_const_values.is_empty() {
+        let mut fb_extends: BTreeMap<String, String> = BTreeMap::new();
+        for td in &self.types {
+            if let TypeDecl::Extends {
+                fb_name, base_fb, ..
+            } = td
+            {
+                fb_extends.insert(fb_name.clone(), base_fb.clone());
+            }
+        }
+        for sib in &self.ctx.sibling_modules {
+            for (fb_name, base_fb) in &sib.fb_extends {
+                fb_extends
+                    .entry(fb_name.clone())
+                    .or_insert_with(|| base_fb.clone());
+            }
+        }
+        if !self.fb_const_values.is_empty() || !fb_extends.is_empty() {
             for decl in &mut self.data {
                 if let Some(init) = &mut decl.initial {
-                    resolve_fb_const_expr(init, &self.fb_const_values);
+                    resolve_fb_const_expr(init, &self.fb_const_values, None, &fb_extends);
                 }
             }
             for pou in &mut self.pous {
+                let owner_fb = match &pou.kind {
+                    PouKind::Method { owner_fb, .. } => Some(owner_fb.clone()),
+                    PouKind::Fb => Some(pou.name.clone()),
+                    PouKind::Ob { .. } | PouKind::Fc { .. } => None,
+                };
                 for l in &mut pou.locals {
                     if let Some(init) = &mut l.initial {
-                        resolve_fb_const_expr(init, &self.fb_const_values);
+                        resolve_fb_const_expr(
+                            init,
+                            &self.fb_const_values,
+                            owner_fb.as_deref(),
+                            &fb_extends,
+                        );
                     }
                 }
                 if let PouBody::Statements(stmts) = &mut pou.body {
-                    resolve_fb_const_stmts(stmts, &self.fb_const_values);
+                    resolve_fb_const_stmts(
+                        stmts,
+                        &self.fb_const_values,
+                        owner_fb.as_deref(),
+                        &fb_extends,
+                    );
                 }
             }
         }
@@ -1897,7 +1981,7 @@ impl<'a> RustParser<'a> {
         while !self.is_eof() && !matches!(self.peek().kind, TokenKind::RBrace) {
             let before = self.pos;
             if collect_locals && matches!(self.peek().kind, TokenKind::KwLet) {
-                let (mut decls, mut init_stmts) = self.parse_local_let_many();
+                let (mut decls, mut init_stmts) = self.parse_local_let_many(!stmts.is_empty());
                 locals.append(&mut decls);
                 stmts.append(&mut init_stmts);
             } else if let Some(st) = self.parse_stmt() {
@@ -1911,7 +1995,7 @@ impl<'a> RustParser<'a> {
         (locals, stmts, end)
     }
 
-    fn parse_local_let_many(&mut self) -> (Vec<DataDecl>, Vec<Stmt>) {
+    fn parse_local_let_many(&mut self, has_prior_stmts: bool) -> (Vec<DataDecl>, Vec<Stmt>) {
         let let_tok = self.bump(); // `let`
         // Tuple destructuring: `let (a, mut b) = (e1, e2);`
         if self.eat(&TokenKind::LParen) {
@@ -1954,6 +2038,7 @@ impl<'a> RustParser<'a> {
                     explicit_ty: None,
                     init_expr,
                     name_sp: bsp,
+                    has_prior_stmts: has_prior_stmts || !stmts.is_empty(),
                 });
                 decls.push(decl);
                 if let Some(st) = init_stmt {
@@ -1984,6 +2069,7 @@ impl<'a> RustParser<'a> {
             explicit_ty,
             init_expr,
             name_sp,
+            has_prior_stmts,
         });
         let stmts = init_stmt.into_iter().collect();
         (vec![decl], stmts)
@@ -1998,6 +2084,7 @@ impl<'a> RustParser<'a> {
             explicit_ty,
             init_expr,
             name_sp,
+            has_prior_stmts,
         } = spec;
         // Recognize FB constructor `let mut ctrl = LevelController::new(a, b);`
         if let Some(Expr {
@@ -2047,6 +2134,44 @@ impl<'a> RustParser<'a> {
             )
         });
         let initial = init_expr.filter(|e| !is_default_or_repeat_array_init(e, &ty));
+        if let Some(runtime_expr) = initial.as_ref()
+            && (has_prior_stmts || !is_pure_const_literal(runtime_expr))
+        {
+            let decl_id = self.fresh_id();
+            let stmt_id = self.fresh_id();
+            self.attach_leading_comments(
+                full_span.start,
+                CommentAnchor::Node {
+                    id: stmt_id.clone(),
+                },
+            );
+            self.attach_trailing_comment(
+                line,
+                CommentAnchor::Node {
+                    id: stmt_id.clone(),
+                },
+            );
+            let decl = DataDecl {
+                id: decl_id,
+                name: name.clone(),
+                scope: StorageScope::Var,
+                ty: ty.clone(),
+                initial: default_scalar_literal_for_type(&ty, full_span),
+                span: full_span,
+            };
+            let assign_stmt = Stmt::new(
+                stmt_id,
+                StmtKind::Assign {
+                    target: LValue::Var {
+                        name,
+                        span: name_sp,
+                    },
+                    value: runtime_expr.clone(),
+                },
+                full_span,
+            );
+            return (decl, Some(assign_stmt));
+        }
         let id = self.fresh_id();
         self.attach_leading_comments(full_span.start, CommentAnchor::Node { id: id.clone() });
         self.attach_trailing_comment(line, CommentAnchor::Node { id: id.clone() });
@@ -2943,9 +3068,16 @@ impl<'a> RustParser<'a> {
             let then_expr = self.parse_expr_bp(0, depth.saturating_add(1));
             let _ = self.expect(&TokenKind::RBrace, "`}`");
             let _ = self.expect(&TokenKind::KwElse, "`else`");
-            let _ = self.expect(&TokenKind::LBrace, "`{`");
-            let else_expr = self.parse_expr_bp(0, depth.saturating_add(1));
-            let end_sp = self.expect(&TokenKind::RBrace, "`}`");
+            let (else_expr, end_sp) = if matches!(self.peek().kind, TokenKind::KwIf) {
+                let e = self.parse_expr_bp(0, depth.saturating_add(1));
+                let s = e.span;
+                (e, s)
+            } else {
+                let _ = self.expect(&TokenKind::LBrace, "`{`");
+                let e = self.parse_expr_bp(0, depth.saturating_add(1));
+                let s = self.expect(&TokenKind::RBrace, "`}`");
+                (e, s)
+            };
             let sp = tok.span.merge(end_sp);
             self.imports.insert("std.iec.math".to_owned());
             Expr::new(
@@ -3194,6 +3326,56 @@ impl<'a> RustParser<'a> {
                     span,
                 )
             }
+            "str_len" | "STR_LEN" => {
+                self.imports.insert("std.iec.*".to_owned());
+                Expr::new(
+                    ExprKind::Call {
+                        callee: "STR_LEN".to_owned(),
+                        args,
+                    },
+                    span,
+                )
+            }
+            "str_char_at" | "STR_CHAR_AT" => {
+                self.imports.insert("std.iec.*".to_owned());
+                Expr::new(
+                    ExprKind::Call {
+                        callee: "STR_CHAR_AT".to_owned(),
+                        args,
+                    },
+                    span,
+                )
+            }
+            "str_ord" | "STR_ORD" => {
+                self.imports.insert("std.iec.*".to_owned());
+                Expr::new(
+                    ExprKind::Call {
+                        callee: "STR_ORD".to_owned(),
+                        args,
+                    },
+                    span,
+                )
+            }
+            "str_concat" | "STR_CONCAT" => {
+                self.imports.insert("std.iec.*".to_owned());
+                Expr::new(
+                    ExprKind::Call {
+                        callee: "STR_CONCAT".to_owned(),
+                        args,
+                    },
+                    span,
+                )
+            }
+            "int_to_str_pad" | "INT_TO_STR_PAD" => {
+                self.imports.insert("std.iec.*".to_owned());
+                Expr::new(
+                    ExprKind::Call {
+                        callee: "INT_TO_STR_PAD".to_owned(),
+                        args,
+                    },
+                    span,
+                )
+            }
             "to_bool" | "TO_BOOL" => Expr::new(
                 ExprKind::Call {
                     callee: "TO_BOOL".to_owned(),
@@ -3211,6 +3393,20 @@ impl<'a> RustParser<'a> {
             "to_udint" | "TO_UDINT" => Expr::new(
                 ExprKind::Call {
                     callee: "TO_UDINT".to_owned(),
+                    args,
+                },
+                span,
+            ),
+            "to_real" | "TO_REAL" => Expr::new(
+                ExprKind::Call {
+                    callee: "TO_REAL".to_owned(),
+                    args,
+                },
+                span,
+            ),
+            "to_lreal" | "TO_LREAL" => Expr::new(
+                ExprKind::Call {
+                    callee: "TO_LREAL".to_owned(),
                     args,
                 },
                 span,
@@ -3406,7 +3602,7 @@ impl<'a> RustParser<'a> {
         if let Some(s) = parse_scalar_type_name(&name) {
             return TypeRef::scalar(s);
         }
-        if name == "String" {
+        if matches!(name.as_str(), "String" | "str") {
             return TypeRef::scalar(ScalarType::String { max_len: 128 });
         }
         if self.fb_names.contains(&name) {
@@ -3425,11 +3621,50 @@ impl<'a> RustParser<'a> {
             ExprKind::Literal(Literal::String(_)) => {
                 TypeRef::scalar(ScalarType::String { max_len: 128 })
             }
+            ExprKind::Call { callee, .. } => {
+                if matches!(
+                    callee.as_str(),
+                    "String::new" | "STR_CHAR_AT" | "STR_CONCAT" | "INT_TO_STR_PAD"
+                ) {
+                    return TypeRef::scalar(ScalarType::String { max_len: 128 });
+                }
+                if matches!(
+                    callee.as_str(),
+                    "TO_BOOL" | "I2C_WRITE_BYTE" | "DIGITAL_READ"
+                ) {
+                    return TypeRef::scalar(ScalarType::Bool);
+                }
+                if matches!(callee.as_str(), "DINT_TO_REAL" | "TO_REAL") {
+                    return TypeRef::scalar(ScalarType::Real);
+                }
+                if callee == "TO_LREAL" {
+                    return TypeRef::scalar(ScalarType::Lreal);
+                }
+                if matches!(callee.as_str(), "TO_UDINT" | "MILLIS" | "MICROS") {
+                    return TypeRef::scalar(ScalarType::Udint);
+                }
+                if let Some((cls, method)) = callee.split_once("::")
+                    && method == "default"
+                {
+                    if self.fb_names.contains(cls) {
+                        return TypeRef::Fb {
+                            fb_kind: FbKind::User {
+                                fb_name: cls.to_owned(),
+                            },
+                        };
+                    }
+                    if self.struct_names.contains(cls) {
+                        return TypeRef::Named {
+                            name: cls.to_owned(),
+                        };
+                    }
+                }
+                TypeRef::scalar(self.ctx.c_int_asl_type())
+            }
             ExprKind::Literal(Literal::TimeUs(_))
             | ExprKind::Ident(_)
             | ExprKind::Index { .. }
             | ExprKind::Field { .. }
-            | ExprKind::Call { .. }
             | ExprKind::MethodCall { .. }
             | ExprKind::Unary { .. }
             | ExprKind::Binary { .. }
@@ -3527,6 +3762,53 @@ fn parse_scalar_type_name(name: &str) -> Option<ScalarType> {
         "f32" => Some(ScalarType::Real),
         "f64" => Some(ScalarType::Lreal),
         _ => None,
+    }
+}
+
+fn is_pure_const_literal(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Literal(_) => true,
+        ExprKind::Unary {
+            op: UnaryOp::Neg | UnaryOp::Pos,
+            operand,
+        } => matches!(operand.kind, ExprKind::Literal(_)),
+        ExprKind::Ident(_)
+        | ExprKind::Index { .. }
+        | ExprKind::Field { .. }
+        | ExprKind::Call { .. }
+        | ExprKind::MethodCall { .. }
+        | ExprKind::Unary { .. }
+        | ExprKind::Binary { .. }
+        | ExprKind::Foreign { .. } => false,
+    }
+}
+
+fn default_scalar_literal_for_type(ty: &TypeRef, span: Span) -> Option<Expr> {
+    match ty {
+        TypeRef::Scalar { ty: scalar } => match scalar {
+            ScalarType::Bool => Some(Expr::new(ExprKind::Literal(Literal::Bool(false)), span)),
+            ScalarType::Real | ScalarType::Lreal => {
+                Some(Expr::new(ExprKind::Literal(Literal::Float(0.0)), span))
+            }
+            ScalarType::String { .. } => None,
+            ScalarType::Sint
+            | ScalarType::Int
+            | ScalarType::Dint
+            | ScalarType::Lint
+            | ScalarType::Usint
+            | ScalarType::Uint
+            | ScalarType::Udint
+            | ScalarType::Ulint
+            | ScalarType::Byte
+            | ScalarType::Word
+            | ScalarType::Dword
+            | ScalarType::Lword
+            | ScalarType::Time
+            | ScalarType::Analog
+            | ScalarType::Duty
+            | ScalarType::Code { .. } => Some(Expr::new(ExprKind::Literal(Literal::Int(0)), span)),
+        },
+        TypeRef::Void | TypeRef::Array { .. } | TypeRef::Named { .. } | TypeRef::Fb { .. } => None,
     }
 }
 

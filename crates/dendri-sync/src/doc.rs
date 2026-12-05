@@ -3,7 +3,8 @@
 
 use crate::command::{UndoRedoOutcome, UndoStack};
 use dendri_ast::{
-    Board, BoardPresentation, HardwareBinding, LibraryLock, PackLock, Project, ProjectMeta,
+    Board, BoardPresentation, HardwareBinding, LibraryLock, PackLock, PouKind, Project,
+    ProjectMeta, TypeDecl,
 };
 use dendri_frontend_core::LanguageId;
 use dendri_project::{ProjectError, load_project_str};
@@ -272,11 +273,32 @@ pub(crate) fn build_validation_project(
     libraries: &[LibraryLock],
     packs: &[PackLock],
 ) -> Project {
+    let uses_oop = board
+        .program
+        .types
+        .iter()
+        .chain(board.program.modules.iter().flat_map(|m| m.types.iter()))
+        .any(|td| {
+            matches!(
+                td,
+                TypeDecl::Interface { .. } | TypeDecl::Extends { .. } | TypeDecl::Implements { .. }
+            )
+        })
+        || board
+            .program
+            .pous
+            .iter()
+            .chain(board.program.modules.iter().flat_map(|m| m.pous.iter()))
+            .any(|pou| matches!(pou.kind, PouKind::Method { .. }));
+    let mut requires = vec!["asl-core@1".to_owned()];
+    if uses_oop {
+        requires.push("asl-oop@1".to_owned());
+    }
     Project {
         meta: ProjectMeta {
             schema_version: "2.0".to_owned(),
             asl_version: "0.1.0".to_owned(),
-            requires: vec!["asl-core@1".to_owned()],
+            requires,
             name: format!("sync_{}", board.id),
             author: String::new(),
             description: String::new(),

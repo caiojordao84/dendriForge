@@ -364,6 +364,17 @@ impl<'a> MpyEmitter<'a> {
                     "from {local_mod} import {}\n",
                     mdecl.exports.join(", ")
                 ));
+            } else if let Some(sib) = self
+                .ctx
+                .sibling_modules
+                .iter()
+                .find(|m| m.name == local_mod)
+                && !sib.exports.is_empty()
+            {
+                out.push_str(&format!(
+                    "from {local_mod} import {}\n",
+                    sib.exports.join(", ")
+                ));
             } else {
                 out.push_str(&format!("from {local_mod} import *\n"));
             }
@@ -570,7 +581,7 @@ impl<'a> MpyEmitter<'a> {
                     for f in fields {
                         let ty = format_type_ref(&f.ty);
                         let dv = default_value_for_type(&f.ty);
-                        out.push_str(&format!("    {}: {ty} = {dv}\n", f.name));
+                        out.push_str(&format!("    {}: {ty} = {dv}\n", escape_py_ident(&f.name)));
                     }
                     out.push('\n');
                 }
@@ -694,7 +705,7 @@ impl<'a> MpyEmitter<'a> {
                 let ltrail = self.format_trailing(&local.id);
                 out.push_str(&format!(
                     "        self.{}: {ty} = {init_s}{ltrail}\n",
-                    local.name
+                    escape_py_ident(&local.name)
                 ));
             }
             out.push('\n');
@@ -774,7 +785,7 @@ impl<'a> MpyEmitter<'a> {
         let trail = self.format_trailing(&decl.id);
         out.push_str(&format!(
             "{indent}{}: {annotated} = {init_s}{trail}\n",
-            decl.name
+            escape_py_ident(&decl.name)
         ));
         Ok(())
     }
@@ -823,7 +834,7 @@ impl<'a> MpyEmitter<'a> {
         let needed_globals: Vec<String> = written_vars
             .iter()
             .filter(|v| self.global_names.contains(*v) && !local_names.contains(*v))
-            .cloned()
+            .map(|v| escape_py_ident(v))
             .collect();
         if !needed_globals.is_empty() {
             out.push_str(&format!("    global {}\n", needed_globals.join(", ")));
@@ -933,7 +944,7 @@ impl<'a> MpyEmitter<'a> {
                 let inst = self.format_lvalue(instance)?;
                 let mut pairs = Vec::new();
                 for (k, v) in inputs {
-                    pairs.push(format!("{k}={}", self.format_expr(v)?));
+                    pairs.push(format!("{}={}", escape_py_ident(k), self.format_expr(v)?));
                 }
                 let trail = self.format_trailing(&st.id);
                 out.push_str(&format!("{indent}{inst}({}){trail}\n", pairs.join(", ")));
@@ -984,7 +995,8 @@ impl<'a> MpyEmitter<'a> {
                     format!("range({s}, {stop_s}, {})", self.format_expr(step)?)
                 };
                 let trail = self.format_trailing(&st.id);
-                out.push_str(&format!("{indent}for {counter} in {range_s}:{trail}\n"));
+                let cnt = escape_py_ident(counter);
+                out.push_str(&format!("{indent}for {cnt} in {range_s}:{trail}\n"));
                 let child = format!("{indent}    ");
                 self.emit_stmt_block(body, &child, out)?;
             }
@@ -1209,6 +1221,69 @@ impl<'a> MpyEmitter<'a> {
                 Ok(format!("PWM(Pin({pin})).duty_u16({duty})"))
             }
             "I2C_WRITE_BYTE" if args.len() == 3 => self.format_i2c_write_byte(args),
+            "STR_LEN" if args.len() == 1 => {
+                let s = self.format_expr(
+                    &args
+                        .first()
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                Ok(format!("len({s})"))
+            }
+            "STR_ORD" if args.len() == 1 => {
+                let s = self.format_expr(
+                    &args
+                        .first()
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                Ok(format!("ord({s})"))
+            }
+            "STR_CHAR_AT" if args.len() == 2 => {
+                let s = self.format_expr(
+                    &args
+                        .first()
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                let idx = self.format_expr(
+                    &args
+                        .get(1)
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                Ok(format!("str_char_at({s}, {idx})"))
+            }
+            "STR_CONCAT" if args.len() == 2 => {
+                let a = self.format_expr(
+                    &args
+                        .first()
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                let b = self.format_expr(
+                    &args
+                        .get(1)
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                Ok(format!("str_concat({a}, {b})"))
+            }
+            "INT_TO_STR_PAD" if args.len() == 2 => {
+                let v = self.format_expr(
+                    &args
+                        .first()
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                let w = self.format_expr(
+                    &args
+                        .get(1)
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                Ok(format!("int_to_str_pad({v}, {w})"))
+            }
             "IRQ_ATTACH" if args.len() == 3 => {
                 let pin = self.format_pin_arg(
                     &args
@@ -1313,12 +1388,14 @@ impl<'a> MpyEmitter<'a> {
                 } else if name == "SUPER" && self.in_method_owner.is_some() {
                     Ok("super()".to_owned())
                 } else {
-                    Ok(name.clone())
+                    Ok(escape_py_ident(name))
                 }
             }
-            LValue::Field { base, field, .. } => {
-                Ok(format!("{}.{field}", self.format_lvalue(base)?))
-            }
+            LValue::Field { base, field, .. } => Ok(format!(
+                "{}.{}",
+                self.format_lvalue(base)?,
+                escape_py_ident(field)
+            )),
             LValue::Index { base, index, .. } => Ok(format!(
                 "{}[{}]",
                 self.format_lvalue(base)?,
@@ -1332,7 +1409,7 @@ impl<'a> MpyEmitter<'a> {
         for a in args {
             let v = self.format_expr(&a.value)?;
             if let Some(n) = &a.name {
-                parts.push(format!("{n}={v}"));
+                parts.push(format!("{}={v}", escape_py_ident(n)));
             } else {
                 parts.push(v);
             }
@@ -1356,12 +1433,16 @@ impl<'a> MpyEmitter<'a> {
                             | HardwareKind::DigitalBidirectional
                     )
                 ) {
-                    Ok(format!("{name}.value()"))
+                    Ok(format!("{}.value()", escape_py_ident(name)))
                 } else {
-                    Ok(name.clone())
+                    Ok(escape_py_ident(name))
                 }
             }
-            ExprKind::Field { base, field } => Ok(format!("{}.{field}", self.format_expr(base)?)),
+            ExprKind::Field { base, field } => Ok(format!(
+                "{}.{}",
+                self.format_expr(base)?,
+                escape_py_ident(field)
+            )),
             ExprKind::Index { base, index } => Ok(format!(
                 "{}[{}]",
                 self.format_expr(base)?,
@@ -1526,6 +1607,69 @@ impl<'a> MpyEmitter<'a> {
                 ))
             }
             "I2C_WRITE_BYTE" if args.len() == 3 => self.format_i2c_write_byte(args),
+            "STR_LEN" if args.len() == 1 => {
+                let s = self.format_expr(
+                    &args
+                        .first()
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                Ok(format!("len({s})"))
+            }
+            "STR_ORD" if args.len() == 1 => {
+                let s = self.format_expr(
+                    &args
+                        .first()
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                Ok(format!("ord({s})"))
+            }
+            "STR_CHAR_AT" if args.len() == 2 => {
+                let s = self.format_expr(
+                    &args
+                        .first()
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                let idx = self.format_expr(
+                    &args
+                        .get(1)
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                Ok(format!("str_char_at({s}, {idx})"))
+            }
+            "STR_CONCAT" if args.len() == 2 => {
+                let a = self.format_expr(
+                    &args
+                        .first()
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                let b = self.format_expr(
+                    &args
+                        .get(1)
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                Ok(format!("str_concat({a}, {b})"))
+            }
+            "INT_TO_STR_PAD" if args.len() == 2 => {
+                let v = self.format_expr(
+                    &args
+                        .first()
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                let w = self.format_expr(
+                    &args
+                        .get(1)
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                Ok(format!("int_to_str_pad({v}, {w})"))
+            }
             "ANALOG_TO_CODE" if args.len() == 2 => {
                 let src_expr = &args
                     .first()
@@ -1674,22 +1818,79 @@ impl<'a> MpyEmitter<'a> {
     }
 }
 
+/// Escapes reserved Python keywords deterministically (`in` -> `in_`, `from` -> `from_`).
+fn escape_py_ident(name: &str) -> String {
+    let is_reserved = matches!(
+        name,
+        "False"
+            | "None"
+            | "True"
+            | "and"
+            | "as"
+            | "assert"
+            | "async"
+            | "await"
+            | "break"
+            | "class"
+            | "continue"
+            | "def"
+            | "del"
+            | "elif"
+            | "else"
+            | "except"
+            | "finally"
+            | "for"
+            | "from"
+            | "global"
+            | "if"
+            | "import"
+            | "in"
+            | "is"
+            | "lambda"
+            | "nonlocal"
+            | "not"
+            | "or"
+            | "pass"
+            | "raise"
+            | "return"
+            | "try"
+            | "while"
+            | "with"
+            | "yield"
+    );
+    if is_reserved {
+        format!("{name}_")
+    } else {
+        name.to_owned()
+    }
+}
+
 fn format_param_list(params: &[ParamDecl], include_self: bool) -> String {
     let mut parts = Vec::new();
     if include_self {
         parts.push("self".to_owned());
     }
     for p in params {
-        let ty = format_type_ref(&p.ty);
+        let pname = escape_py_ident(&p.name);
+        let ty = match &p.ty {
+            TypeRef::Array { elem, len } if *len > 0 => {
+                format!("list[{}, {len}]", format_type_ref(elem))
+            }
+            TypeRef::Void
+            | TypeRef::Scalar { .. }
+            | TypeRef::Array { .. }
+            | TypeRef::Named { .. }
+            | TypeRef::Fb { .. } => format_type_ref(&p.ty),
+        };
         if let Some(def) = &p.default_value {
             let py_def = match def.as_str() {
                 "true" => "True",
                 "false" => "False",
                 other => other,
             };
-            parts.push(format!("{}: {ty} = {py_def}", p.name));
+            parts.push(format!("{pname}: {ty} = {py_def}"));
         } else {
-            parts.push(format!("{}: {ty}", p.name));
+            parts.push(format!("{pname}: {ty}"));
         }
     }
     parts.join(", ")

@@ -3,8 +3,9 @@
 
 use crate::foreign::{PackManifest, PackSymbol};
 use dendri_ast::{
-    Assumption, AuthoringLanguage, Board, BoardPresentation, BoardProgram, Codec, CodecKind,
-    Comment, CommentEncoding, CommentPlacement as AstCommentPlacement, CommentStyle, ScalarType,
+    AccessModifier, Assumption, AuthoringLanguage, Board, BoardPresentation, BoardProgram, Codec,
+    CodecKind, Comment, CommentEncoding, CommentPlacement as AstCommentPlacement, CommentStyle,
+    MethodSignature, ModuleDecl, ParamDecl, PouKind, ScalarType, StorageScope, TypeDecl, TypeRef,
 };
 use dendri_span::{Diagnostic, ErrorCode, Severity};
 use dendri_stdlib::StdCatalog;
@@ -587,6 +588,167 @@ impl<T> FrontendOutput<T> {
 /// Unified result returned by [`LanguageFrontend::parse`] and [`LanguageFrontend::emit`].
 pub type FrontendResult<T> = Result<FrontendOutput<T>, Vec<Diagnostic>>;
 
+/// Signature summary of a single FB method: `(name, access, params, return_type)`.
+pub type SiblingMethodSummary = (String, AccessModifier, Vec<ParamDecl>, TypeRef);
+/// Summary of a struct declaration: `(name, fields)`.
+pub type SiblingStructSummary = (String, Vec<(String, TypeRef)>);
+/// Summary of an enum declaration: `(name, backing_type, variants)`.
+pub type SiblingEnumSummary = (String, ScalarType, Vec<(String, i64)>);
+/// Summary of an interface declaration: `(name, extends, methods)`.
+pub type SiblingInterfaceSummary = (String, Vec<String>, Vec<MethodSignature>);
+/// Summary of a stateless function declaration: `(name, params, return_type)`.
+pub type SiblingFunctionSummary = (String, Vec<ParamDecl>, TypeRef);
+/// Summary of a global or FB field declaration: `(name, ty, scope)`.
+pub type SiblingFieldSummary = (String, TypeRef, StorageScope);
+
+/// Read-only signature summary of a user Function Block declared in a sibling embedded module.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiblingFbSummary {
+    pub name: String,
+    pub params: Vec<ParamDecl>,
+    /// `(field_name, field_type, scope)` covering regular FB fields and `StorageScope::Const` members.
+    pub fields: Vec<SiblingFieldSummary>,
+    pub methods: Vec<SiblingMethodSummary>,
+}
+
+/// Read-only signature summary of a sibling embedded module (`[[boards.program.modules]]`),
+/// carried on [`BoardContext`] so single-file `emit` and `parse` (Code Editor `ExportScope::Root`,
+/// `ExportScope::Module`, `SyncEngine::apply_module_edit`, and multi-file exporters) resolve
+/// cross-module interfaces, inheritance, FB fields/constants, method defaults, globals, and exports
+/// without pulling sibling `Foreign` bodies into export checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiblingModuleSummary {
+    pub name: String,
+    pub exports: Vec<String>,
+    pub structs: Vec<SiblingStructSummary>,
+    pub enums: Vec<SiblingEnumSummary>,
+    pub interfaces: Vec<SiblingInterfaceSummary>,
+    pub fb_extends: Vec<(String, String)>,
+    pub fb_implements: Vec<(String, Vec<String>)>,
+    pub fbs: Vec<SiblingFbSummary>,
+    pub functions: Vec<SiblingFunctionSummary>,
+    pub globals: Vec<SiblingFieldSummary>,
+}
+
+impl SiblingModuleSummary {
+    /// Extracts a Foreign-free signature summary from an embedded [`ModuleDecl`].
+    #[must_use]
+    pub fn from_module(module: &ModuleDecl) -> Self {
+        let mut structs = Vec::new();
+        let mut enums = Vec::new();
+        let mut interfaces = Vec::new();
+        let mut fb_extends = Vec::new();
+        let mut fb_implements = Vec::new();
+
+        for td in &module.types {
+            match td {
+                TypeDecl::Struct { name, fields, .. } => {
+                    structs.push((
+                        name.clone(),
+                        fields
+                            .iter()
+                            .map(|f| (f.name.clone(), f.ty.clone()))
+                            .collect(),
+                    ));
+                }
+                TypeDecl::Enum {
+                    name,
+                    backing,
+                    variants,
+                    ..
+                } => {
+                    enums.push((
+                        name.clone(),
+                        backing.clone(),
+                        variants.iter().map(|v| (v.name.clone(), v.value)).collect(),
+                    ));
+                }
+                TypeDecl::Interface {
+                    name,
+                    extends,
+                    methods,
+                    ..
+                } => {
+                    interfaces.push((name.clone(), extends.clone(), methods.clone()));
+                }
+                TypeDecl::Extends {
+                    fb_name, base_fb, ..
+                } => {
+                    fb_extends.push((fb_name.clone(), base_fb.clone()));
+                }
+                TypeDecl::Implements {
+                    fb_name,
+                    interfaces: ifaces,
+                    ..
+                } => {
+                    fb_implements.push((fb_name.clone(), ifaces.clone()));
+                }
+                TypeDecl::Foreign { .. } => {}
+            }
+        }
+
+        let mut methods_by_fb: BTreeMap<String, Vec<SiblingMethodSummary>> = BTreeMap::new();
+        let mut functions = Vec::new();
+        for pou in &module.pous {
+            match &pou.kind {
+                PouKind::Method {
+                    owner_fb,
+                    access,
+                    return_type,
+                } => {
+                    methods_by_fb.entry(owner_fb.clone()).or_default().push((
+                        pou.name.clone(),
+                        *access,
+                        pou.params.clone(),
+                        return_type.clone(),
+                    ));
+                }
+                PouKind::Fc { return_type } => {
+                    functions.push((pou.name.clone(), pou.params.clone(), return_type.clone()));
+                }
+                PouKind::Fb | PouKind::Ob { .. } => {}
+            }
+        }
+
+        let mut fbs = Vec::new();
+        for pou in &module.pous {
+            if matches!(pou.kind, PouKind::Fb) {
+                let fields = pou
+                    .locals
+                    .iter()
+                    .map(|l| (l.name.clone(), l.ty.clone(), l.scope))
+                    .collect();
+                let methods = methods_by_fb.remove(&pou.name).unwrap_or_default();
+                fbs.push(SiblingFbSummary {
+                    name: pou.name.clone(),
+                    params: pou.params.clone(),
+                    fields,
+                    methods,
+                });
+            }
+        }
+
+        let globals = module
+            .data
+            .iter()
+            .map(|d| (d.name.clone(), d.ty.clone(), d.scope))
+            .collect();
+
+        Self {
+            name: module.name.clone(),
+            exports: module.exports.clone(),
+            structs,
+            enums,
+            interfaces,
+            fb_extends,
+            fb_implements,
+            fbs,
+            functions,
+            globals,
+        }
+    }
+}
+
 /// Per-board context supplied to every frontend parse and emit call (`04` §1.2, §2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoardContext {
@@ -610,6 +772,8 @@ pub struct BoardContext {
     pub st_dialect: StCommentDialect,
     /// Hash-locked `pack.toml` manifests loaded for this board (`DEF-008`).
     pub loaded_packs: Vec<PackManifest>,
+    /// Read-only signatures of sibling embedded modules when parsing or emitting a single file/module.
+    pub sibling_modules: Vec<SiblingModuleSummary>,
 }
 
 impl BoardContext {
@@ -628,7 +792,25 @@ impl BoardContext {
             comment_encoding: CommentEncoding::Utf8Passthrough,
             st_dialect: StCommentDialect::Iec61131Ed3,
             loaded_packs: Vec::new(),
+            sibling_modules: Vec::new(),
         }
+    }
+
+    /// Returns a cloned context populated with Foreign-free signature summaries for all sibling
+    /// embedded modules in `modules` (optionally excluding `exclude_module`).
+    #[must_use]
+    pub fn with_sibling_modules(
+        &self,
+        modules: &[ModuleDecl],
+        exclude_module: Option<&str>,
+    ) -> Self {
+        let mut cloned = self.clone();
+        cloned.sibling_modules = modules
+            .iter()
+            .filter(|m| exclude_module.is_none_or(|ex| m.name != ex && m.id.as_str() != ex))
+            .map(SiblingModuleSummary::from_module)
+            .collect();
+        cloned
     }
 
     /// Preconfigured [`BoardContext`] matching certified `arduino-uno-r3` (`int_bits = 16`,

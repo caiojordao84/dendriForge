@@ -400,6 +400,44 @@ static IEC_CONVERT_FNS: &[StdFnSig] = &[
     },
 ];
 
+// --- std.iec.string ---
+static IEC_STRING_FNS: &[StdFnSig] = &[
+    StdFnSig {
+        name: "STR_LEN",
+        params: &[p("S", ParamDir::In, StdTypeRef::String)],
+        return_type: StdTypeRef::Dint,
+    },
+    StdFnSig {
+        name: "STR_CHAR_AT",
+        params: &[
+            p("S", ParamDir::In, StdTypeRef::String),
+            p("IDX", ParamDir::In, StdTypeRef::Dint),
+        ],
+        return_type: StdTypeRef::String,
+    },
+    StdFnSig {
+        name: "STR_ORD",
+        params: &[p("S", ParamDir::In, StdTypeRef::String)],
+        return_type: StdTypeRef::Dint,
+    },
+    StdFnSig {
+        name: "STR_CONCAT",
+        params: &[
+            p("A", ParamDir::In, StdTypeRef::String),
+            p("B", ParamDir::In, StdTypeRef::String),
+        ],
+        return_type: StdTypeRef::String,
+    },
+    StdFnSig {
+        name: "INT_TO_STR_PAD",
+        params: &[
+            p("VAL", ParamDir::In, StdTypeRef::Dint),
+            p("WIDTH", ParamDir::In, StdTypeRef::Dint),
+        ],
+        return_type: StdTypeRef::String,
+    },
+];
+
 // --- std.iec.comm ---
 static IEC_COMM_FBS: &[StdFbSig] = &[
     StdFbSig {
@@ -741,6 +779,12 @@ static BUILTIN_MODULES: &[StdModule] = &[
         function_blocks: IEC_COMM_FBS,
     },
     StdModule {
+        path: "std.iec.string",
+        domain: StdDomain::Iec,
+        functions: IEC_STRING_FNS,
+        function_blocks: &[],
+    },
+    StdModule {
         path: "std.arduino.gpio",
         domain: StdDomain::Arduino,
         functions: ARDUINO_GPIO_FNS,
@@ -889,6 +933,11 @@ mod tests {
         assert!(cat.resolve_symbol(plc_imports, "CTUD").is_some());
         assert!(cat.resolve_symbol(plc_imports, "ANALOG_TO_CODE").is_some());
         assert!(cat.resolve_symbol(plc_imports, "UART_SEND").is_some());
+        assert!(cat.resolve_symbol(plc_imports, "STR_LEN").is_some());
+        assert!(cat.resolve_symbol(plc_imports, "STR_CHAR_AT").is_some());
+        assert!(cat.resolve_symbol(plc_imports, "STR_ORD").is_some());
+        assert!(cat.resolve_symbol(plc_imports, "STR_CONCAT").is_some());
+        assert!(cat.resolve_symbol(plc_imports, "INT_TO_STR_PAD").is_some());
 
         // Platform isolation invariant (01 §6.1): Arduino & PLC platform APIs MUST NOT leak!
         assert_eq!(cat.resolve_symbol(plc_imports, "DIGITAL_READ"), None);

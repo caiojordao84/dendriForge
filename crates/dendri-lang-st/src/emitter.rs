@@ -301,6 +301,58 @@ impl EmitTypeEnv {
             }
         }
 
+        for sib in &ctx.sibling_modules {
+            for (sname, fields) in &sib.structs {
+                let key = sname.to_ascii_uppercase();
+                used_global_names.insert(key.clone());
+                let entry = structs.entry(key).or_default();
+                for (fname, fty) in fields {
+                    entry
+                        .entry(fname.to_ascii_uppercase())
+                        .or_insert_with(|| fty.clone());
+                }
+            }
+            for (ename, _, variants) in &sib.enums {
+                used_global_names.insert(ename.to_ascii_uppercase());
+                for (vname, _) in variants {
+                    let vkey = vname.to_ascii_uppercase();
+                    used_global_names.insert(vkey.clone());
+                    globals.entry(vkey).or_insert_with(|| TypeRef::Named {
+                        name: ename.clone(),
+                    });
+                }
+            }
+            for (iname, _, _) in &sib.interfaces {
+                used_global_names.insert(iname.to_ascii_uppercase());
+            }
+            for (gname, gty, _) in &sib.globals {
+                let key = gname.to_ascii_uppercase();
+                used_global_names.insert(key.clone());
+                globals.entry(key).or_insert_with(|| gty.clone());
+            }
+            for (fname, fparams, fret) in &sib.functions {
+                let key = fname.to_ascii_uppercase();
+                used_global_names.insert(key.clone());
+                user_fcs
+                    .entry(key)
+                    .or_insert_with(|| (fparams.clone(), fret.clone()));
+            }
+            for fb in &sib.fbs {
+                let key = fb.name.to_ascii_uppercase();
+                used_global_names.insert(key.clone());
+                user_fbs.entry(key).or_insert_with(|| {
+                    let mut fields = BTreeMap::new();
+                    for p in &fb.params {
+                        fields.insert(p.name.to_ascii_uppercase(), p.ty.clone());
+                    }
+                    for (fname, fty, _) in &fb.fields {
+                        fields.insert(fname.to_ascii_uppercase(), fty.clone());
+                    }
+                    fields
+                });
+            }
+        }
+
         let mut imports = vec!["std.iec.*".to_owned()];
         imports.extend(program.imports.iter().cloned());
         for m in &program.modules {
@@ -734,7 +786,7 @@ impl<'a> Emitter<'a> {
                                 self.last_line_was_line_comment = false;
                                 for f in fields {
                                     self.push_indent(indent.saturating_add(2));
-                                    self.out.push_str(&f.name);
+                                    self.out.push_str(&escape_st_ident(&f.name));
                                     self.out.push_str(" : ");
                                     write_type_ref(&f.ty, &mut self.out);
                                     self.out.push_str(";\n");
@@ -805,7 +857,7 @@ impl<'a> Emitter<'a> {
             let trailing =
                 self.emit_multiline_trailing_as_leading(&hw.id, indent.saturating_add(1));
             self.push_indent(indent.saturating_add(1));
-            self.out.push_str(&hw.label);
+            self.out.push_str(&escape_st_ident(&hw.label));
             if let Some(iec_addr) = self.ctx.iec_for_port(&hw.pin) {
                 self.out.push_str(" AT ");
                 self.out.push_str(iec_addr);
@@ -845,7 +897,7 @@ impl<'a> Emitter<'a> {
                 let trailing =
                     self.emit_multiline_trailing_as_leading(&d.id, indent.saturating_add(1));
                 self.push_indent(indent.saturating_add(1));
-                self.out.push_str(&d.name);
+                self.out.push_str(&escape_st_ident(&d.name));
                 self.out.push_str(" : ");
                 write_type_ref(&d.ty, &mut self.out);
                 if let Some(init) = &d.initial {
@@ -888,7 +940,7 @@ impl<'a> Emitter<'a> {
                     break;
                 }
                 self.push_indent(indent.saturating_add(1));
-                self.out.push_str(&p.name);
+                self.out.push_str(&escape_st_ident(&p.name));
                 self.out.push_str(" : ");
                 write_type_ref(&p.ty, &mut self.out);
                 if let Some(lit) = p.parse_default_literal() {
@@ -1204,7 +1256,7 @@ impl<'a> Emitter<'a> {
                         line.push_str(", ");
                     }
                     if let Some(name) = &arg.name {
-                        line.push_str(name);
+                        line.push_str(&escape_st_ident(name));
                         line.push_str(" := ");
                     }
                     let exp = arg_tys.get(i).and_then(|t| t.as_ref());
@@ -1234,7 +1286,7 @@ impl<'a> Emitter<'a> {
                         line.push_str(", ");
                     }
                     if let Some(name) = &arg.name {
-                        line.push_str(name);
+                        line.push_str(&escape_st_ident(name));
                         line.push_str(" := ");
                     }
                     line.push_str(&self.format_expr_typed(&arg.value, 0, None));
@@ -1257,7 +1309,7 @@ impl<'a> Emitter<'a> {
                     if i > 0 {
                         line.push_str(", ");
                     }
-                    line.push_str(pname);
+                    line.push_str(&escape_st_ident(pname));
                     line.push_str(" := ");
                     let exp = inst_ty
                         .as_ref()
@@ -1387,6 +1439,7 @@ impl<'a> Emitter<'a> {
             } => {
                 self.relocate_remaining_inner(&inner_comments, indent);
                 let counter_ty = self.lookup_var_type(counter);
+                let cnt = escape_st_ident(counter);
                 let from_s = self.format_expr_typed(from, 0, counter_ty.as_ref());
                 let to_s = self.format_expr_typed(to, 0, counter_ty.as_ref());
                 let step_s = self.format_expr_typed(step, 0, counter_ty.as_ref());
@@ -1396,7 +1449,7 @@ impl<'a> Emitter<'a> {
                         Some(s) if s > 0 => {
                             self.push_indent(indent);
                             self.out.push_str("FOR ");
-                            self.out.push_str(counter);
+                            self.out.push_str(&cnt);
                             self.out.push_str(" := ");
                             self.out.push_str(&from_s);
                             self.out.push_str(" TO (");
@@ -1419,7 +1472,7 @@ impl<'a> Emitter<'a> {
                         Some(s) if s < 0 => {
                             self.push_indent(indent);
                             self.out.push_str("FOR ");
-                            self.out.push_str(counter);
+                            self.out.push_str(&cnt);
                             self.out.push_str(" := ");
                             self.out.push_str(&from_s);
                             self.out.push_str(" TO (");
@@ -1444,19 +1497,19 @@ impl<'a> Emitter<'a> {
                                 Some(TypeRef::Scalar { ty }) if ty.is_unsigned_int()
                             );
                             self.push_indent(indent);
-                            self.out.push_str(&format!("{counter} := {from_s};\n"));
+                            self.out.push_str(&format!("{cnt} := {from_s};\n"));
                             self.push_indent(indent);
                             if is_unsigned {
                                 self.out.push_str(&format!(
-                                    "WHILE ({step_s} > 0) AND ({counter} < {to_s}) DO\n"
+                                    "WHILE ({step_s} > 0) AND ({cnt} < {to_s}) DO\n"
                                 ));
                             } else {
                                 self.out.push_str(&format!(
-                                    "WHILE (({step_s} > 0) AND ({counter} < {to_s})) OR (({step_s} < 0) AND ({counter} > {to_s})) DO\n"
+                                    "WHILE (({step_s} > 0) AND ({cnt} < {to_s})) OR (({step_s} < 0) AND ({cnt} > {to_s})) DO\n"
                                 ));
                             }
                             self.last_line_was_line_comment = false;
-                            let step_stmt = format!("{counter} := {counter} + {step_s};");
+                            let step_stmt = format!("{cnt} := {cnt} + {step_s};");
                             self.emit_stmts_with_continue_prefix(
                                 body,
                                 &step_stmt,
@@ -1477,7 +1530,7 @@ impl<'a> Emitter<'a> {
                 } else {
                     self.push_indent(indent);
                     self.out.push_str("FOR ");
-                    self.out.push_str(counter);
+                    self.out.push_str(&cnt);
                     self.out.push_str(" := ");
                     self.out.push_str(&from_s);
                     self.out.push_str(" TO ");
@@ -1713,7 +1766,7 @@ impl<'a> Emitter<'a> {
 
     fn write_lvalue_to(&mut self, lv: &LValue, buf: &mut String) {
         match lv {
-            LValue::Var { name, .. } => buf.push_str(name),
+            LValue::Var { name, .. } => buf.push_str(&escape_st_ident(name)),
             LValue::Index { base, index, .. } => {
                 self.write_lvalue_to(base, buf);
                 buf.push('[');
@@ -1723,7 +1776,7 @@ impl<'a> Emitter<'a> {
             LValue::Field { base, field, .. } => {
                 self.write_lvalue_to(base, buf);
                 buf.push('.');
-                buf.push_str(field);
+                buf.push_str(&escape_st_ident(field));
             }
         }
     }
@@ -2169,7 +2222,7 @@ impl<'a> Emitter<'a> {
 
         match &expr.kind {
             ExprKind::Literal(lit) => write_literal(lit, expected, buf),
-            ExprKind::Ident(name) => buf.push_str(name),
+            ExprKind::Ident(name) => buf.push_str(&escape_st_ident(name)),
             ExprKind::Index { base, index } => {
                 let wrap_base = expr_prec(&base.kind) < 110;
                 if wrap_base {
@@ -2193,7 +2246,7 @@ impl<'a> Emitter<'a> {
                     buf.push(')');
                 }
                 buf.push('.');
-                buf.push_str(field);
+                buf.push_str(&escape_st_ident(field));
             }
             ExprKind::MethodCall {
                 receiver,
@@ -2216,7 +2269,7 @@ impl<'a> Emitter<'a> {
                         buf.push_str(", ");
                     }
                     if let Some(name) = &arg.name {
-                        buf.push_str(name);
+                        buf.push_str(&escape_st_ident(name));
                         buf.push_str(" := ");
                     }
                     self.write_expr_to(&arg.value, 0, None, buf);
@@ -2232,7 +2285,7 @@ impl<'a> Emitter<'a> {
                         buf.push_str(", ");
                     }
                     if let Some(name) = &arg.name {
-                        buf.push_str(name);
+                        buf.push_str(&escape_st_ident(name));
                         buf.push_str(" := ");
                     }
                     let exp = arg_tys.get(i).and_then(|t| t.as_ref());
@@ -2744,6 +2797,121 @@ impl<'a> Emitter<'a> {
                 self.last_line_was_line_comment = false;
             }
         }
+    }
+}
+
+/// Escapes IEC 61131-3 ST reserved keywords and elementary data type keywords deterministically
+/// (`string` -> `string_`, `byte` -> `byte_`, `char` -> `char_`).
+fn escape_st_ident(name: &str) -> String {
+    let upper = name.to_ascii_uppercase();
+    let is_reserved = matches!(
+        upper.as_str(),
+        "USING"
+            | "NAMESPACE"
+            | "END_NAMESPACE"
+            | "TYPE"
+            | "END_TYPE"
+            | "STRUCT"
+            | "END_STRUCT"
+            | "PROGRAM"
+            | "END_PROGRAM"
+            | "ORGANIZATION_BLOCK"
+            | "END_ORGANIZATION_BLOCK"
+            | "FUNCTION"
+            | "END_FUNCTION"
+            | "FUNCTION_BLOCK"
+            | "END_FUNCTION_BLOCK"
+            | "VAR_INPUT"
+            | "VAR_OUTPUT"
+            | "VAR_IN_OUT"
+            | "VAR"
+            | "VAR_TEMP"
+            | "VAR_GLOBAL"
+            | "END_VAR"
+            | "CONSTANT"
+            | "RETAIN"
+            | "PERSISTENT"
+            | "AT"
+            | "ARRAY"
+            | "OF"
+            | "IF"
+            | "THEN"
+            | "ELSIF"
+            | "ELSE"
+            | "END_IF"
+            | "CASE"
+            | "END_CASE"
+            | "FOR"
+            | "TO"
+            | "BY"
+            | "DO"
+            | "END_FOR"
+            | "WHILE"
+            | "END_WHILE"
+            | "REPEAT"
+            | "UNTIL"
+            | "END_REPEAT"
+            | "EXIT"
+            | "CONTINUE"
+            | "RETURN"
+            | "AND"
+            | "OR"
+            | "XOR"
+            | "NOT"
+            | "MOD"
+            | "SHL"
+            | "SHR"
+            | "BIT_AND"
+            | "BIT_XOR"
+            | "BIT_OR"
+            | "BIT_NOT"
+            | "METHOD"
+            | "END_METHOD"
+            | "INTERFACE"
+            | "END_INTERFACE"
+            | "EXTENDS"
+            | "IMPLEMENTS"
+            | "POINTER"
+            | "REF_TO"
+            | "TRUE"
+            | "FALSE"
+            | "PUBLIC"
+            | "PRIVATE"
+            | "PROTECTED"
+            | "BOOL"
+            | "SINT"
+            | "INT"
+            | "DINT"
+            | "LINT"
+            | "USINT"
+            | "UINT"
+            | "UDINT"
+            | "ULINT"
+            | "BYTE"
+            | "WORD"
+            | "DWORD"
+            | "LWORD"
+            | "REAL"
+            | "LREAL"
+            | "TIME"
+            | "STRING"
+            | "WSTRING"
+            | "CHAR"
+            | "WCHAR"
+            | "DATE"
+            | "TOD"
+            | "DT"
+            | "LTIME"
+            | "LTOD"
+            | "LDT"
+            | "VOID"
+            | "ANALOG"
+            | "DUTY"
+    );
+    if is_reserved {
+        format!("{name}_")
+    } else {
+        name.to_owned()
     }
 }
 

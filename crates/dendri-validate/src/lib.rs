@@ -1290,7 +1290,7 @@ fn validate_oop_contracts(
                     for (actual_p, expected_p) in impl_def.params.iter().zip(req_sig.params.iter())
                     {
                         if actual_p.direction != expected_p.direction
-                            || actual_p.ty != expected_p.ty
+                            || !validate_types::types_compatible(&expected_p.ty, &actual_p.ty)
                         {
                             env.push_diag(
                                 bag,
@@ -1308,7 +1308,7 @@ fn validate_oop_contracts(
                         }
                     }
                 }
-                if impl_def.return_type != req_sig.return_type {
+                if !validate_types::types_compatible(&req_sig.return_type, &impl_def.return_type) {
                     env.push_diag(
                         bag,
                         ErrorCode::ErrReturnTypeMismatch,

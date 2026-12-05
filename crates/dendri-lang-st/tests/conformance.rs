@@ -3770,3 +3770,162 @@ END_PROGRAM
         diag_bag.all()
     );
 }
+
+#[test]
+fn st_phase4_string_primitives_subfb_composition_and_arrays() {
+    use dendri_ast::{AuthoringLanguage, Board, BoardLayout, ExecutionKind, Project, ProjectMeta};
+    use dendri_validate::{MemoryProfileCatalog, ValidateOptions, validate_project};
+
+    let frontend = StFrontend::new();
+    let ctx = BoardContext::raspberry_pi_pico("pico_st_p4");
+    let src = r#"USING std.iec.*;
+USING std.mpy.*;
+
+FUNCTION_BLOCK LcdApi
+    VAR CONSTANT
+        LCD_CLR : DINT := 1;
+    END_VAR
+    VAR
+        backlight : BOOL := TRUE;
+        last_ord : DINT := 0;
+    END_VAR
+
+    METHOD PROTECTED hal_write_data
+        VAR_INPUT
+            byte_val : DINT;
+        END_VAR
+        THIS^.last_ord := byte_val;
+    END_METHOD
+
+    METHOD PUBLIC putchar
+        VAR_INPUT
+            ch : STRING;
+        END_VAR
+        IF ch = '$L' THEN
+            THIS^.hal_write_data(10);
+        ELSE
+            THIS^.hal_write_data(STR_ORD(ch));
+        END_IF;
+    END_METHOD
+
+    METHOD PUBLIC putstr
+        VAR_INPUT
+            text : STRING;
+        END_VAR
+        VAR_TEMP
+            i : DINT;
+            ch : STRING;
+        END_VAR
+        FOR i := 0 TO (STR_LEN(text) - 1) DO
+            ch := STR_CHAR_AT(text, i);
+            THIS^.putchar(ch);
+        END_FOR;
+    END_METHOD
+
+    METHOD PUBLIC custom_char
+        VAR_INPUT
+            loc : DINT;
+            charmap : ARRAY[0..7] OF DINT;
+        END_VAR
+        VAR_TEMP
+            i : DINT;
+        END_VAR
+        FOR i := 0 TO 7 DO
+            THIS^.hal_write_data(charmap[i] + loc);
+        END_FOR;
+    END_METHOD
+END_FUNCTION_BLOCK
+
+FUNCTION_BLOCK I2cLcd EXTENDS LcdApi
+    VAR
+        _bus : DINT := 0;
+        _addr : DINT := 39;
+    END_VAR
+
+    METHOD PUBLIC init
+        VAR_INPUT
+            bus_id : DINT;
+            addr : DINT := 39;
+        END_VAR
+        THIS^._bus := bus_id;
+        THIS^._addr := addr;
+        I2C_WRITE_BYTE(THIS^._bus, THIS^._addr, THIS^.LCD_CLR);
+    END_METHOD
+END_FUNCTION_BLOCK
+
+FUNCTION_BLOCK LcdDisplay
+    VAR
+        _lcd : I2cLcd;
+    END_VAR
+
+    METHOD PUBLIC init
+        VAR_INPUT
+            bus_id : DINT;
+        END_VAR
+        THIS^._lcd.init(bus_id);
+    END_METHOD
+
+    METHOD PUBLIC show_status
+        VAR_INPUT
+            sp : DINT;
+        END_VAR
+        THIS^._lcd.putstr(STR_CONCAT(STR_CONCAT('Pret: ', INT_TO_STR_PAD(sp, 3)), 'cm$L'));
+    END_METHOD
+END_FUNCTION_BLOCK
+
+VAR_GLOBAL
+    disp : LcdDisplay;
+END_VAR
+
+PROGRAM OB_STARTUP
+    disp.init(0);
+END_PROGRAM
+
+PROGRAM OB_MAIN
+    disp.show_status(50);
+END_PROGRAM
+"#;
+
+    let parsed = frontend
+        .parse(src, &ctx)
+        .expect("ST Phase 4 must parse cleanly");
+    let _reparsed = verify_frontend_roundtrip(&frontend, &parsed.value, &ctx)
+        .expect("ST Phase 4 roundtrip must be lossless");
+
+    let board = Board {
+        id: "pico_st_p4".to_owned(),
+        profile: "raspberry-pi-pico".to_owned(),
+        authoring_language: AuthoringLanguage::St,
+        execution: ExecutionKind::Cooperative,
+        scan_period_us: None,
+        layout: BoardLayout::default(),
+        program: parsed.value.program,
+        comments: parsed.value.comments,
+        assumptions: parsed.value.assumptions,
+        presentation: parsed.value.presentation,
+        span: Span::default(),
+    };
+    let project = Project {
+        meta: ProjectMeta {
+            schema_version: "2.0".to_owned(),
+            asl_version: "0.1.0".to_owned(),
+            requires: vec!["asl-core@1".to_owned(), "asl-oop@1".to_owned()],
+            name: "StPhase4Strings".to_owned(),
+            author: "Test".to_owned(),
+            description: "ST Phase 4 string primitives and sub-FB composition".to_owned(),
+        },
+        libraries: Vec::new(),
+        packs: Vec::new(),
+        boards: vec![board],
+        components: Vec::new(),
+        wires: Vec::new(),
+        comments: Vec::new(),
+    };
+    let cat = MemoryProfileCatalog::builtin_reference();
+    let diag_bag = validate_project(&project, &cat, &ValidateOptions::default());
+    assert!(
+        !diag_bag.has_errors(),
+        "expected zero validation errors for ST Phase 4, got: {:?}",
+        diag_bag.all()
+    );
+}

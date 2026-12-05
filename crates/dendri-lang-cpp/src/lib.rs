@@ -63,8 +63,34 @@ impl LanguageFrontend for CppFrontend {
 
     fn parse(&self, src: &str, ctx: &BoardContext) -> FrontendResult<BoardProgramBundle> {
         let lexed = lexer::lex_cpp(src, &ctx.board_id)?;
-        let unit = parser::parse_cpp_tokens(src, &lexed.tokens, &ctx.board_id)?;
-        sema::lower_and_check(src, &unit, &lexed, ctx)
+        if ctx.sibling_modules.is_empty() {
+            let unit = parser::parse_cpp_tokens(src, &lexed.tokens, &ctx.board_id)?;
+            return sema::lower_and_check(src, &unit, &lexed, ctx);
+        }
+        let mut known_types = BTreeSet::new();
+        for sib in &ctx.sibling_modules {
+            for (s, _) in &sib.structs {
+                known_types.insert(s.clone());
+            }
+            for (e, _, _) in &sib.enums {
+                known_types.insert(e.clone());
+            }
+            for (i, _, _) in &sib.interfaces {
+                known_types.insert(i.clone());
+            }
+            for fb in &sib.fbs {
+                known_types.insert(fb.name.clone());
+            }
+        }
+        let unit = parser::parse_cpp_tokens_with_known_types(
+            src,
+            &lexed.tokens,
+            &ctx.board_id,
+            &known_types,
+        )?;
+        let mut externals = sema::ExternalCppDecls::default();
+        externals.absorb_siblings(&ctx.sibling_modules);
+        sema::lower_and_check_with_externals(src, &unit, &lexed, ctx, &externals)
     }
 
     fn emit(&self, bundle: &BoardProgramBundle, ctx: &BoardContext) -> FrontendResult<String> {
@@ -144,11 +170,12 @@ pub fn parse_multi_file_sketch(
         }
     }
 
-    // Parse each `.h` / `.cpp` module unit pair first so exported structs, enums, constants,
-    // and function signatures are visible to sibling modules and the `.ino` / `main.cpp` entry point!
-    let mut mod_stems: Vec<String> = header_tabs.keys().chain(cpp_tabs.keys()).cloned().collect();
-    mod_stems.sort();
-    mod_stems.dedup();
+    // Parse each `.h` / `.cpp` module unit pair in topological `#include` order so base headers
+    // (e.g. `drivers/pico_i2c_lcd.h`, `actuators/base.h`) always lower before modules that include them.
+    let mut raw_stems: Vec<String> = header_tabs.keys().chain(cpp_tabs.keys()).cloned().collect();
+    raw_stems.sort();
+    raw_stems.dedup();
+    let mod_stems = sort_cpp_modules_by_includes(&raw_stems, &header_tabs, &cpp_tabs);
 
     // Pre-scan all headers/sources for top-level struct & enum names so parser recognizes types
     // declared in sibling headers.
@@ -331,7 +358,8 @@ pub fn emit_multi_file_sketch(
         assumptions: bundle.assumptions.clone(),
         presentation: bundle.presentation.clone(),
     };
-    let root_out = fe.emit(&root_bundle, ctx)?;
+    let root_ctx = ctx.with_sibling_modules(&bundle.program.modules, None);
+    let root_out = fe.emit(&root_bundle, &root_ctx)?;
     diagnostics.extend(root_out.diagnostics);
     let ino_name = format!("{}.ino", ctx.board_id);
     files.insert(ino_name, root_out.value);
@@ -359,6 +387,7 @@ pub fn emit_multi_file_sketch(
                 c
             })
             .collect();
+        let mod_ctx = ctx.with_sibling_modules(&bundle.program.modules, Some(&m.name));
         let mod_bundle = BoardProgramBundle {
             program: BoardProgram {
                 imports: m.imports.clone(),
@@ -375,7 +404,7 @@ pub fn emit_multi_file_sketch(
                 ..BoardPresentation::default()
             },
         };
-        let mod_out = fe.emit(&mod_bundle, ctx)?;
+        let mod_out = fe.emit(&mod_bundle, &mod_ctx)?;
         diagnostics.extend(mod_out.diagnostics);
 
         let rel = bundle
@@ -393,6 +422,97 @@ pub fn emit_multi_file_sketch(
     }
 
     Ok(FrontendOutput::with_diagnostics(files, diagnostics))
+}
+
+fn sort_cpp_modules_by_includes(
+    stems: &[String],
+    header_tabs: &BTreeMap<String, (&str, &str)>,
+    cpp_tabs: &BTreeMap<String, (&str, &str)>,
+) -> Vec<String> {
+    let stem_set: BTreeSet<&str> = stems.iter().map(String::as_str).collect();
+    let mut deps_by_mod: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut rev_deps: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for s in stems {
+        deps_by_mod.insert(s.clone(), BTreeSet::new());
+    }
+
+    for s in stems {
+        let parent_prefix = s.rsplit_once('.').map(|(p, _)| p);
+        let srcs = [
+            header_tabs.get(s).map(|(_, src)| *src),
+            cpp_tabs.get(s).map(|(_, src)| *src),
+        ];
+        for src in srcs.into_iter().flatten() {
+            for line in src.lines() {
+                let trimmed = line.trim_start();
+                let Some(rest) = trimmed.strip_prefix("#include") else {
+                    continue;
+                };
+                let rest = rest.trim_start();
+                let Some(after_q) = rest.strip_prefix('"') else {
+                    continue;
+                };
+                let Some(end_q) = after_q.find('"') else {
+                    continue;
+                };
+                let Some(inc_path) = after_q.get(..end_q) else {
+                    continue;
+                };
+                let raw_dep = module_name_from_path(inc_path);
+                let resolved = if stem_set.contains(raw_dep.as_str()) {
+                    Some(raw_dep)
+                } else if let Some(prefix) = parent_prefix {
+                    let sib = format!("{prefix}.{raw_dep}");
+                    if stem_set.contains(sib.as_str()) {
+                        Some(sib)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(dep) = resolved
+                    && dep != *s
+                    && let Some(entry) = deps_by_mod.get_mut(s)
+                    && entry.insert(dep.clone())
+                {
+                    rev_deps.entry(dep).or_default().push(s.clone());
+                }
+            }
+        }
+    }
+
+    let mut in_deg: BTreeMap<String, usize> = deps_by_mod
+        .iter()
+        .map(|(k, ds)| (k.clone(), ds.len()))
+        .collect();
+    let mut ready: BTreeSet<String> = in_deg
+        .iter()
+        .filter(|(_, d)| **d == 0)
+        .map(|(k, _)| k.clone())
+        .collect();
+    let mut ordered = Vec::with_capacity(stems.len());
+    while let Some(next) = ready.pop_first() {
+        ordered.push(next.clone());
+        if let Some(dependents) = rev_deps.get(&next) {
+            for dep_mod in dependents {
+                if let Some(deg) = in_deg.get_mut(dep_mod) {
+                    *deg = deg.saturating_sub(1);
+                    if *deg == 0 {
+                        ready.insert(dep_mod.clone());
+                    }
+                }
+            }
+        }
+    }
+    if ordered.len() < stems.len() {
+        for s in stems {
+            if !ordered.contains(s) {
+                ordered.push(s.clone());
+            }
+        }
+    }
+    ordered
 }
 
 fn collect_module_node_ids(module: &ModuleDecl, out: &mut BTreeSet<NodeId>) {

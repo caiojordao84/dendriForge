@@ -126,6 +126,9 @@ pub fn parse_multi_file_project(
                         external_types
                             .method_returns
                             .insert((name.clone(), m.name.clone()), m.return_type.clone());
+                        external_types
+                            .method_params
+                            .insert((name.clone(), m.name.clone()), m.params.clone());
                     }
                 }
                 TypeDecl::Struct { name, .. } => {
@@ -170,6 +173,32 @@ pub fn parse_multi_file_project(
                         }
                     }
                     external_types.fb_fields.insert(pou.name.clone(), fields);
+                    if let Some(base_fb) = external_types.fb_extends.get(&pou.name).cloned() {
+                        let base_rets: Vec<(String, TypeRef)> = external_types
+                            .method_returns
+                            .iter()
+                            .filter(|((owner, _), _)| owner == &base_fb)
+                            .map(|((_, m), r)| (m.clone(), r.clone()))
+                            .collect();
+                        for (m, r) in base_rets {
+                            external_types
+                                .method_returns
+                                .entry((pou.name.clone(), m))
+                                .or_insert(r);
+                        }
+                        let base_params: Vec<(String, Vec<dendri_ast::ParamDecl>)> = external_types
+                            .method_params
+                            .iter()
+                            .filter(|((owner, _), _)| owner == &base_fb)
+                            .map(|((_, m), ps)| (m.clone(), ps.clone()))
+                            .collect();
+                        for (m, ps) in base_params {
+                            external_types
+                                .method_params
+                                .entry((pou.name.clone(), m))
+                                .or_insert(ps);
+                        }
+                    }
                 }
                 dendri_ast::PouKind::Fc { .. } => {
                     external_types.funcs.insert(pou.name.clone());
@@ -185,6 +214,9 @@ pub fn parse_multi_file_project(
                     external_types
                         .method_returns
                         .insert((owner_fb.clone(), pou.name.clone()), return_type.clone());
+                    external_types
+                        .method_params
+                        .insert((owner_fb.clone(), pou.name.clone()), pou.params.clone());
                 }
                 dendri_ast::PouKind::Ob { .. } => {}
             }
@@ -245,14 +277,33 @@ pub fn parse_multi_file_project(
 
     for (idx, (rel_path, mod_name, mut mod_out)) in parsed_non_entry.into_iter().enumerate() {
         // Strip Foreign stub of static wiring factory functions that were 100% lowered into
-        // `main.py`'s concrete globals + `OB_STARTUP` `.init(...)` calls.
+        // `main.py`'s concrete globals + `OB_STARTUP` `.init(...)` calls, re-anchoring any
+        // comments attached to stripped stubs onto the module board anchor cleanly.
+        let mut stripped_ids: BTreeSet<NodeId> = BTreeSet::new();
         mod_out.value.program.types.retain(|td| {
-            !matches!(
-                td,
-                TypeDecl::Foreign { name: Some(fn_name), .. }
-                    if fully_lowered_factories.contains(&(mod_name.clone(), fn_name.clone()))
-            )
+            if let TypeDecl::Foreign {
+                id,
+                name: Some(fn_name),
+                ..
+            } = td
+                && fully_lowered_factories.contains(&(mod_name.clone(), fn_name.clone()))
+            {
+                stripped_ids.insert(id.clone());
+                return false;
+            }
+            true
         });
+        if !stripped_ids.is_empty() {
+            for comment in &mut mod_out.value.comments {
+                if let CommentAnchor::Node { id } = &comment.anchor
+                    && stripped_ids.contains(id)
+                {
+                    comment.anchor = CommentAnchor::Board {
+                        id: ctx.board_id.clone(),
+                    };
+                }
+            }
+        }
         main_out.diagnostics.extend(mod_out.diagnostics);
 
         let mod_num = idx.saturating_add(1);
@@ -372,35 +423,21 @@ pub fn emit_multi_file_project(
         .cloned()
         .collect();
 
-    let module_stubs: Vec<ModuleDecl> = bundle
-        .program
-        .modules
-        .iter()
-        .map(|m| ModuleDecl {
-            id: m.id.clone(),
-            name: m.name.clone(),
-            imports: Vec::new(),
-            exports: m.exports.clone(),
-            types: Vec::new(),
-            data: Vec::new(),
-            pous: Vec::new(),
-            span: m.span,
-        })
-        .collect();
+    let root_ctx = ctx.with_sibling_modules(&bundle.program.modules, None);
     let root_bundle = BoardProgramBundle {
         program: BoardProgram {
             imports: bundle.program.imports.clone(),
             hardware: bundle.program.hardware.clone(),
             types: bundle.program.types.clone(),
             data: bundle.program.data.clone(),
-            modules: module_stubs,
+            modules: Vec::new(),
             pous: bundle.program.pous.clone(),
         },
         comments: root_comments,
         assumptions: bundle.assumptions.clone(),
         presentation: bundle.presentation.clone(),
     };
-    let (root_src, root_diags) = emitter::emit_micropython(&root_bundle, ctx)?;
+    let (root_src, root_diags) = emitter::emit_micropython(&root_bundle, &root_ctx)?;
     diagnostics.extend(root_diags);
     let root_path = infer_root_entry_path(bundle);
     files.insert(root_path, root_src);
@@ -430,6 +467,7 @@ pub fn emit_multi_file_project(
             })
             .collect();
 
+        let mod_ctx = ctx.with_sibling_modules(&bundle.program.modules, Some(&m.name));
         let mod_bundle = BoardProgramBundle {
             program: BoardProgram {
                 imports: m.imports.clone(),
@@ -446,7 +484,7 @@ pub fn emit_multi_file_project(
                 ..BoardPresentation::default()
             },
         };
-        let (mod_src, mod_diags) = emitter::emit_micropython(&mod_bundle, ctx)?;
+        let (mod_src, mod_diags) = emitter::emit_micropython(&mod_bundle, &mod_ctx)?;
         diagnostics.extend(mod_diags);
 
         let rel_path = rel_path_for_module(m, &bundle.presentation.origin_files);

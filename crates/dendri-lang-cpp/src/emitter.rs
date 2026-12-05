@@ -12,8 +12,8 @@ use crate::board_pins::{
     default_pwm_codec_id, hardware_label_to_cpp_arg, is_implicit_pin_label, port_to_cpp_pin_expr,
 };
 use crate::types::{
-    cast_target_type_from_callee, format_cpp_param, format_cpp_var_declarator, scalar_to_cpp_type,
-    type_ref_to_cpp_type_name,
+    cast_target_type_from_callee, escape_cpp_ident, format_cpp_param, format_cpp_var_declarator,
+    scalar_to_cpp_type, type_ref_to_cpp_type_name,
 };
 use dendri_ast::{
     AccessModifier, ActionQualifier, BinaryOp, CallArg, CasePattern, Codec, CodecError, CodecKind,
@@ -437,6 +437,38 @@ impl<'a> Emitter<'a> {
                     }
                 }
                 TypeDecl::Struct { .. } | TypeDecl::Enum { .. } | TypeDecl::Foreign { .. } => {}
+            }
+        }
+        // Absorb sibling module inheritance & interface signatures so cross-module base classes
+        // emit `virtual` methods and cross-module interface implementations emit `override`.
+        for m in &prog.modules {
+            for td in &m.types {
+                match td {
+                    TypeDecl::Extends { base_fb, .. } => {
+                        extended_bases.insert(base_fb.clone());
+                    }
+                    TypeDecl::Interface { name, methods, .. } => {
+                        let entry = iface_methods.entry(name.clone()).or_default();
+                        for sig in methods {
+                            entry.insert(sig.name.clone());
+                        }
+                    }
+                    TypeDecl::Struct { .. }
+                    | TypeDecl::Enum { .. }
+                    | TypeDecl::Implements { .. }
+                    | TypeDecl::Foreign { .. } => {}
+                }
+            }
+        }
+        for sib in &self.ctx.sibling_modules {
+            for (_, base_fb) in &sib.fb_extends {
+                extended_bases.insert(base_fb.clone());
+            }
+            for (iname, _, methods) in &sib.interfaces {
+                let entry = iface_methods.entry(iname.clone()).or_default();
+                for sig in methods {
+                    entry.insert(sig.name.clone());
+                }
             }
         }
 
@@ -1150,7 +1182,8 @@ impl<'a> Emitter<'a> {
                     let mut parts = Vec::with_capacity(inputs.len());
                     for (k, v) in inputs {
                         let vs = self.format_expr(v)?;
-                        parts.push(format!(".{k} = {vs}"));
+                        let ke = escape_cpp_ident(k);
+                        parts.push(format!(".{ke} = {vs}"));
                     }
                     self.out
                         .push_str(&format!("{inst}({{{}}})", parts.join(", ")));
@@ -1282,6 +1315,7 @@ impl<'a> Emitter<'a> {
                 inclusive,
                 body,
             } => {
+                let cnt = escape_cpp_ident(counter);
                 let from_s = self.format_expr(from)?;
                 let to_s = self.format_expr(to)?;
                 let is_neg_step = matches!(step.kind, ExprKind::Literal(Literal::Int(k)) if k < 0)
@@ -1299,15 +1333,15 @@ impl<'a> Emitter<'a> {
                     (true, true) => ">=",
                 };
                 let step_s = match &step.kind {
-                    ExprKind::Literal(Literal::Int(1)) => format!("{counter}++"),
-                    ExprKind::Literal(Literal::Int(-1)) => format!("{counter}--"),
+                    ExprKind::Literal(Literal::Int(1)) => format!("{cnt}++"),
+                    ExprKind::Literal(Literal::Int(-1)) => format!("{cnt}--"),
                     ExprKind::Literal(Literal::Int(k)) if *k < 0 => {
-                        format!("{counter} -= {}", k.unsigned_abs())
+                        format!("{cnt} -= {}", k.unsigned_abs())
                     }
                     ExprKind::Unary {
                         op: UnaryOp::Neg,
                         operand,
-                    } => format!("{counter} -= {}", self.format_expr(operand)?),
+                    } => format!("{cnt} -= {}", self.format_expr(operand)?),
                     ExprKind::Literal(_)
                     | ExprKind::Ident(_)
                     | ExprKind::Index { .. }
@@ -1320,12 +1354,12 @@ impl<'a> Emitter<'a> {
                     }
                     | ExprKind::Binary { .. }
                     | ExprKind::Foreign { .. } => {
-                        format!("{counter} += {}", self.format_expr(step)?)
+                        format!("{cnt} += {}", self.format_expr(step)?)
                     }
                 };
                 self.push_indent(indent);
                 self.out.push_str(&format!(
-                    "for ({counter} = {from_s}; {counter} {cmp} {to_s}; {step_s}) {{\n"
+                    "for ({cnt} = {from_s}; {cnt} {cmp} {to_s}; {step_s}) {{\n"
                 ));
                 for s in body {
                     self.emit_stmt(s, indent.saturating_add(1))?;
@@ -1632,6 +1666,39 @@ impl<'a> Emitter<'a> {
                     return Ok(format!("i2cWriteByte({bus_s}, {addr_s}, {data_s})"));
                 }
             }
+            "STR_LEN" => {
+                if let Some(a0) = args.first() {
+                    let s = self.format_expr(&a0.value)?;
+                    return Ok(format!("strLen({s})"));
+                }
+            }
+            "STR_CHAR_AT" => {
+                if let (Some(a0), Some(a1)) = (args.first(), args.get(1)) {
+                    let s = self.format_expr(&a0.value)?;
+                    let i = self.format_expr(&a1.value)?;
+                    return Ok(format!("strCharAt({s}, {i})"));
+                }
+            }
+            "STR_ORD" => {
+                if let Some(a0) = args.first() {
+                    let s = self.format_expr(&a0.value)?;
+                    return Ok(format!("strOrd({s})"));
+                }
+            }
+            "STR_CONCAT" => {
+                if let (Some(a0), Some(a1)) = (args.first(), args.get(1)) {
+                    let s0 = self.format_expr(&a0.value)?;
+                    let s1 = self.format_expr(&a1.value)?;
+                    return Ok(format!("strConcat({s0}, {s1})"));
+                }
+            }
+            "INT_TO_STR_PAD" => {
+                if let (Some(a0), Some(a1)) = (args.first(), args.get(1)) {
+                    let v = self.format_expr(&a0.value)?;
+                    let w = self.format_expr(&a1.value)?;
+                    return Ok(format!("intToStrPad({v}, {w})"));
+                }
+            }
             "ADC_CODE" => {
                 if let Some(pin_arg) = args.first() {
                     let pin_s = self.format_pin_expr(&pin_arg.value)?;
@@ -1763,7 +1830,7 @@ impl<'a> Emitter<'a> {
                 if name == "THIS" {
                     Ok("(*this)".to_owned())
                 } else {
-                    Ok(name.clone())
+                    Ok(escape_cpp_ident(name))
                 }
             }
             LValue::Index { base, index, .. } => {
@@ -1772,15 +1839,16 @@ impl<'a> Emitter<'a> {
                 Ok(format!("{b}[{i}]"))
             }
             LValue::Field { base, field, .. } => {
+                let f = escape_cpp_ident(field);
                 if matches!(base.as_ref(), LValue::Var { name, .. } if name == "THIS") {
-                    Ok(format!("this->{field}"))
+                    Ok(format!("this->{f}"))
                 } else if matches!(base.as_ref(), LValue::Var { name, .. } if name == "SUPER")
                     && let Some(base_fb) = &self.current_fb_base
                 {
-                    Ok(format!("{base_fb}::{field}"))
+                    Ok(format!("{base_fb}::{f}"))
                 } else {
                     let b = self.format_lvalue(base)?;
-                    Ok(format!("{b}.{field}"))
+                    Ok(format!("{b}.{f}"))
                 }
             }
         }
@@ -1806,7 +1874,7 @@ impl<'a> Emitter<'a> {
                         hardware_label_to_cpp_arg(name, pin)
                     ))
                 } else {
-                    Ok(name.clone())
+                    Ok(escape_cpp_ident(name))
                 }
             }
             ExprKind::Index { base, index } => {
@@ -1815,15 +1883,16 @@ impl<'a> Emitter<'a> {
                 Ok(format!("{b}[{i}]"))
             }
             ExprKind::Field { base, field } => {
+                let f = escape_cpp_ident(field);
                 if matches!(&base.kind, ExprKind::Ident(n) if n == "THIS") {
-                    Ok(format!("this->{field}"))
+                    Ok(format!("this->{f}"))
                 } else if matches!(&base.kind, ExprKind::Ident(n) if n == "SUPER")
                     && let Some(base_fb) = &self.current_fb_base
                 {
-                    Ok(format!("{base_fb}::{field}"))
+                    Ok(format!("{base_fb}::{f}"))
                 } else {
                     let b = self.format_expr(base)?;
-                    Ok(format!("{b}.{field}"))
+                    Ok(format!("{b}.{f}"))
                 }
             }
             ExprKind::Call { callee, args } => self.format_expr_call(callee, args),

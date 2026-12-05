@@ -13,10 +13,10 @@
 use dendri_ast::{
     Assumption, Board, BoardPresentation, Comment, CommentAnchor,
     CommentPlacement as AstCommentPlacement, DataDecl, HardwareBinding, LadderCell, LadderCellKind,
-    ModuleDecl, NodeId, Pou, PouBody, Stmt, StmtKind, TypeDecl,
+    ModuleDecl, NodeId, ParamDecl, Pou, PouBody, PouKind, Stmt, StmtKind, TypeDecl,
 };
 use dendri_frontend_core::{
-    BoardContext, BoardProgramBundle, LanguageFrontend, matches_comment_with_ctx,
+    BoardContext, BoardProgramBundle, LanguageFrontend, LanguageId, matches_comment_with_ctx,
     normalize_eol_to_lf, orphan_comments_for_deleted_nodes,
 };
 use dendri_span::{Diagnostic, ErrorCode};
@@ -305,6 +305,8 @@ pub(crate) fn merge_bundle_into_board(
         );
     }
 
+    let preserve_defaults = frontend.id() == LanguageId::Rust;
+
     // 3. Types (preserves untouched Struct, Enum, and Decl::Foreign)
     for inc_td in &parsed.program.types {
         merge_type_decl(
@@ -313,6 +315,7 @@ pub(crate) fn merge_bundle_into_board(
             &parsed_nodes,
             &mut claimed_targets,
             &mut id_remap,
+            preserve_defaults,
         );
     }
 
@@ -337,6 +340,7 @@ pub(crate) fn merge_bundle_into_board(
                 &parsed_nodes,
                 &mut claimed_targets,
                 &mut id_remap,
+                preserve_defaults,
             );
             record_new_pou_membership(&merged, &mut new_edited_pou_of);
             updated_pous.push(merged.name.clone());
@@ -356,6 +360,7 @@ pub(crate) fn merge_bundle_into_board(
                 &parsed_nodes,
                 &mut claimed_targets,
                 &mut id_remap,
+                preserve_defaults,
             );
             record_new_pou_membership(&merged, &mut new_edited_pou_of);
             updated_pous.push(merged.name.clone());
@@ -394,6 +399,7 @@ pub(crate) fn merge_bundle_into_board(
                     &parsed_nodes,
                     &mut claimed_targets,
                     &mut id_remap,
+                    preserve_defaults,
                 );
             }
             for inc_data in &inc_mod.data {
@@ -419,6 +425,7 @@ pub(crate) fn merge_bundle_into_board(
                         &parsed_nodes,
                         &mut claimed_targets,
                         &mut id_remap,
+                        preserve_defaults,
                     );
                     record_new_pou_membership(&merged, &mut new_edited_pou_of);
                     updated_pous.push(merged.name.clone());
@@ -531,15 +538,119 @@ pub(crate) const fn type_decl_id(td: &TypeDecl) -> &NodeId {
     }
 }
 
-fn type_decl_name(td: &TypeDecl) -> Option<&str> {
-    match td {
-        TypeDecl::Struct { name, .. }
-        | TypeDecl::Enum { name, .. }
-        | TypeDecl::Interface { name, .. } => Some(name.as_str()),
-        TypeDecl::Extends { fb_name, .. } | TypeDecl::Implements { fb_name, .. } => {
-            Some(fb_name.as_str())
+fn type_decl_identity_matches(a: &TypeDecl, b: &TypeDecl) -> bool {
+    match (a, b) {
+        (TypeDecl::Struct { name: na, .. }, TypeDecl::Struct { name: nb, .. })
+        | (TypeDecl::Enum { name: na, .. }, TypeDecl::Enum { name: nb, .. })
+        | (TypeDecl::Interface { name: na, .. }, TypeDecl::Interface { name: nb, .. }) => na == nb,
+        (TypeDecl::Extends { fb_name: na, .. }, TypeDecl::Extends { fb_name: nb, .. })
+        | (TypeDecl::Implements { fb_name: na, .. }, TypeDecl::Implements { fb_name: nb, .. }) => {
+            na == nb
         }
-        TypeDecl::Foreign { name, .. } => name.as_deref(),
+        (TypeDecl::Foreign { name: Some(na), .. }, TypeDecl::Foreign { name: Some(nb), .. }) => {
+            na == nb
+        }
+        (
+            TypeDecl::Struct { .. }
+            | TypeDecl::Enum { .. }
+            | TypeDecl::Interface { .. }
+            | TypeDecl::Extends { .. }
+            | TypeDecl::Implements { .. }
+            | TypeDecl::Foreign { .. },
+            TypeDecl::Struct { .. }
+            | TypeDecl::Enum { .. }
+            | TypeDecl::Interface { .. }
+            | TypeDecl::Extends { .. }
+            | TypeDecl::Implements { .. }
+            | TypeDecl::Foreign { .. },
+        ) => false,
+    }
+}
+
+fn pou_identity_matches(a: &Pou, b: &Pou) -> bool {
+    let owner_a = match &a.kind {
+        PouKind::Method { owner_fb, .. } => Some(owner_fb.as_str()),
+        PouKind::Ob { .. } | PouKind::Fc { .. } | PouKind::Fb => None,
+    };
+    let owner_b = match &b.kind {
+        PouKind::Method { owner_fb, .. } => Some(owner_fb.as_str()),
+        PouKind::Ob { .. } | PouKind::Fc { .. } | PouKind::Fb => None,
+    };
+    owner_a == owner_b && a.name == b.name
+}
+
+fn param_types_match_for_default(a: &dendri_ast::TypeRef, b: &dendri_ast::TypeRef) -> bool {
+    a == b
+        || matches!(
+            (a, b),
+            (
+                dendri_ast::TypeRef::Scalar {
+                    ty: dendri_ast::ScalarType::String { .. }
+                },
+                dendri_ast::TypeRef::Scalar {
+                    ty: dendri_ast::ScalarType::String { .. }
+                }
+            )
+        )
+}
+
+fn preserve_param_defaults_slice(existing: &[ParamDecl], incoming: &mut [ParamDecl]) {
+    for (inc_param, old_param) in incoming.iter_mut().zip(existing.iter()) {
+        if inc_param.default_value.is_none()
+            && old_param.default_value.is_some()
+            && inc_param.direction == old_param.direction
+            && param_types_match_for_default(&inc_param.ty, &old_param.ty)
+        {
+            inc_param.default_value = old_param.default_value.clone();
+        }
+    }
+}
+
+/// Preserves [`ParamDecl::default_value`] metadata across edits in frontends whose target
+/// syntax has no default-parameter construct (specifically Rust), so editing a module or POU
+/// in Rust never silently breaks default-argument call sites elsewhere in the board.
+pub(crate) fn preserve_unrepresentable_param_defaults(
+    existing_pous: &[Pou],
+    existing_types: &[TypeDecl],
+    incoming_pous: &mut [Pou],
+    incoming_types: &mut [TypeDecl],
+    lang: LanguageId,
+) {
+    if lang != LanguageId::Rust {
+        return;
+    }
+    for inc_pou in incoming_pous {
+        if let Some(old_pou) = existing_pous
+            .iter()
+            .find(|p| pou_identity_matches(p, inc_pou))
+        {
+            preserve_param_defaults_slice(&old_pou.params, &mut inc_pou.params);
+        }
+    }
+    for inc_td in incoming_types {
+        if let TypeDecl::Interface {
+            name: inc_name,
+            methods: inc_methods,
+            ..
+        } = inc_td
+            && let Some(TypeDecl::Interface {
+                methods: old_methods,
+                ..
+            }) = existing_types.iter().find(|t| match t {
+                TypeDecl::Interface { name, .. } => name == inc_name,
+                TypeDecl::Struct { .. }
+                | TypeDecl::Enum { .. }
+                | TypeDecl::Extends { .. }
+                | TypeDecl::Implements { .. }
+                | TypeDecl::Foreign { .. } => false,
+            })
+        {
+            for inc_m in inc_methods {
+                if let Some(old_m) = old_methods.iter().find(|m| m.name == inc_m.name) {
+                    preserve_param_defaults_slice(&old_m.params, &mut inc_m.params);
+                }
+            }
+        }
     }
 }
 
@@ -644,14 +755,16 @@ fn merge_type_decl(
     parsed_nodes: &BTreeSet<NodeId>,
     claimed_targets: &mut BTreeSet<NodeId>,
     id_remap: &mut BTreeMap<NodeId, NodeId>,
+    preserve_defaults: bool,
 ) {
     let inc_id = type_decl_id(incoming);
-    let inc_name = type_decl_name(incoming);
     let matched_idx = target
         .iter()
-        .position(|t| type_decl_id(t) == inc_id)
+        .position(|t| type_decl_id(t) == inc_id && type_decl_identity_matches(t, incoming))
         .or_else(|| {
-            inc_name.and_then(|name| target.iter().position(|t| type_decl_name(t) == Some(name)))
+            target
+                .iter()
+                .position(|t| type_decl_identity_matches(t, incoming))
         });
 
     if let Some(idx) = matched_idx
@@ -667,6 +780,24 @@ fn merge_type_decl(
             id_remap,
         ) {
             set_type_decl_id(&mut merged, stable);
+        }
+        if preserve_defaults
+            && let (
+                TypeDecl::Interface {
+                    methods: old_methods,
+                    ..
+                },
+                TypeDecl::Interface {
+                    methods: merged_methods,
+                    ..
+                },
+            ) = (&*existing, &mut merged)
+        {
+            for inc_m in merged_methods {
+                if let Some(old_m) = old_methods.iter().find(|m| m.name == inc_m.name) {
+                    preserve_param_defaults_slice(&old_m.params, &mut inc_m.params);
+                }
+            }
         }
         *existing = merged;
     } else {
@@ -706,10 +837,13 @@ fn merge_data_decl(
 }
 
 fn find_pou_mut<'a>(pous: &'a mut [Pou], incoming: &Pou) -> Option<&'a mut Pou> {
-    if let Some(idx) = pous.iter().position(|p| p.id == incoming.id) {
+    if let Some(idx) = pous
+        .iter()
+        .position(|p| p.id == incoming.id && pou_identity_matches(p, incoming))
+    {
         return pous.get_mut(idx);
     }
-    if let Some(idx) = pous.iter().position(|p| p.name == incoming.name) {
+    if let Some(idx) = pous.iter().position(|p| pou_identity_matches(p, incoming)) {
         return pous.get_mut(idx);
     }
     None
@@ -726,7 +860,7 @@ fn find_module_pou_mut<'a>(
             module
                 .pous
                 .iter()
-                .position(|p| p.id == incoming.id)
+                .position(|p| p.id == incoming.id && pou_identity_matches(p, incoming))
                 .map(|pi| (mi, pi))
         })
         .or_else(|| {
@@ -734,7 +868,7 @@ fn find_module_pou_mut<'a>(
                 module
                     .pous
                     .iter()
-                    .position(|p| p.name == incoming.name)
+                    .position(|p| pou_identity_matches(p, incoming))
                     .map(|pi| (mi, pi))
             })
         });
@@ -765,6 +899,7 @@ fn reconcile_pou(
     parsed_nodes: &BTreeSet<NodeId>,
     claimed_targets: &mut BTreeSet<NodeId>,
     id_remap: &mut BTreeMap<NodeId, NodeId>,
+    preserve_defaults: bool,
 ) -> Pou {
     let mut merged = incoming.clone();
     if let Some(stable) = try_remap_stable_id(
@@ -778,6 +913,9 @@ fn reconcile_pou(
     }
     if merged.preferred_view.is_none() {
         merged.preferred_view = existing.preferred_view;
+    }
+    if preserve_defaults {
+        preserve_param_defaults_slice(&existing.params, &mut merged.params);
     }
 
     // Preserve stable NodeIds for semantically named POU locals (`by name`).

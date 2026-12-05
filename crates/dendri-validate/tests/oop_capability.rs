@@ -651,3 +651,150 @@ body_kind = "statements"
     );
     Ok(())
 }
+
+#[test]
+fn phase4_string_primitives_subfb_composition_and_protected_methods_validate() -> Result<(), String>
+{
+    let toml = r#"
+[project]
+schema_version = "2.0"
+asl_version = "0.1.0"
+requires = ["asl-core@1", "asl-oop@1"]
+name = "phase4_string_subfb"
+
+[[boards]]
+id = "pico"
+profile = "raspberry-pi-pico"
+authoring_language = "micropython"
+execution = "cooperative"
+[boards.program]
+imports = ["std.iec.*", "std.mpy.*"]
+
+[[boards.program.types]]
+kind = "extends"
+id = "n_ext1"
+fb_name = "ChildLcd"
+base_fb = "BaseLcd"
+
+[[boards.program.data]]
+id = "n_disp"
+name = "disp"
+scope = "var"
+ty = { kind = "fb", fb_kind = { name = "user", fb_name = "WrapperDisplay" } }
+
+[[boards.program.pous]]
+id = "n_fb_base"
+name = "BaseLcd"
+kind = { pou_kind = "fb" }
+body_kind = "statements"
+[[boards.program.pous.locals]]
+id = "n_b1"
+name = "LCD_CLR"
+scope = "const"
+ty = { kind = "scalar", ty = { name = "dint" } }
+initial = "1"
+[[boards.program.pous.locals]]
+id = "n_b2"
+name = "last_ord"
+scope = "var"
+ty = { kind = "scalar", ty = { name = "dint" } }
+
+[[boards.program.pous]]
+id = "n_m_base_emit"
+name = "_emit_ord"
+kind = { pou_kind = "method", owner_fb = "BaseLcd", access = "protected", return_type = { kind = "void" } }
+body_kind = "statements"
+[[boards.program.pous.params]]
+name = "ch"
+direction = "in"
+ty = { kind = "scalar", ty = { name = "string", max_len = 255 } }
+[[boards.program.pous.body]]
+kind = "assign"
+id = "n_be1"
+target = "THIS.last_ord"
+value = "STR_ORD(ch)"
+
+[[boards.program.pous]]
+id = "n_fb_child"
+name = "ChildLcd"
+kind = { pou_kind = "fb" }
+body_kind = "statements"
+
+[[boards.program.pous]]
+id = "n_m_child_put"
+name = "putstr"
+kind = { pou_kind = "method", owner_fb = "ChildLcd", access = "public", return_type = { kind = "void" } }
+body_kind = "statements"
+[[boards.program.pous.params]]
+name = "text"
+direction = "in"
+ty = { kind = "scalar", ty = { name = "string", max_len = 255 } }
+[[boards.program.pous.locals]]
+id = "n_ci"
+name = "i"
+scope = "temp"
+ty = { kind = "scalar", ty = { name = "dint" } }
+[[boards.program.pous.body]]
+kind = "for"
+id = "n_cf1"
+counter = "i"
+from = "0"
+to = "STR_LEN(text)"
+step = "1"
+inclusive = false
+[[boards.program.pous.body.body]]
+kind = "method_call"
+id = "n_cf2"
+receiver = "THIS"
+method = "_emit_ord"
+args = [{ value = "STR_CHAR_AT(text, i)" }]
+
+[[boards.program.pous]]
+id = "n_fb_wrap"
+name = "WrapperDisplay"
+kind = { pou_kind = "fb" }
+body_kind = "statements"
+[[boards.program.pous.locals]]
+id = "n_w1"
+name = "_lcd"
+scope = "var"
+ty = { kind = "fb", fb_kind = { name = "user", fb_name = "ChildLcd" } }
+
+[[boards.program.pous]]
+id = "n_m_wrap_show"
+name = "show"
+kind = { pou_kind = "method", owner_fb = "WrapperDisplay", access = "public", return_type = { kind = "void" } }
+body_kind = "statements"
+[[boards.program.pous.params]]
+name = "val"
+direction = "in"
+ty = { kind = "scalar", ty = { name = "dint" } }
+[[boards.program.pous.body]]
+kind = "method_call"
+id = "n_ws1"
+receiver = "THIS._lcd"
+method = "putstr"
+args = [{ value = "STR_CONCAT(\"V:\", INT_TO_STR_PAD(val, 3))" }]
+
+[[boards.program.pous]]
+id = "n_ob_main"
+name = "OB_MAIN"
+kind = { pou_kind = "ob", ob = { type = "main" } }
+body_kind = "statements"
+[[boards.program.pous.body]]
+kind = "method_call"
+id = "n_om1"
+receiver = "disp"
+method = "show"
+args = [{ value = "50" }]
+"#;
+    let proj = load_project_str(toml, None).map_err(|e| format!("{e:?}"))?;
+    let cat = MemoryProfileCatalog::builtin_reference();
+    let bag = validate_project(&proj, &cat, &ValidateOptions::default());
+    assert!(
+        bag.all().is_empty(),
+        "expected zero diagnostics for Phase 4 string primitives + sub-FB composition, got: {:#?}",
+        bag.all()
+    );
+    Ok(())
+}

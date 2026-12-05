@@ -1315,3 +1315,366 @@ pub fn main() {
     let reparsed = fe.parse(&emitted, &ctx).expect("re-parse Rust Phase 3 HAL");
     assert!(collect_foreign_sites(&reparsed.value.program).is_empty());
 }
+
+#[test]
+fn rust_phase4_string_primitives_subfb_composition_and_arrays() {
+    use dendri_frontend_core::collect_foreign_sites;
+    let fe = RustFrontend::new();
+    let ctx = BoardContext::raspberry_pi_pico("pico_rs_p4");
+    let src = r#"use dendri_hal::prelude::*;
+
+pub struct LcdApi {
+    pub backlight: bool,
+    pub last_ord: i32,
+}
+
+impl Default for LcdApi {
+    fn default() -> Self {
+        Self {
+            backlight: true,
+            last_ord: 0,
+        }
+    }
+}
+
+impl LcdApi {
+    pub const LCD_CLR: i32 = 1;
+
+    pub(crate) fn hal_write_data(&mut self, byte_val: i32) {
+        self.last_ord = byte_val;
+    }
+
+    pub fn putchar(&mut self, ch: String) {
+        if ch == "\n" {
+            self.hal_write_data(10);
+        } else {
+            self.hal_write_data(str_ord(ch));
+        }
+    }
+
+    pub fn putstr(&mut self, text: String) {
+        let mut ch: String = String::new();
+        for i in 0..str_len(text) {
+            ch = str_char_at(text, i);
+            self.putchar(ch);
+        }
+    }
+
+    pub fn custom_char(&mut self, loc: i32, charmap: [i32; 8]) {
+        for i in 0..8 {
+            self.hal_write_data(charmap[i as usize] + loc);
+        }
+    }
+}
+
+pub struct I2cLcd {
+    pub base: LcdApi,
+    pub _bus: i32,
+    pub _addr: i32,
+}
+
+impl Default for I2cLcd {
+    fn default() -> Self {
+        Self {
+            base: LcdApi::default(),
+            _bus: 0,
+            _addr: 39,
+        }
+    }
+}
+
+impl I2cLcd {
+    pub fn init(&mut self, bus_id: i32, addr: i32) {
+        self._bus = bus_id;
+        self._addr = addr;
+        i2c_write_byte(self._bus, self._addr, LcdApi::LCD_CLR | ((self.backlight as i32) << 3));
+    }
+}
+
+pub struct LcdDisplay {
+    pub _lcd: I2cLcd,
+}
+
+impl Default for LcdDisplay {
+    fn default() -> Self {
+        Self {
+            _lcd: I2cLcd::default(),
+        }
+    }
+}
+
+impl LcdDisplay {
+    pub fn init(&mut self, bus_id: i32) {
+        self._lcd.init(bus_id, 39);
+    }
+
+    pub fn show_status(&mut self, sp: i32) {
+        self._lcd.putstr(str_concat(str_concat("Pret: ", int_to_str_pad(sp, 3)), "cm\n"));
+    }
+}
+
+pub fn main() {
+    let mut disp = LcdDisplay::default();
+    disp.init(0);
+    loop {
+        disp.show_status(50);
+    }
+}
+"#;
+
+    let parsed = fe.parse(src, &ctx).expect("parse Rust Phase 4");
+    assert!(
+        collect_foreign_sites(&parsed.value.program).is_empty(),
+        "expected 0 Foreign nodes, got: {:#?}",
+        collect_foreign_sites(&parsed.value.program)
+    );
+    let board = Board {
+        id: "pico_rs_p4".to_owned(),
+        profile: "raspberry-pi-pico".to_owned(),
+        authoring_language: AuthoringLanguage::Rust,
+        execution: ExecutionKind::Cooperative,
+        scan_period_us: None,
+        layout: BoardLayout::default(),
+        program: parsed.value.program.clone(),
+        comments: parsed.value.comments.clone(),
+        assumptions: Vec::new(),
+        presentation: parsed.value.presentation.clone(),
+        span: Span::default(),
+    };
+    let project = Project {
+        meta: ProjectMeta {
+            schema_version: "2.0".to_owned(),
+            asl_version: "0.1.0".to_owned(),
+            requires: vec!["asl-core@1".to_owned(), "asl-oop@1".to_owned()],
+            name: "RustPhase4Strings".to_owned(),
+            author: "Test".to_owned(),
+            description: "Rust Phase 4 string primitives and sub-FB composition".to_owned(),
+        },
+        libraries: Vec::new(),
+        packs: Vec::new(),
+        boards: vec![board],
+        components: Vec::new(),
+        wires: Vec::new(),
+        comments: Vec::new(),
+    };
+    let catalog = MemoryProfileCatalog::builtin_reference();
+    let bag = validate_project(&project, &catalog, &ValidateOptions::default());
+    assert!(
+        !bag.has_errors(),
+        "Rust Phase 4 failed dendri-validate: {:#?}",
+        bag.all()
+    );
+
+    let emitted = fe
+        .emit(&parsed.value, &ctx)
+        .expect("emit Rust Phase 4")
+        .value;
+    assert!(emitted.contains("str_len(text)"), "{emitted}");
+    assert!(emitted.contains("str_char_at(text, i)"), "{emitted}");
+    assert!(emitted.contains("str_ord(ch)"), "{emitted}");
+    assert!(emitted.contains("str_concat("), "{emitted}");
+    assert!(emitted.contains("int_to_str_pad(sp, 3)"), "{emitted}");
+    assert!(emitted.contains("\"\\n\""), "{emitted}");
+    assert!(emitted.contains("charmap: [i32; 8]"), "{emitted}");
+    let reparsed = fe.parse(&emitted, &ctx).expect("re-parse Rust Phase 4");
+    assert!(collect_foreign_sites(&reparsed.value.program).is_empty());
+}
+
+#[test]
+fn rust_phase5_multifile_toposort_cross_module_traits_and_consts() {
+    use dendri_frontend_core::collect_foreign_sites;
+    let ctx = BoardContext::raspberry_pi_pico("pico_rs_p5");
+    // Reverse dependency order: `display/lcd_display.rs` before `drivers/pico_i2c_lcd.rs`
+    // before `drivers/lcd_api.rs` and `ui/base.rs`.
+    let files: &[(&str, &str)] = &[
+        (
+            "src/display/lcd_display.rs",
+            r#"use dendri_hal::prelude::*;
+use crate::drivers::pico_i2c_lcd::*;
+use crate::ui::base::*;
+
+pub struct LcdDisplay {
+    pub _lcd: I2cLcd,
+}
+
+impl Default for LcdDisplay {
+    fn default() -> Self {
+        Self { _lcd: I2cLcd::default() }
+    }
+}
+
+impl LcdDisplay {
+    pub fn init(&mut self, bus_id: i32) {
+        self._lcd.init(bus_id);
+    }
+}
+
+impl Display for LcdDisplay {
+    fn show_message(&mut self, text: &str) {
+        self._lcd.write_cmd(1);
+        self._lcd.putstr(text);
+    }
+}
+"#,
+        ),
+        (
+            "src/drivers/pico_i2c_lcd.rs",
+            r#"use dendri_hal::prelude::*;
+use crate::drivers::lcd_api::*;
+
+pub struct I2cLcd {
+    pub base: LcdApi,
+    pub _bus: i32,
+}
+
+impl Default for I2cLcd {
+    fn default() -> Self {
+        Self { base: LcdApi::default(), _bus: 0 }
+    }
+}
+
+impl I2cLcd {
+    pub fn init(&mut self, bus_id: i32) {
+        self._bus = bus_id;
+        self.write_cmd(LcdApi::LCD_CLR);
+    }
+
+    pub fn write_cmd(&mut self, cmd: i32) {
+        i2c_write_byte(self._bus, 39, cmd);
+    }
+}
+"#,
+        ),
+        (
+            "src/drivers/lcd_api.rs",
+            r#"use dendri_hal::prelude::*;
+
+pub struct LcdApi {
+    pub last_len: i32,
+}
+
+impl Default for LcdApi {
+    fn default() -> Self {
+        Self { last_len: 0 }
+    }
+}
+
+impl LcdApi {
+    pub const LCD_CLR: i32 = 1;
+
+    pub fn write_cmd(&mut self, cmd: i32) {
+        self.last_len = cmd;
+    }
+
+    pub fn putstr(&mut self, text: &str) {
+        self.last_len = str_len(text);
+    }
+}
+"#,
+        ),
+        (
+            "src/ui/base.rs",
+            r#"use dendri_hal::prelude::*;
+
+pub trait Display {
+    fn show_message(&mut self, text: &str);
+}
+"#,
+        ),
+        (
+            "src/main.rs",
+            r#"use dendri_hal::prelude::*;
+use crate::display::lcd_display::*;
+
+pub struct Program {
+    pub disp: LcdDisplay,
+}
+
+impl Program {
+    pub fn new() -> Self {
+        Self { disp: LcdDisplay::default() }
+    }
+
+    pub fn setup(&mut self) {
+        self.disp.init(0);
+        self.disp.show_message("OK");
+    }
+
+    pub fn loop_tick(&mut self) {
+        delay_ms(100);
+    }
+}
+"#,
+        ),
+    ];
+
+    let parsed = dendri_lang_rust::parse_multi_file_project(files, &ctx)
+        .expect("parse multi-file Rust OOP project");
+    assert!(
+        collect_foreign_sites(&parsed.value.program).is_empty(),
+        "expected 0 Foreign nodes, got: {:#?}",
+        collect_foreign_sites(&parsed.value.program)
+    );
+    assert_eq!(parsed.value.program.modules.len(), 4);
+
+    let catalog = MemoryProfileCatalog::builtin_reference();
+    let project = Project {
+        meta: ProjectMeta {
+            schema_version: "2.0".to_owned(),
+            asl_version: "0.1.0".to_owned(),
+            requires: vec!["asl-core@1".to_owned(), "asl-oop@1".to_owned()],
+            name: "RustPhase5MultiFile".to_owned(),
+            author: "Test".to_owned(),
+            description: "Rust Phase 5 multi-file OOP toposort".to_owned(),
+        },
+        libraries: Vec::new(),
+        packs: Vec::new(),
+        boards: vec![Board {
+            id: "pico_rs_p5".to_owned(),
+            profile: "raspberry-pi-pico".to_owned(),
+            authoring_language: AuthoringLanguage::Rust,
+            execution: ExecutionKind::Cooperative,
+            scan_period_us: None,
+            layout: BoardLayout::default(),
+            program: parsed.value.program.clone(),
+            comments: parsed.value.comments.clone(),
+            assumptions: Vec::new(),
+            presentation: parsed.value.presentation.clone(),
+            span: Span::default(),
+        }],
+        components: Vec::new(),
+        wires: Vec::new(),
+        comments: Vec::new(),
+    };
+    let bag = validate_project(&project, &catalog, &ValidateOptions::default());
+    assert!(
+        !bag.has_errors(),
+        "multi-file Rust OOP failed dendri-validate: {:#?}",
+        bag.all()
+    );
+
+    let emitted = dendri_lang_rust::emit_multi_file_project(&parsed.value, &ctx)
+        .expect("emit multi-file Rust OOP")
+        .value;
+    let disp_rs = emitted
+        .get("src/display/lcd_display.rs")
+        .expect("src/display/lcd_display.rs");
+    assert!(
+        disp_rs.contains("impl Display for LcdDisplay"),
+        "expected cross-module `impl Display for LcdDisplay`:\n{disp_rs}"
+    );
+    let pico_rs = emitted
+        .get("src/drivers/pico_i2c_lcd.rs")
+        .expect("src/drivers/pico_i2c_lcd.rs");
+    assert!(
+        pico_rs.contains("LcdApi::LCD_CLR"),
+        "expected cross-module `LcdApi::LCD_CLR`:\n{pico_rs}"
+    );
+    let refs: Vec<(&str, &str)> = emitted
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let reparsed =
+        dendri_lang_rust::parse_multi_file_project(&refs, &ctx).expect("re-parse multi-file Rust");
+    assert!(collect_foreign_sites(&reparsed.value.program).is_empty());
+}

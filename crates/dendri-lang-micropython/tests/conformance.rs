@@ -1251,7 +1251,7 @@ while True:
     assert!(emitted_dyn.value["main.py"].contains("from config import "));
     assert!(emitted_dyn.value["config.py"].contains("I2C_FREQ"));
     assert!(emitted_dyn.value["drivers/pico_i2c_lcd.py"].contains("from drivers.lcd_api import"));
-    assert!(emitted_dyn.value["drivers/pico_i2c_lcd.py"].contains("from time import sleep_ms"));
+    assert!(emitted_dyn.value["drivers/pico_i2c_lcd.py"].contains("time.sleep_ms("));
     assert!(emitted_dyn.value["drivers/pico_i2c_lcd.py"].contains("class I2cLcd(LcdApi):"));
     assert!(emitted_dyn.value.contains_key("actuators/__init__.py"));
     assert!(emitted_dyn.value.contains_key("drivers/__init__.py"));
@@ -1661,5 +1661,287 @@ while True:
     assert!(
         (499_900_000..=500_100_000).contains(&buzzer_on_duty),
         "got {buzzer_on_duty}"
+    );
+}
+
+#[test]
+fn mpy_phase4_driver_idioms_lcd_hcsr04_subfb_roundtrip_and_vm() {
+    use dendri_frontend_core::collect_foreign_sites;
+    use dendri_vm::Value;
+
+    let fe = MicropythonFrontend::new();
+    let ctx = BoardContext::raspberry_pi_pico("pico_p4");
+    let catalog = MemoryProfileCatalog::builtin_reference();
+
+    let src = r#"import time
+from machine import Pin, I2C, time_pulse_us
+from time import sleep_ms, sleep_us
+from micropython import const
+
+__version__ = '0.2.1'
+__author__ = 'Driver Author'
+__license__ = 'Apache-2.0'
+
+MASK_RS = 0x01
+MASK_E = 0x04
+SHIFT_BACKLIGHT = 3
+SHIFT_DATA = 4
+
+class LcdApi:
+    LCD_CLR = 0x01
+    LCD_HOME = 0x02
+    LCD_ENTRY_MODE = 0x04
+    LCD_ENTRY_INC = 0x02
+    LCD_ON_CTRL = 0x08
+    LCD_ON_DISPLAY = 0x04
+    LCD_FUNCTION = 0x20
+    LCD_FUNCTION_2LINES = 0x08
+    LCD_FUNCTION_RESET = 0x30
+    LCD_CGRAM = 0x40
+    LCD_DDRAM = 0x80
+
+    def __init__(self, num_lines, num_columns):
+        self.num_lines = num_lines
+        if self.num_lines > 4:
+            self.num_lines = 4
+        self.num_columns = num_columns
+        if self.num_columns > 40:
+            self.num_columns = 40
+        self.cursor_x = 0
+        self.cursor_y = 0
+        self.implied_newline = False
+        self.backlight = True
+        self.clear()
+
+    def clear(self):
+        self.hal_write_command(self.LCD_CLR)
+        self.hal_write_command(self.LCD_HOME)
+        self.cursor_x = 0
+        self.cursor_y = 0
+
+    def move_to(self, cursor_x, cursor_y):
+        self.cursor_x = cursor_x
+        self.cursor_y = cursor_y
+        addr = cursor_x & 0x3f
+        if cursor_y & 1:
+            addr += 0x40
+        if cursor_y & 2:
+            addr += self.num_columns
+        self.hal_write_command(self.LCD_DDRAM | addr)
+
+    def putchar(self, char):
+        if char == '\n':
+            if self.implied_newline:
+                pass
+            else:
+                self.cursor_x = self.num_columns
+        else:
+            self.hal_write_data(ord(char))
+            self.cursor_x += 1
+        if self.cursor_x >= self.num_columns:
+            self.cursor_x = 0
+            self.cursor_y += 1
+            self.implied_newline = (char != '\n')
+        if self.cursor_y >= self.num_lines:
+            self.cursor_y = 0
+        self.move_to(self.cursor_x, self.cursor_y)
+
+    def putstr(self, string):
+        for char in string:
+            self.putchar(char)
+
+    def custom_char(self, location, charmap):
+        location &= 0x7
+        self.hal_write_command(self.LCD_CGRAM | (location << 3))
+        self.hal_sleep_us(40)
+        for i in range(8):
+            self.hal_write_data(charmap[i])
+            self.hal_sleep_us(40)
+        self.move_to(self.cursor_x, self.cursor_y)
+
+    def hal_write_command(self, cmd):
+        raise NotImplementedError
+
+    def hal_write_data(self, data):
+        raise NotImplementedError
+
+    def hal_sleep_us(self, usecs):
+        time.sleep_us(usecs)
+
+class I2cLcd(LcdApi):
+    def __init__(self, i2c, i2c_addr, num_lines, num_columns):
+        self.i2c = i2c
+        self.i2c_addr = i2c_addr
+        self.i2c.writeto(self.i2c_addr, bytearray([0]))
+        sleep_ms(20)
+        self.hal_write_init_nibble(self.LCD_FUNCTION_RESET)
+        sleep_ms(5)
+        LcdApi.__init__(self, num_lines, num_columns)
+        cmd = self.LCD_FUNCTION
+        if num_lines > 1:
+            cmd |= self.LCD_FUNCTION_2LINES
+        self.hal_write_command(cmd)
+
+    def hal_write_init_nibble(self, nibble):
+        byte = ((nibble >> 4) & 0x0f) << SHIFT_DATA
+        self.i2c.writeto(self.i2c_addr, bytearray([byte | MASK_E]))
+        self.i2c.writeto(self.i2c_addr, bytearray([byte]))
+
+    def hal_write_command(self, cmd):
+        byte = ((self.backlight << SHIFT_BACKLIGHT) | (((cmd >> 4) & 0x0f) << SHIFT_DATA))
+        self.i2c.writeto(self.i2c_addr, bytearray([byte | MASK_E]))
+        self.i2c.writeto(self.i2c_addr, bytearray([byte]))
+        byte = ((self.backlight << SHIFT_BACKLIGHT) | ((cmd & 0x0f) << SHIFT_DATA))
+        self.i2c.writeto(self.i2c_addr, bytearray([byte | MASK_E]))
+        self.i2c.writeto(self.i2c_addr, bytearray([byte]))
+
+    def hal_write_data(self, data):
+        byte = (MASK_RS | (self.backlight << SHIFT_BACKLIGHT) | (((data >> 4) & 0x0f) << SHIFT_DATA))
+        self.i2c.writeto(self.i2c_addr, bytearray([byte | MASK_E]))
+        self.i2c.writeto(self.i2c_addr, bytearray([byte]))
+        byte = (MASK_RS | (self.backlight << SHIFT_BACKLIGHT) | ((data & 0x0f) << SHIFT_DATA))
+        self.i2c.writeto(self.i2c_addr, bytearray([byte | MASK_E]))
+        self.i2c.writeto(self.i2c_addr, bytearray([byte]))
+
+class HCSR04:
+    def __init__(self, trigger_pin, echo_pin, echo_timeout_us=500*2*30):
+        self.echo_timeout_us = echo_timeout_us
+        self.trigger = Pin(trigger_pin, mode=Pin.OUT, pull=None)
+        self.trigger.value(0)
+        self.echo = Pin(echo_pin, mode=Pin.IN, pull=None)
+
+    def _send_pulse_and_wait(self):
+        self.trigger.value(0)
+        sleep_us(5)
+        self.trigger.value(1)
+        sleep_us(10)
+        self.trigger.value(0)
+        try:
+            pulse_time = time_pulse_us(self.echo, 1, self.echo_timeout_us)
+            if pulse_time < 0:
+                MAX_RANGE_IN_CM = const(500)
+                pulse_time = int(MAX_RANGE_IN_CM * 29.1)
+            return pulse_time
+        except OSError as ex:
+            if ex.args[0] == 110:
+                raise OSError('Out of range')
+            raise ex
+
+    def distance_cm(self):
+        pulse_time = self._send_pulse_and_wait()
+        cms = (pulse_time / 2) / 29.1
+        return cms
+
+class UltrasonicLevel:
+    def __init__(self, trig, echo, tank_height, samples=5):
+        self._dev = HCSR04(trigger_pin=trig, echo_pin=echo)
+        self._h = tank_height
+        self._n = samples
+
+    def read_level_cm(self):
+        vals = []
+        for _ in range(self._n):
+            try:
+                vals.append(self._dev.distance_cm())
+            except OSError:
+                vals.append(self._h)
+        dist = sum(vals) / len(vals)
+        level = self._h - dist
+        return 0 if level < 0 else self._h if level > self._h else int(level)
+
+class LcdDisplay:
+    def __init__(self, i2c_id, sda, scl, freq, addr, rows, cols):
+        i2c = I2C(i2c_id, sda=Pin(sda), scl=Pin(scl), freq=freq)
+        self._lcd = I2cLcd(i2c, addr, rows, cols)
+
+    def show_status(self, setpoint, level):
+        self._lcd.clear()
+        self._lcd.move_to(0, 0)
+        self._lcd.putstr("Pret: {:>3}cm".format(setpoint))
+        self._lcd.move_to(0, 1)
+        self._lcd.putstr("Atual: {:>3}cm".format(level))
+
+sensor = UltrasonicLevel(14, 15, 100, 3)
+display = LcdDisplay(0, 0, 1, 400000, 0x27, 2, 16)
+level_out = 0
+
+while True:
+    level_out = sensor.read_level_cm()
+    display.show_status(50, level_out)
+    sleep_ms(50)
+"#;
+
+    let parsed = fe.parse(src, &ctx).expect("parse Phase 4 MicroPython");
+    assert!(
+        collect_foreign_sites(&parsed.value.program).is_empty(),
+        "expected ZERO Foreign sites, got: {:#?}",
+        collect_foreign_sites(&parsed.value.program)
+    );
+
+    let proj = wrap_in_project(
+        "pico_p4",
+        "raspberry-pi-pico",
+        &parsed.value,
+        vec!["asl-core@1".to_owned(), "asl-oop@1".to_owned()],
+    );
+    let bag = validate_project(&proj, &catalog, &ValidateOptions::default());
+    assert!(
+        !bag.has_errors(),
+        "Phase 4 MicroPython failed dendri-validate: {:#?}",
+        bag.all()
+    );
+
+    // Emit -> re-parse LOSSLESS_ASL
+    let emitted = fe
+        .emit(&parsed.value, &ctx)
+        .expect("emit Phase 4 MicroPython");
+    let reparsed = fe
+        .parse(&emitted.value, &ctx)
+        .expect("re-parse emitted Phase 4 MicroPython");
+    assert_lossless_asl(&parsed.value.program, &reparsed.value.program).unwrap_or_else(|e| {
+        panic!(
+            "LOSSLESS_ASL failed on Phase 4 MicroPython:\n{e}\n--- emitted ---\n{}",
+            emitted.value
+        )
+    });
+
+    // Execute live in dendri-vm & decode HD44780 4-bit data bytes straight off PCF8574 I2C bus!
+    let mut vm = BoardVm::new(&proj.boards[0], VmConfig::default()).expect("compile VM");
+    let mut io = MemoryBoardIo::default();
+    // distance = (3783 / 2) / 29.1 = 65.0 cm -> level = 100 - 65 = 35 cm!
+    io.set_pulse_in_us("GP15", 3_783);
+
+    vm.boot(&mut io).expect("boot Phase 4 VM");
+    assert_eq!(
+        io.i2c_configs.get(&0),
+        Some(&("GP0".to_owned(), "GP1".to_owned(), 400_000))
+    );
+    io.i2c_tx_log.clear();
+
+    let _ = vm
+        .step_cooperative_until(None, false, 10_000, &mut io)
+        .expect("run 1 loop iteration");
+    assert_eq!(vm.get_global("level_out"), Some(&Value::Dint(35)));
+
+    // Decode every RS=1, E=1->0 latched character byte sent to PCF8574 addr 0x27!
+    let mut data_nibbles: Vec<u8> = Vec::new();
+    for &(bus, addr, byte) in &io.i2c_tx_log {
+        assert_eq!(bus, 0);
+        assert_eq!(addr, 0x27);
+        // Latch on E=1 write with RS=1 (data write)
+        if (byte & 0x05) == 0x05 {
+            data_nibbles.push((byte >> 4) & 0x0F);
+        }
+    }
+    let mut lcd_text = String::new();
+    for &[hi, lo] in data_nibbles.as_chunks::<2>().0 {
+        let ch = (hi << 4) | lo;
+        lcd_text.push(char::from(ch));
+    }
+    assert_eq!(
+        lcd_text,
+        "Pret:  50cmAtual:  35cm",
+        "PCF8574 HD44780 I2C data stream mismatch! raw log len={}",
+        io.i2c_tx_log.len()
     );
 }

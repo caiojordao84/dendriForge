@@ -3064,6 +3064,13 @@ fn resolve_program_ast(program: &mut BoardProgram, ctx: &BoardContext) {
             }
         }
     }
+    for sib in &ctx.sibling_modules {
+        for fb in &sib.fbs {
+            fb_names
+                .entry(fb.name.to_ascii_uppercase())
+                .or_insert_with(|| fb.name.clone());
+        }
+    }
     for pack in &ctx.loaded_packs {
         if pack.pack.language == LanguageId::St {
             for sym in &pack.symbols {
@@ -3097,6 +3104,15 @@ fn resolve_program_ast(program: &mut BoardProgram, ctx: &BoardContext) {
             global_var_types.insert(d.name.to_ascii_uppercase(), d.ty.clone());
         }
     }
+    for sib in &ctx.sibling_modules {
+        for (gname, gty, _) in &sib.globals {
+            let mut ty = gty.clone();
+            rewrite_type_ref(&mut ty, &fb_names);
+            global_var_types
+                .entry(gname.to_ascii_uppercase())
+                .or_insert(ty);
+        }
+    }
     let mut struct_fields: BTreeMap<String, BTreeMap<String, TypeRef>> = BTreeMap::new();
     for td in program
         .types
@@ -3111,6 +3127,16 @@ fn resolve_program_ast(program: &mut BoardProgram, ctx: &BoardContext) {
             struct_fields.insert(name.to_ascii_uppercase(), fmap);
         }
     }
+    for sib in &ctx.sibling_modules {
+        for (sname, fields) in &sib.structs {
+            let entry = struct_fields.entry(sname.to_ascii_uppercase()).or_default();
+            for (fname, fty) in fields {
+                entry
+                    .entry(fname.to_ascii_uppercase())
+                    .or_insert_with(|| fty.clone());
+            }
+        }
+    }
 
     // Collect declared namespace prefixes (`NAMESPACE config`, `NAMESPACE control.pump`) so
     // namespace-qualified references (`config.MIN_LEVEL`, `pump.Calc(x)`) lower to canonical ASL symbols.
@@ -3118,6 +3144,12 @@ fn resolve_program_ast(program: &mut BoardProgram, ctx: &BoardContext) {
     for m in &program.modules {
         ns_names.insert(m.name.to_ascii_uppercase());
         if let Some(leaf) = m.name.rsplit('.').next() {
+            ns_names.insert(leaf.to_ascii_uppercase());
+        }
+    }
+    for sib in &ctx.sibling_modules {
+        ns_names.insert(sib.name.to_ascii_uppercase());
+        if let Some(leaf) = sib.name.rsplit('.').next() {
             ns_names.insert(leaf.to_ascii_uppercase());
         }
     }

@@ -174,8 +174,14 @@ impl SyncEngine {
     ) -> Result<SyncApplyReport, SyncEditError> {
         let view_key = view_key.into();
 
-        // 1. Parse strictly via `&dyn LanguageFrontend`
-        let parse_out = match frontend.parse(src, ctx) {
+        // 1. Parse strictly via `&dyn LanguageFrontend`, supplying read-only sibling module
+        //    signatures when the board contains embedded `[[boards.program.modules]]`.
+        let parse_ctx = if !doc.board.program.modules.is_empty() && ctx.sibling_modules.is_empty() {
+            ctx.with_sibling_modules(&doc.board.program.modules, None)
+        } else {
+            ctx.clone()
+        };
+        let parse_out = match frontend.parse(src, &parse_ctx) {
             Ok(out) => {
                 if out.has_errors() {
                     doc.record_dirty_buffer(
@@ -298,8 +304,15 @@ impl SyncEngine {
             });
         };
 
-        // 1. Parse edited module source via the target frontend.
-        let parsed = match frontend.parse(src, ctx) {
+        // 1. Parse edited module source via the target frontend with sibling module context.
+        let target_mod_name = doc
+            .board
+            .program
+            .modules
+            .get(mod_idx)
+            .map(|m| m.name.as_str());
+        let mod_ctx = ctx.with_sibling_modules(&doc.board.program.modules, target_mod_name);
+        let parsed = match frontend.parse(src, &mod_ctx) {
             Ok(out) => out,
             Err(diags) => {
                 doc.record_dirty_buffer(
@@ -339,6 +352,13 @@ impl SyncEngine {
         let mut incoming = parsed.value;
         let mod_prefix = format!("m{}_", mod_idx.saturating_add(1));
         prefix_module_bundle_ids(&mut incoming, &mod_prefix);
+        crate::merge::preserve_unrepresentable_param_defaults(
+            &existing_mod.pous,
+            &existing_mod.types,
+            &mut incoming.program.pous,
+            &mut incoming.program.types,
+            frontend.id(),
+        );
 
         // Resolve any local module imports written verbatim against sibling board modules.
         let sibling_names: BTreeSet<String> = candidate
@@ -600,7 +620,15 @@ impl SyncEngine {
     ) -> FrontendResult<String> {
         let mut bundle = build_export_bundle(&doc.board, scope)?;
 
-        let mut effective_ctx = ctx.clone();
+        let mut effective_ctx = match scope {
+            ExportScope::Board => ctx.clone(),
+            ExportScope::Root | ExportScope::Pou(_) => {
+                ctx.with_sibling_modules(&doc.board.program.modules, None)
+            }
+            ExportScope::Module(target) => {
+                ctx.with_sibling_modules(&doc.board.program.modules, Some(target))
+            }
+        };
         effective_ctx.allow_foreign_export = allow_foreign;
 
         // Enforce cross-language Foreign export gate (same-language is NEVER blocked)
@@ -1388,31 +1416,13 @@ fn build_export_bundle(
                 .filter(|a| !module_nodes.contains(&a.node))
                 .cloned()
                 .collect();
-            // Keep lightweight module header stubs (name + exports only, empty bodies) so emitters
-            // can format `from <mod> import <exports>` without letting Foreign nodes inside
-            // unrelated sibling modules poison cross-language export of the root entry file.
-            let module_stubs: Vec<ModuleDecl> = board
-                .program
-                .modules
-                .iter()
-                .map(|m| ModuleDecl {
-                    id: m.id.clone(),
-                    name: m.name.clone(),
-                    imports: Vec::new(),
-                    exports: m.exports.clone(),
-                    types: Vec::new(),
-                    data: Vec::new(),
-                    pous: Vec::new(),
-                    span: m.span,
-                })
-                .collect();
             Ok(BoardProgramBundle {
                 program: BoardProgram {
                     imports: board.program.imports.clone(),
                     hardware: board.program.hardware.clone(),
                     types: board.program.types.clone(),
                     data: board.program.data.clone(),
-                    modules: module_stubs,
+                    modules: Vec::new(),
                     pous: board.program.pous.clone(),
                 },
                 comments: root_comments,
