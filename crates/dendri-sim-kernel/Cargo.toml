@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 dendri-ast = { workspace = true }
+dendri-validate = { workspace = true }
 dendri-vm = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
@@ -21,4 +22,3 @@ thiserror = { workspace = true }
 dendri-files = { workspace = true }
 dendri-project = { workspace = true }
 dendri-span = { workspace = true }
-dendri-validate = { workspace = true }

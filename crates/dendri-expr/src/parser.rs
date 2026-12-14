@@ -263,6 +263,11 @@ impl Parser {
         match tok.kind {
             TokenKind::Bool(b) => Ok(Expr::new(ExprKind::Literal(Literal::Bool(b)), tok.span)),
             TokenKind::Int(n) => Ok(Expr::new(ExprKind::Literal(Literal::Int(n)), tok.span)),
+            TokenKind::IntMinMagnitude => Err(ExprError::UnexpectedToken {
+                found: i128::MIN.unsigned_abs().to_string(),
+                expected: "an integer within the signed 128-bit range",
+                span: tok.span,
+            }),
             TokenKind::Float(f) => Ok(Expr::new(ExprKind::Literal(Literal::Float(f)), tok.span)),
             TokenKind::TimeUs(us) => {
                 Ok(Expr::new(ExprKind::Literal(Literal::TimeUs(us)), tok.span))
@@ -323,8 +328,27 @@ impl Parser {
             }
 
             TokenKind::Minus => {
+                let adjacent = tok.span.end == self.peek().span.start;
+                let numeric = matches!(self.peek_kind(), TokenKind::Int(_) | TokenKind::Float(_));
+                if adjacent && self.peek_kind() == &TokenKind::IntMinMagnitude {
+                    let span = tok.span.merge(self.bump().span);
+                    return Ok(Expr::new(ExprKind::Literal(Literal::Int(i128::MIN)), span));
+                }
                 let operand = self.parse_bp(100, depth.saturating_add(1))?;
                 let span = tok.span.merge(operand.span);
+                if adjacent
+                    && numeric
+                    && let ExprKind::Literal(literal) = &operand.kind
+                {
+                    let negated = match literal {
+                        Literal::Int(value) => Some(Literal::Int(-value)),
+                        Literal::Float(value) => Some(Literal::Float(-value)),
+                        Literal::Bool(_) | Literal::String(_) | Literal::TimeUs(_) => None,
+                    };
+                    if let Some(literal) = negated {
+                        return Ok(Expr::new(ExprKind::Literal(literal), span));
+                    }
+                }
                 Ok(Expr::new(
                     ExprKind::Unary {
                         op: UnaryOp::Neg,
@@ -370,6 +394,8 @@ impl Parser {
             TokenKind::Eof => Err(ExprError::UnexpectedEof { span: tok.span }),
 
             TokenKind::Mod
+            | TokenKind::FloorDiv
+            | TokenKind::FloorMod
             | TokenKind::Shl
             | TokenKind::Shr
             | TokenKind::BitAnd
@@ -452,8 +478,11 @@ const fn infix_binding_power(kind: &TokenKind) -> Option<(BinaryOp, u8, u8)> {
         TokenKind::Star => Some((BinaryOp::Mul, 90, 91)),
         TokenKind::Slash => Some((BinaryOp::Div, 90, 91)),
         TokenKind::Mod => Some((BinaryOp::Mod, 90, 91)),
+        TokenKind::FloorDiv => Some((BinaryOp::FloorDiv, 90, 91)),
+        TokenKind::FloorMod => Some((BinaryOp::FloorMod, 90, 91)),
         TokenKind::Bool(_)
         | TokenKind::Int(_)
+        | TokenKind::IntMinMagnitude
         | TokenKind::Float(_)
         | TokenKind::TimeUs(_)
         | TokenKind::String(_)

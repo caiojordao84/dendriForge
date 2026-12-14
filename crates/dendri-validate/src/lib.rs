@@ -5,6 +5,7 @@
 //! module import graphs, type checking, OB/ISR/recursion safety, display charsets,
 //! cross-language `Foreign` export gating, assumptions, and first-class comments.
 
+mod parameters;
 pub mod profile_catalog;
 mod validate_comments;
 mod validate_types;
@@ -21,7 +22,8 @@ use crate::validate_types::{
 use dendri_ast::{
     AccessModifier, AuthoringLanguage, Board, CodecError, CommentEncoding, Endpoint, ExecutionKind,
     Expr, ExprKind, HardwareKind, LadderBoxKind, LadderCell, LadderCellKind, NodeId, ObKind, Pou,
-    PouBody, PouKind, Project, Stmt, StmtKind, TypeDecl, is_valid_instance_id, is_valid_profile_id,
+    PouBody, PouKind, Project, SourceProgram, Stmt, StmtKind, TypeDecl, is_valid_instance_id,
+    is_valid_profile_id,
 };
 use dendri_span::{Diagnostic, DiagnosticBag, ErrorCode, FileId, Span};
 use dendri_stdlib::StdCatalog;
@@ -62,18 +64,76 @@ pub fn validate_project(
     catalog: &dyn ProfileCatalog,
     options: &ValidateOptions,
 ) -> DiagnosticBag {
+    check_project(project, catalog, options, true).0
+}
+
+/// A project that passed execution validation, with resolved component parameters.
+pub struct ValidatedProject<'a> {
+    project: &'a Project,
+    component_models: BTreeMap<String, String>,
+    parameters: BTreeMap<String, ComponentParameters>,
+}
+
+impl<'a> ValidatedProject<'a> {
+    #[must_use]
+    pub fn project(&self) -> &'a Project {
+        self.project
+    }
+
+    #[must_use]
+    pub fn component_model(&self, profile: &str) -> Option<&str> {
+        self.component_models.get(profile).map(String::as_str)
+    }
+
+    #[must_use]
+    pub fn parameters(&self, instance: &str) -> Option<&ComponentParameters> {
+        self.parameters.get(instance)
+    }
+}
+
+/// Common admission gate for desktop and CLI execution. Foreign operations retain the
+/// VM's reached-node policy, including explicit assumptions and default halt behavior.
+#[must_use]
+pub fn validate_for_execution<'a>(
+    project: &'a Project,
+    catalog: &dyn ProfileCatalog,
+    options: &ValidateOptions,
+) -> (DiagnosticBag, Option<ValidatedProject<'a>>) {
+    let (diagnostics, parameters) = check_project(project, catalog, options, false);
+    let validated = (!diagnostics.has_errors()).then(|| {
+        let component_models = project
+            .components
+            .iter()
+            .filter_map(|component| {
+                let model = catalog
+                    .component_profile(&component.profile)?
+                    .primitive_model
+                    .as_ref()?;
+                Some((component.profile.clone(), model.clone()))
+            })
+            .collect();
+        ValidatedProject {
+            project,
+            parameters,
+            component_models,
+        }
+    });
+    (diagnostics, validated)
+}
+
+fn check_project(
+    project: &Project,
+    catalog: &dyn ProfileCatalog,
+    options: &ValidateOptions,
+    include_source: bool,
+) -> (DiagnosticBag, BTreeMap<String, ComponentParameters>) {
     let mut bag = DiagnosticBag::new();
     let std_catalog = StdCatalog::builtin();
 
-    // 1. Schema version & versioned capability negotiation (`01` §6.1)
-    if project.meta.schema_version != "2.0" {
-        bag.push(Diagnostic::new(
-            ErrorCode::ErrUnsupportedVersion,
-            format!(
-                "unsupported schema_version `{}` (expected \"2.0\")",
-                project.meta.schema_version
-            ),
-        ));
+    // 1. ASL version and capability negotiation (`01` §6.1)
+    if let Some(mut diagnostic) = project.meta.incompatible_version() {
+        diagnostic.file_id = options.file_id;
+        bag.push(diagnostic);
     }
     for cap in &project.meta.requires {
         if !SUPPORTED_CAPABILITIES.contains(&cap.as_str()) {
@@ -95,6 +155,7 @@ pub fn validate_project(
     let mut board_profile_by_inst: BTreeMap<&str, &BoardProfileMeta> = BTreeMap::new();
     let mut comp_profile_by_inst: BTreeMap<&str, &ComponentProfileMeta> = BTreeMap::new();
     let mut display_charsets: BTreeMap<String, DisplayCharset> = BTreeMap::new();
+    let mut parameters = BTreeMap::new();
 
     for board in &project.boards {
         if !is_valid_instance_id(&board.id) {
@@ -184,6 +245,19 @@ pub fn validate_project(
             comp_profile_by_inst.insert(comp.id.as_str(), meta);
             if let Some(cs) = meta.display_charset {
                 display_charsets.insert(comp.id.clone(), cs);
+            }
+            match resolve_component_parameters(comp, meta.parameters.as_ref()) {
+                Ok(values) => {
+                    parameters.insert(comp.id.clone(), values);
+                }
+                Err(error) => push_proj_diag(
+                    &mut bag,
+                    options.file_id,
+                    None,
+                    comp.span,
+                    error.code,
+                    format!("component `{}`: {}", comp.id, error.message),
+                ),
             }
         } else {
             push_proj_diag(
@@ -301,7 +375,46 @@ pub fn validate_project(
         );
     }
 
-    bag
+    if include_source && let Some(source) = &project.source {
+        // The source document has its own comment anchor, separate from wire endpoints.
+        let source_ids = BTreeSet::from([SourceProgram::DOCUMENT_ID.to_owned()]);
+        let source_comments = CommentValidationCtx {
+            board_ids: &source_ids,
+            ..comment_ctx
+        };
+        validate_board(
+            &source.to_document_board(),
+            None,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &library_names,
+            &std_catalog,
+            &source_comments,
+            &mut seen_comment_ids,
+            has_oop_cap,
+            options,
+            &mut bag,
+        );
+    }
+
+    if include_source && let Some(dashboard) = &project.hmi {
+        if let Err(error) = dashboard.validate() {
+            bag.push(Diagnostic::new(error.code, error.message));
+        }
+        for widget in &dashboard.widgets {
+            if let Some(issue) = widget.binding.issue_for(project, &widget.kind) {
+                bag.push(
+                    Diagnostic::new(
+                        ErrorCode::ErrBadEndpoint,
+                        format!("HMI widget `{}`: {issue}", widget.id),
+                    )
+                    .with_severity(dendri_span::Severity::Warning),
+                );
+            }
+        }
+    }
+
+    (bag, parameters)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2033,3 +2146,6 @@ fn stmts_contain_blocking_wait(stmts: &[Stmt]) -> bool {
     }
     false
 }
+pub use parameters::{
+    ComponentParameters, ParamKind, ParamSpec, ParameterError, resolve_component_parameters,
+};

@@ -16,7 +16,7 @@ use crate::solver::{Circuit, CircuitError, ElectricalFault, FaultKind};
 use dendri_ast::{
     ASL_ANALOG_FULL_SCALE, AnalogStatus, ChannelRange, HardwareKind, Project, PullMode,
 };
-use dendri_sim_kernel::ElectricalBackend;
+use dendri_sim_kernel::{ElectricalBackend, ElectricalFailure};
 use dendri_vm::{AnalogReading, ElectricalDigitalLevel};
 use std::collections::BTreeMap;
 
@@ -60,15 +60,76 @@ impl BoardCircuitSpec {
     }
 }
 
-/// Default reference electrical profile resolver for headless and editor scenarios.
+/// Electrical and UART interfaces installed for a supported board profile.
+pub struct BoardModel {
+    electrical: fn() -> BoardElectricalProfile,
+    /// UART0 TX and RX when the ASL program does not declare both pins.
+    pub uart0: Option<(&'static str, &'static str)>,
+}
+
+const BOARD_MODELS: &[(&str, BoardModel)] = &[
+    (
+        "arduino-uno-r3",
+        BoardModel {
+            electrical: arduino_uno_r3_electrical,
+            uart0: Some(("D1", "D0")),
+        },
+    ),
+    (
+        "esp32-devkitc-v4",
+        BoardModel {
+            electrical: esp32_devkitc_v4_electrical,
+            uart0: None,
+        },
+    ),
+    (
+        "plc-1200-open-1214",
+        BoardModel {
+            electrical: plc_1200_open_1214_electrical,
+            uart0: None,
+        },
+    ),
+    (
+        "raspberry-pi-pico",
+        BoardModel {
+            electrical: raspberry_pi_pico_electrical,
+            uart0: Some(("GP0", "GP1")),
+        },
+    ),
+];
+
+/// Resolves the model installed for an exact catalog profile ID.
 #[must_use]
-pub fn default_electrical_profile(profile_id: &str) -> BoardElectricalProfile {
-    match profile_id {
-        "plc-1200-open-1214" => plc_1200_open_1214_electrical(),
-        "esp32-devkitc-v4" => esp32_devkitc_v4_electrical(),
-        "raspberry-pi-pico" => raspberry_pi_pico_electrical(),
-        _ => arduino_uno_r3_electrical(),
-    }
+pub fn board_model(profile_id: &str) -> Option<&'static BoardModel> {
+    BOARD_MODELS
+        .iter()
+        .find(|(id, _)| *id == profile_id)
+        .map(|(_, model)| model)
+}
+
+/// Model names used by reference fixtures without loaded asset metadata.
+#[must_use]
+pub fn reference_component_model(profile: &str) -> Option<&'static str> {
+    Some(match profile {
+        "resistor" => "spice_resistor",
+        "led" => "spice_led",
+        "diode" => "spice_diode",
+        "maker-tactile-4pin" | "cmd-pushbutton-no-start" => "spice_switch_no",
+        "cmd-pushbutton-nc-stop" => "spice_switch_nc",
+        "potentiometer" => "spice_potentiometer",
+        "signal-pilot-lamp" => "signal-pilot-lamp",
+        "sensor-pressure-4-20ma" => "spice_current_source_4_20ma",
+        "capacitor" => "spice_capacitor",
+        "inductor" => "spice_inductor",
+        "ground" => "spice_ground",
+        "pneu-valve-5-2" => "pneu_valve_5_2",
+        "pneu-cylinder-da" => "pneu_cylinder_da",
+        "sensor-limit-switch" => "sensor_limit_switch",
+        "thermal-chamber" => "thermal_chamber",
+        "fluid-tank" => "fluid_tank",
+        "lcd-16x2" => "display_lcd_16x2",
+        _ => return None,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -90,6 +151,7 @@ pub struct SpiceCircuitBackend {
     circuit: Circuit,
     boards: BTreeMap<String, AttachedBoard>,
     pin_faults: Vec<ElectricalFault>,
+    convergence_failures: BTreeMap<usize, ElectricalFailure>,
     time_us: u64,
 }
 
@@ -101,6 +163,7 @@ impl SpiceCircuitBackend {
             circuit,
             boards: BTreeMap::new(),
             pin_faults: Vec::new(),
+            convergence_failures: BTreeMap::new(),
             time_us: 0,
         }
     }
@@ -249,25 +312,46 @@ impl SpiceCircuitBackend {
     /// (`resistor`: `1`/`2`, `cmd-pushbutton-no-start`: `NO`/`COM`, `cmd-pushbutton-nc-stop`: `NC`/`COM`,
     /// `maker-tactile-4pin`: `1`/`2`, `led`: `A`/`K`, `potentiometer`: `A`/`W`/`B`).
     pub fn from_project_headless(project: &Project) -> Result<Self, CircuitError> {
+        Self::from_project_parameters(project, None)
+    }
+
+    /// Builds the electrical model using the parameters resolved by the execution gate.
+    pub fn from_validated_project(
+        project: &dendri_validate::ValidatedProject<'_>,
+    ) -> Result<Self, CircuitError> {
+        Self::from_project_parameters(project.project(), Some(project))
+    }
+
+    fn from_project_parameters(
+        project: &Project,
+        validated: Option<&dendri_validate::ValidatedProject<'_>>,
+    ) -> Result<Self, CircuitError> {
         let mut backend = Self::new(Circuit::default());
         for comp in &project.components {
-            let parse_f64 = |key: &str, default: f64| -> f64 {
-                comp.params
-                    .get(key)
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .unwrap_or(default)
+            let invalid = |error: dendri_validate::ParameterError| CircuitError::InvalidParameter {
+                component: comp.id.clone(),
+                message: error.message,
             };
-            let parse_bool = |key: &str, default: bool| -> bool {
-                comp.params
-                    .get(key)
-                    .and_then(|s| s.parse::<bool>().ok())
-                    .unwrap_or(default)
+            let resolved;
+            let parameters = if let Some(values) =
+                validated.and_then(|candidate| candidate.parameters(&comp.id))
+            {
+                values
+            } else {
+                resolved =
+                    dendri_validate::resolve_component_parameters(comp, None).map_err(invalid)?;
+                &resolved
             };
+            let real = |key: &str, default| parameters.real(key, default).map_err(invalid);
+            let boolean = |key: &str, default| parameters.boolean(key, default).map_err(invalid);
 
-            match comp.profile.as_str() {
-                "resistor" => {
-                    let r = parse_f64("r_ohm", parse_f64("resistance_ohm", 220.0));
-                    let p = parse_f64("p_rated_w", 0.25);
+            let model = validated
+                .and_then(|project| project.component_model(&comp.profile))
+                .or_else(|| reference_component_model(&comp.profile));
+            match model {
+                Some("spice_resistor") => {
+                    let r = real("r_ohm", 220.0)?;
+                    let p = real("p_rated_w", 0.25)?;
                     backend.circuit.add_component(
                         &comp.id,
                         ComponentSpec::Resistor(ResistorParams::with_power(r, p)),
@@ -276,40 +360,33 @@ impl SpiceCircuitBackend {
                     backend.circuit.connect(&comp.id, "1", &comp.id, "A");
                     backend.circuit.connect(&comp.id, "2", &comp.id, "B");
                 }
-                "led" => {
+                Some("spice_led") => {
                     let mut led = DiodeParams::led_red();
-                    led.i_max_a = parse_f64("if_max_a", led.i_max_a);
-                    led.v_br = parse_f64("vr_max_v", led.v_br);
+                    led.i_max_a = real("if_max_a", led.i_max_a)?;
+                    led.v_br = real("vr_max_v", led.v_br)?;
                     backend
                         .circuit
                         .add_component(&comp.id, ComponentSpec::Diode(led))?;
                 }
-                "diode" => {
+                Some("spice_diode") => {
                     backend.circuit.add_component(
                         &comp.id,
                         ComponentSpec::Diode(DiodeParams::silicon_1n4148()),
                     )?;
                 }
-                "maker-tactile-4pin" => {
-                    let closed = parse_bool("closed", parse_bool("pressed", false));
+                Some("spice_switch_no") => {
+                    let closed = boolean("pressed", false)?;
                     backend.circuit.add_component(
                         &comp.id,
                         ComponentSpec::Switch(SwitchParams::normally_open(closed)),
                     )?;
                     backend.circuit.connect(&comp.id, "1", &comp.id, "A");
                     backend.circuit.connect(&comp.id, "2", &comp.id, "B");
-                }
-                "cmd-pushbutton-no-start" => {
-                    let closed = parse_bool("closed", parse_bool("pressed", false));
-                    backend.circuit.add_component(
-                        &comp.id,
-                        ComponentSpec::Switch(SwitchParams::normally_open(closed)),
-                    )?;
                     backend.circuit.connect(&comp.id, "NO", &comp.id, "A");
                     backend.circuit.connect(&comp.id, "COM", &comp.id, "B");
                 }
-                "cmd-pushbutton-nc-stop" => {
-                    let pressed = parse_bool("pressed", false);
+                Some("spice_switch_nc") => {
+                    let pressed = boolean("pressed", false)?;
                     backend.circuit.add_component(
                         &comp.id,
                         ComponentSpec::Switch(SwitchParams::normally_closed(pressed)),
@@ -317,9 +394,9 @@ impl SpiceCircuitBackend {
                     backend.circuit.connect(&comp.id, "NC", &comp.id, "A");
                     backend.circuit.connect(&comp.id, "COM", &comp.id, "B");
                 }
-                "potentiometer" => {
-                    let r = parse_f64("r_total_ohm", 10_000.0);
-                    let w = parse_f64("wiper", 0.5);
+                Some("spice_potentiometer") => {
+                    let r = real("r_total_ohm", 10_000.0)?;
+                    let w = real("wiper", 0.5)?;
                     backend.circuit.add_component(
                         &comp.id,
                         ComponentSpec::Potentiometer(PotentiometerParams {
@@ -328,10 +405,10 @@ impl SpiceCircuitBackend {
                         }),
                     )?;
                 }
-                "signal-pilot-lamp" => {
+                Some("signal-pilot-lamp") => {
                     // Declarative composite sub-circuit matching `assets/components/signal-pilot-lamp/profile.toml`:
                     // X1 -> r_limit.A, r_limit.B -> lamp_led.A, lamp_led.K -> X2
-                    let r_limit = parse_f64("r_limit_ohm", 1_100.0);
+                    let r_limit = real("r_limit_ohm", 1_100.0)?;
                     let r_id = format!("{}__r_limit", comp.id);
                     let led_id = format!("{}__lamp_led", comp.id);
                     backend.circuit.add_component(
@@ -348,12 +425,12 @@ impl SpiceCircuitBackend {
                     backend.circuit.connect(&r_id, "B", &led_id, "A");
                     backend.circuit.connect(&led_id, "K", &comp.id, "X2");
                 }
-                "sensor-pressure-4-20ma" => {
+                Some("spice_current_source_4_20ma") => {
                     let current_a = if comp.params.contains_key("current_ma") {
-                        parse_f64("current_ma", 4.0) * 1e-3
+                        real("current_ma", 4.0)? * 1e-3
                     } else {
-                        let p = parse_f64("pressure_bar", 0.0);
-                        let p_max = parse_f64("max_bar", 10.0).max(1e-6);
+                        let p = real("pressure_bar", 0.0)?;
+                        let p_max = real("max_bar", 10.0)?;
                         let frac = (p / p_max).clamp(0.0, 1.0);
                         0.004 + frac * 0.016
                     };
@@ -364,22 +441,22 @@ impl SpiceCircuitBackend {
                     // Current flows internally IN -> OUT, so tying GND -> IN injects +current_a out of OUT.
                     backend.circuit.connect(&comp.id, "GND", &comp.id, "IN");
                 }
-                "capacitor" => {
-                    let c = parse_f64("c_f", 1e-6);
+                Some("spice_capacitor") => {
+                    let c = real("c_f", 1e-6)?;
                     backend.circuit.add_component(
                         &comp.id,
                         ComponentSpec::Capacitor(CapacitorParams::ideal(c)),
                     )?;
                 }
-                "inductor" => {
-                    let l = parse_f64("l_h", 1e-3);
-                    let r = parse_f64("r_ser_ohm", 0.0);
+                Some("spice_inductor") => {
+                    let l = real("l_h", 1e-3)?;
+                    let r = real("r_ser_ohm", 0.0)?;
                     backend.circuit.add_component(
                         &comp.id,
                         ComponentSpec::Inductor(InductorParams::new(l, r)),
                     )?;
                 }
-                "ground" => {
+                Some("spice_ground") => {
                     backend
                         .circuit
                         .add_component(&comp.id, ComponentSpec::Ground)?;
@@ -399,8 +476,15 @@ impl SpiceCircuitBackend {
         project: &Project,
     ) -> Result<(), CircuitError> {
         for board in &project.boards {
-            let profile = default_electrical_profile(&board.profile);
-            self.attach_board(BoardCircuitSpec::from_ast_board(board, profile))?;
+            let model =
+                board_model(&board.profile).ok_or_else(|| CircuitError::MissingBoardModel {
+                    board: board.id.clone(),
+                    profile: board.profile.clone(),
+                })?;
+            self.attach_board(BoardCircuitSpec::from_ast_board(
+                board,
+                (model.electrical)(),
+            ))?;
         }
         for wire in &project.wires {
             if let (Ok(from_ep), Ok(to_ep)) = (
@@ -486,6 +570,20 @@ impl SpiceCircuitBackend {
             }
         }
     }
+
+    fn advance_circuit(&mut self, time_us: u64) {
+        for fault in self.circuit.step_to(time_us).faults {
+            if let FaultKind::ConvergenceFailure { island_index } = fault.kind {
+                self.convergence_failures.insert(
+                    island_index,
+                    ElectricalFailure {
+                        time_us: fault.time_us,
+                        island_index,
+                    },
+                );
+            }
+        }
+    }
 }
 
 impl ElectricalBackend for SpiceCircuitBackend {
@@ -562,6 +660,8 @@ impl ElectricalBackend for SpiceCircuitBackend {
     }
 
     fn solve_at(&mut self, target_us: u64) {
+        self.convergence_failures.clear();
+        let target_us = target_us.max(self.time_us);
         self.circuit.compile_topology();
 
         // Step cleanly across any intermediate discrete PWM edges between `self.time_us` and `target_us`
@@ -571,24 +671,32 @@ impl ElectricalBackend for SpiceCircuitBackend {
             if let Some(edge_t) = next_edge
                 && edge_t <= target_us
             {
-                let _ = self.circuit.step_to(edge_t);
+                self.advance_circuit(edge_t);
                 self.time_us = edge_t;
                 self.apply_pwm_levels_at(edge_t);
                 // Re-evaluate DC/switching boundary cleanly right after edge toggle
                 if edge_t == target_us {
-                    let _ = self.circuit.step_to(target_us);
+                    self.advance_circuit(target_us);
                 }
             } else {
-                let _ = self.circuit.step_to(target_us);
+                self.advance_circuit(target_us);
                 self.time_us = target_us;
             }
         }
 
         // Handle same-timestamp dirty solve (e.g., GPIO write or switch actuation at current time_us)
         self.apply_pwm_levels_at(target_us);
-        let _ = self.circuit.step_to(target_us);
+        self.advance_circuit(target_us);
         self.time_us = target_us;
         self.monitor_pin_faults(target_us);
+    }
+
+    fn electrical_failures(&self) -> Vec<ElectricalFailure> {
+        self.convergence_failures.values().copied().collect()
+    }
+
+    fn input_solution_is_valid(&self, board_id: &str, pin: &str) -> bool {
+        self.circuit.terminal_voltage(board_id, pin).is_finite()
     }
 
     fn read_board_digital_in(&self, board_id: &str, pin: &str) -> ElectricalDigitalLevel {
@@ -619,7 +727,7 @@ impl ElectricalBackend for SpiceCircuitBackend {
         let trans_next = self
             .circuit
             .recommended_transient_dt_us()
-            .map(|dt| self.time_us.saturating_add(dt));
+            .and_then(|dt| self.time_us.checked_add(dt));
         match (pwm_next, trans_next) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) => Some(a),

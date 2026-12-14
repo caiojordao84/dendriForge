@@ -11,6 +11,10 @@ use dendri_frontend_core::{
 };
 use dendri_span::{Diagnostic, ErrorCode, Span};
 
+#[cfg(test)]
+#[path = "lexer_audit.rs"]
+mod audit;
+
 /// Lexical token kind for IEC 61131-3 Structured Text (`asl-core@1` + Ed. 3 `Foreign` hooks).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum TokenKind {
@@ -480,12 +484,10 @@ fn lex_typed_or_time_literal(
 
     // IEC duration literal: `T#...` or `TIME#...`
     if upper == "T" || upper == "TIME" {
-        let negative = cursor.eat_char('-');
-        let body_start = cursor.pos();
-        let _ = cursor.eat_while(|c| c.is_ascii_alphanumeric() || c == '_');
-        let body = cursor.slice_from(body_start);
+        let (body, value) = dendri_expr::duration::scan_duration(cursor.remaining());
+        let _ = cursor.eat_str(body);
         let span = cursor.span_from(start);
-        let us = parse_iec_duration_us(body, negative).ok_or_else(|| {
+        let us = value.ok_or_else(|| {
             lex_diag(
                 ErrorCode::ErrTomlSyntax,
                 span,
@@ -818,7 +820,8 @@ pub(crate) fn fits_scalar_int_range(ty: &ScalarType, val: i128) -> bool {
         | ScalarType::Real
         | ScalarType::Lreal
         | ScalarType::Time
-        | ScalarType::String { .. } => false,
+        | ScalarType::String { .. }
+        | ScalarType::Template => false,
     }
 }
 
@@ -1190,66 +1193,4 @@ fn lex_vendor_pragma(
         board_id,
         "unterminated `{...}` vendor pragma",
     ))
-}
-
-/// Parses IEC 61131-3 compound duration bodies (`500us`, `1s500ms`, `2m`, `1h30m`, etc.)
-/// into signed microseconds (`i64`).
-fn parse_iec_duration_us(body: &str, negative: bool) -> Option<i64> {
-    if body.is_empty() {
-        return None;
-    }
-    let bytes = body.as_bytes();
-    let mut idx = 0usize;
-    let mut total: i128 = 0;
-    let mut parsed_any = false;
-
-    while idx < bytes.len() {
-        let num_start = idx;
-        while bytes
-            .get(idx)
-            .is_some_and(|b| b.is_ascii_digit() || *b == b'_')
-        {
-            idx = idx.saturating_add(1);
-        }
-        if idx == num_start {
-            return None;
-        }
-        let cleaned: String = body
-            .get(num_start..idx)?
-            .chars()
-            .filter(|&c| c != '_')
-            .collect();
-        if cleaned.is_empty() {
-            return None;
-        }
-        let amount: i128 = cleaned.parse().ok()?;
-
-        let unit_start = idx;
-        while bytes.get(idx).is_some_and(u8::is_ascii_alphabetic) {
-            idx = idx.saturating_add(1);
-        }
-        let unit = body.get(unit_start..idx)?.to_ascii_lowercase();
-        let mult: i128 = match unit.as_str() {
-            "us" => 1,
-            "ms" => 1_000,
-            "s" => 1_000_000,
-            "m" => 60_000_000,
-            "h" => 3_600_000_000,
-            "d" => 86_400_000_000,
-            _ => return None,
-        };
-        let term = amount.checked_mul(mult)?;
-        total = total.checked_add(term)?;
-        parsed_any = true;
-    }
-
-    if !parsed_any {
-        return None;
-    }
-    let signed = if negative {
-        total.checked_neg()?
-    } else {
-        total
-    };
-    i64::try_from(signed).ok()
 }

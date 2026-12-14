@@ -29,6 +29,7 @@ pub(crate) fn emit_ladder_bundle(
     bundle: &BoardProgramBundle,
     ctx: &BoardContext,
 ) -> FrontendResult<String> {
+    dendri_frontend_core::check_template_export(&bundle.program, LanguageId::Ladder, ctx)?;
     check_non_box_foreign_export(&bundle.program, ctx)?;
 
     let (projected_comments, mut diags) =
@@ -1520,6 +1521,7 @@ fn format_type_ref(ty: &TypeRef) -> String {
             ScalarType::Lreal => "LREAL".to_owned(),
             ScalarType::Time => "TIME".to_owned(),
             ScalarType::String { max_len } => format!("STRING[{max_len}]"),
+            ScalarType::Template => "TEMPLATE".to_owned(),
             ScalarType::Analog => "ANALOG".to_owned(),
             ScalarType::Duty => "DUTY".to_owned(),
             ScalarType::Code { codec_id } => format!("CODE<{codec_id}>"),

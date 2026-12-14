@@ -8,7 +8,25 @@
 use crate::KernelError;
 use dendri_ast::{AnalogStatus, Endpoint, Project, PullMode};
 use dendri_vm::{AnalogReading, ElectricalDigitalLevel};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+/// A failed electrical island at a particular simulation time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElectricalFailure {
+    pub time_us: u64,
+    pub island_index: usize,
+}
+
+impl std::fmt::Display for ElectricalFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "electrical island {} did not converge at t={}us",
+            self.island_index, self.time_us
+        )
+    }
+}
 
 /// Pluggable electrical backend driven by [`crate::SimKernel`].
 pub trait ElectricalBackend: Send {
@@ -33,6 +51,16 @@ pub trait ElectricalBackend: Send {
     /// Propagates electrical state / solves the circuit at `time_us`.
     fn solve_at(&mut self, time_us: u64);
 
+    /// Convergence failures from the most recent solve, including failures encountered during substeps.
+    fn electrical_failures(&self) -> Vec<ElectricalFailure> {
+        Vec::new()
+    }
+
+    /// False when the pin belongs to an island without a valid solution.
+    fn input_solution_is_valid(&self, _board_id: &str, _pin: &str) -> bool {
+        true
+    }
+
     /// Reads the solved digital logic level seen by a board input pin.
     fn read_board_digital_in(&self, board_id: &str, pin: &str) -> ElectricalDigitalLevel;
 
@@ -40,6 +68,7 @@ pub trait ElectricalBackend: Send {
     fn read_board_analog_in(&self, board_id: &str, pin: &str) -> AnalogReading;
 
     /// Returns the next required electrical transient or bus-arrival timestamp, if any.
+    /// A solve at that timestamp must consume the event, even when no CPU work is due.
     fn next_electrical_event_us(&self) -> Option<u64> {
         None
     }

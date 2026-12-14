@@ -8,6 +8,7 @@
 
 pub mod display;
 pub mod pneumatics;
+pub mod runtime;
 pub mod tank;
 pub mod thermal;
 
@@ -24,7 +25,7 @@ pub use thermal::{ThermalChamber, ThermalChamberParams, pt100_resistance_ohm};
 
 use dendri_circuit::{Circuit, CircuitError};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Borrowed electrical circuit context passed into [`PhysicalComponent::stamp_electrical`].
 pub struct CircuitStampCtx<'a> {
@@ -200,14 +201,33 @@ impl PhysicsWorld {
     pub fn step(&mut self, dt_us: u64, circuit: &mut Circuit) {
         // 1. Gather electrical voltage taps & previous-step domain links per component.
         let mut inputs_by_comp: BTreeMap<String, DomainInputs> = BTreeMap::new();
+        let mut invalid_inputs = BTreeSet::new();
         for tap in &self.voltage_taps {
-            let v_pos = circuit.terminal_voltage(&tap.inst_pos, &tap.port_pos);
-            let v_neg = circuit.terminal_voltage(&tap.inst_neg, &tap.port_neg);
+            let voltage = circuit.terminal_voltage(&tap.inst_pos, &tap.port_pos)
+                - circuit.terminal_voltage(&tap.inst_neg, &tap.port_neg);
+            if !voltage.is_finite() {
+                invalid_inputs.insert(tap.component_id.as_str());
+                continue;
+            }
             inputs_by_comp
                 .entry(tap.component_id.clone())
                 .or_default()
                 .scalars
-                .insert(tap.input_key.clone(), v_pos - v_neg);
+                .insert(tap.input_key.clone(), voltage);
+        }
+        // Freeze dependent state through an electrical failure so NaN never enters a plant integrator.
+        if !invalid_inputs.is_empty() {
+            loop {
+                let before = invalid_inputs.len();
+                for link in &self.links {
+                    if invalid_inputs.contains(link.from_component.as_str()) {
+                        invalid_inputs.insert(link.to_component.as_str());
+                    }
+                }
+                if invalid_inputs.len() == before {
+                    break;
+                }
+            }
         }
         for link in &self.links {
             if let Some(prev_out) = self.last_outputs.get(&link.from_component) {
@@ -231,6 +251,9 @@ impl PhysicsWorld {
         // 2. Advance every component deterministically in BTreeMap ID order.
         let mut next_outputs = BTreeMap::new();
         for (id, comp) in &mut self.components {
+            if invalid_inputs.contains(id.as_str()) {
+                continue;
+            }
             let inp = inputs_by_comp.get(id).cloned().unwrap_or_default();
             let out = comp.step_physics(dt_us, &inp);
             next_outputs.insert(id.clone(), out);
@@ -252,7 +275,9 @@ impl PhysicsWorld {
             }
         }
         for (id, inp) in &switch_inputs {
-            if let Some(comp) = self.components.get_mut(id) {
+            if !invalid_inputs.contains(id.as_str())
+                && let Some(comp) = self.components.get_mut(id)
+            {
                 let out = comp.step_physics(0, inp);
                 self.last_outputs.insert(id.clone(), out);
             }
@@ -260,8 +285,10 @@ impl PhysicsWorld {
 
         // 4. Stamp electrical contacts / sensors back into the MNA circuit.
         let mut ctx = CircuitStampCtx::new(circuit);
-        for comp in self.components.values() {
-            comp.stamp_electrical(&mut ctx);
+        for (id, comp) in &self.components {
+            if !invalid_inputs.contains(id.as_str()) {
+                comp.stamp_electrical(&mut ctx);
+            }
         }
     }
 

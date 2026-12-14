@@ -75,6 +75,19 @@ impl Ink {
 
 #[must_use]
 pub fn paint_ops(scene: &Scene, camera: &Camera, view_w: i32, view_h: i32) -> Vec<PaintOp> {
+    let routed = route::route_all(&scene.wire_ends());
+    paint_ops_routed(scene, camera, view_w, view_h, &routed)
+}
+
+/// Paint using already routed world-space paths.
+#[must_use]
+pub fn paint_ops_routed(
+    scene: &Scene,
+    camera: &Camera,
+    view_w: i32,
+    view_h: i32,
+    routed: &route::Routed,
+) -> Vec<PaintOp> {
     let mut ops = vec![PaintOp::Backdrop];
     ops.extend(grid_ops(camera, view_w, view_h));
     let selection = scene.selection();
@@ -90,10 +103,12 @@ pub fn paint_ops(scene: &Scene, camera: &Camera, view_w: i32, view_h: i32) -> Ve
             });
         }
     }
-    let ends = scene.wire_ends();
-    let routed = route::route_all(&ends);
+    let mut marker_classes = std::collections::BTreeMap::new();
     for (id, points) in &routed.points {
         if let Some(wire) = scene.wire(id) {
+            for &point in points {
+                marker_classes.entry(point).or_insert(wire.class);
+            }
             ops.push(PaintOp::Wire {
                 points: points.clone(),
                 class: wire.class,
@@ -104,13 +119,13 @@ pub fn paint_ops(scene: &Scene, camera: &Camera, view_w: i32, view_h: i32) -> Ve
     for at in &routed.jumps {
         ops.push(PaintOp::Jump {
             at: *at,
-            class: class_for_point(scene, &routed.points, *at),
+            class: marker_classes.get(at).copied().unwrap_or(PinClass::Passive),
         });
     }
     for at in &routed.junctions {
         ops.push(PaintOp::Junction {
             at: *at,
-            class: class_for_point(scene, &routed.points, *at),
+            class: marker_classes.get(at).copied().unwrap_or(PinClass::Passive),
         });
     }
     for (id, part) in scene_parts(scene) {
@@ -134,21 +149,6 @@ pub fn paint_ops(scene: &Scene, camera: &Camera, view_w: i32, view_h: i32) -> Ve
 
 fn scene_parts(scene: &Scene) -> Vec<(&str, &scene::Part)> {
     scene.parts_slice()
-}
-
-fn class_for_point(
-    scene: &Scene,
-    points: &std::collections::BTreeMap<String, Vec<(i32, i32)>>,
-    at: (i32, i32),
-) -> PinClass {
-    for (id, poly) in points {
-        if poly.contains(&at)
-            && let Some(wire) = scene.wire(id)
-        {
-            return wire.class;
-        }
-    }
-    PinClass::Passive
 }
 
 fn grid_ops(camera: &Camera, view_w: i32, view_h: i32) -> Vec<PaintOp> {

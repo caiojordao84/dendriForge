@@ -252,10 +252,10 @@ pub fn feature_matrix_entries() -> Vec<FeatureMatrixEntry> {
         ),
         row(
             "OOP (asl-oop@1)",
-            "FB METHOD (PUBLIC/PRIVATE/PROTECTED), THIS, INTERFACE/EXTENDS, IMPLEMENTS",
+            "Function blocks or classes, methods, and interfaces",
             FeatureSupport::Full,
             "st_asl_oop_v1_methods_and_interfaces_roundtrip_and_vm",
-            "IEC 61131-3 Ed. 3 methods & interfaces closed in DEF-004 (wave-2-gate)",
+            "IEC Ed. 3 function block methods and interface dispatch round-trip and execute in the VM",
         ),
         row(
             "Foreign & Packs",
@@ -280,7 +280,7 @@ pub fn feature_matrix_entries() -> Vec<FeatureMatrixEntry> {
         ),
         row(
             "Conformance",
-            "Negative fixtures for every frozen ErrorCode",
+            "Negative fixtures for frontend diagnostics",
             FeatureSupport::Full,
             "st_negative_fixtures_cover_all_error_codes",
             "Genuine negative fixture for every ST ErrorCode with exact byte span",

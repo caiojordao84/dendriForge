@@ -30,6 +30,8 @@ pub enum ScalarType {
         #[serde(default = "default_string_max_len")]
         max_len: u32,
     },
+    /// An uninterpreted text template and its captured interpolation values.
+    Template,
     Analog,
     Duty,
     Code {
@@ -113,6 +115,18 @@ impl TypeRef {
     pub const fn scalar(ty: ScalarType) -> Self {
         Self::Scalar { ty }
     }
+
+    /// Returns whether a declaration uses TEMPLATE, including array elements.
+    #[must_use]
+    pub fn uses_template(&self) -> bool {
+        match self {
+            Self::Scalar {
+                ty: ScalarType::Template,
+            } => true,
+            Self::Array { elem, .. } => elem.uses_template(),
+            _ => false,
+        }
+    }
 }
 
 impl fmt::Display for TypeRef {
@@ -137,6 +151,7 @@ impl fmt::Display for TypeRef {
                 ScalarType::Lreal => f.write_str("LREAL"),
                 ScalarType::Time => f.write_str("TIME"),
                 ScalarType::String { max_len } => write!(f, "STRING[{max_len}]"),
+                ScalarType::Template => f.write_str("TEMPLATE"),
                 ScalarType::Analog => f.write_str("ANALOG"),
                 ScalarType::Duty => f.write_str("DUTY"),
                 ScalarType::Code { codec_id } => write!(f, "CODE<{codec_id}>"),

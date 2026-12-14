@@ -5,23 +5,24 @@ use super::DendriEditorApp;
 use super::highlight;
 use crate::theme;
 use dendri_ast::{
-    AssumptionPolicy, AuthoringLanguage, BinaryOp, Board, CasePattern, Expr, ExprKind,
-    ForeignFidelity, HardwareKind, LValue, Literal, Pou, PouBody, Stmt, StmtKind, TypeDecl,
-    UnaryOp,
+    AssumptionPolicy, AuthoringLanguage, Board, ForeignFidelity, HardwareKind, SourceProgram,
+    TypeDecl,
 };
-use dendri_frontend_core::{BoardContext, LanguageId};
+use dendri_frontend_core::{BoardContext, LanguageFrontend, LanguageId};
 use dendri_lang_cpp::CppFrontend;
-use dendri_lang_ladder::project_network_to_statements;
+use dendri_lang_ladder::LadderFrontend;
 use dendri_lang_micropython::MicropythonFrontend;
 use dendri_lang_rust::RustFrontend;
-use dendri_lang_sfc::project_chart_to_statements;
+use dendri_lang_sfc::SfcFrontend;
 use dendri_lang_st::StFrontend;
 use dendri_project::{load_project_str, to_toml_string};
 use dendri_span::{Diagnostic, ErrorCode};
 use dendri_sync::{BoardDoc, DirtyViewBuffer, ExportScope, ModuleEdit, SyncEngine, ViewProjection};
 use dendri_theme::{Color, ThemePalette};
-use dendri_validate::MemoryProfileCatalog;
+use dendri_validate::{MemoryProfileCatalog, ValidateOptions, validate_project};
 use egui::{Rect, Sense, Stroke, Vec2};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 const CPP_VIEW: &str = "cpp";
 const ST_VIEW: &str = "st";
@@ -29,7 +30,7 @@ const MPY_VIEW: &str = "micropython";
 const RUST_VIEW: &str = "rust";
 const ASL_VIEW: &str = "asl";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Tab {
     Cpp,
     St,
@@ -115,19 +116,30 @@ impl Inspector {
     }
 }
 
-enum CppLoad {
-    Missing,
-    Ready {
-        text: String,
-        diagnostics: Vec<String>,
-    },
+#[derive(Default)]
+struct CodeView {
+    text: String,
+    diagnostics: Vec<String>,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum DraftProject {
+    Saved(PathBuf),
+    Unsaved(u64),
+}
+
+type ViewDrafts = BTreeMap<String, DirtyViewBuffer>;
+type ProjectDrafts = BTreeMap<Option<String>, ViewDrafts>;
 
 /// C++ / ASL authoring surface for the focused board.
 pub(super) struct CodeStudio {
     catalog: MemoryProfileCatalog,
     project: Option<dendri_ast::Project>,
     doc: Option<BoardDoc>,
+    document_id: u64,
+    document_path: Option<PathBuf>,
+    draft_project: DraftProject,
+    parked_drafts: BTreeMap<DraftProject, ProjectDrafts>,
     bound_epoch: u64,
     bound_generation: u64,
     bound_board_gen: u64,
@@ -141,16 +153,8 @@ pub(super) struct CodeStudio {
     /// `NOT TRANSLATED` markers for hardware-specific `Foreign` nodes (with warnings in
     /// Diagnostics); when `false`, enforces strict `ERR_FOREIGN_EXPORT_BLOCKED` export gating.
     allow_foreign_preview: bool,
-    cpp_text: String,
-    st_text: String,
-    mpy_text: String,
-    rust_text: String,
-    asl_text: String,
-    cpp_loaded: bool,
-    st_loaded: bool,
-    mpy_loaded: bool,
-    rust_loaded: bool,
-    asl_loaded: bool,
+    views: BTreeMap<Tab, CodeView>,
+    active_edit: Option<String>,
     diagnostics: Vec<String>,
     cursor: usize,
     updated: bool,
@@ -163,6 +167,10 @@ impl CodeStudio {
             catalog: MemoryProfileCatalog::builtin_reference(),
             project: None,
             doc: None,
+            document_id: 0,
+            document_path: None,
+            draft_project: DraftProject::Unsaved(0),
+            parked_drafts: BTreeMap::new(),
             bound_epoch: u64::MAX,
             bound_generation: u64::MAX,
             bound_board_gen: u64::MAX,
@@ -171,16 +179,8 @@ impl CodeStudio {
             selected_module: None,
             new_module_name: String::new(),
             allow_foreign_preview: true,
-            cpp_text: String::new(),
-            st_text: String::new(),
-            mpy_text: String::new(),
-            rust_text: String::new(),
-            asl_text: String::new(),
-            cpp_loaded: false,
-            st_loaded: false,
-            mpy_loaded: false,
-            rust_loaded: false,
-            asl_loaded: false,
+            views: BTreeMap::new(),
+            active_edit: None,
             diagnostics: Vec::new(),
             cursor: 0,
             updated: false,
@@ -201,20 +201,13 @@ impl CodeStudio {
         {
             return;
         }
+        self.park_drafts();
         let switched_target = self.bound_epoch != epoch || self.bound_board_gen != board_gen;
         self.bound_epoch = epoch;
         self.bound_board_gen = board_gen;
         self.bound_generation = generation;
-        self.cpp_text.clear();
-        self.st_text.clear();
-        self.mpy_text.clear();
-        self.rust_text.clear();
-        self.asl_text.clear();
-        self.cpp_loaded = false;
-        self.st_loaded = false;
-        self.mpy_loaded = false;
-        self.rust_loaded = false;
-        self.asl_loaded = false;
+        self.views.clear();
+        self.active_edit = None;
         self.diagnostics.clear();
         self.updated = false;
         let Some(project) = project else {
@@ -223,17 +216,22 @@ impl CodeStudio {
             self.selected_module = None;
             return;
         };
-        let Some(board_id) = board_id else {
-            self.project = Some(project);
-            self.doc = None;
-            self.selected_module = None;
-            return;
-        };
-        self.doc = BoardDoc::from_project(&project, board_id);
+        self.doc = BoardDoc::from_project_target(&project, board_id);
+        if let Some(doc) = self.doc.as_mut() {
+            doc.revision = generation;
+            if let Some(drafts) = self.parked_drafts.get_mut(&self.draft_project) {
+                doc.dirty_buffers = drafts
+                    .remove(&board_id.map(str::to_owned))
+                    .unwrap_or_default();
+            }
+        }
         if switched_target {
             self.selected_module = None;
             if let Some(board) = self.doc.as_ref().map(|d| &d.board) {
                 self.tab = default_tab_for_board(board);
+            }
+            if board_id.is_none() && project.source.is_none() {
+                self.tab = Tab::Cpp;
             }
         } else if let Some(ref sel) = self.selected_module
             && self
@@ -244,6 +242,70 @@ impl CodeStudio {
             self.selected_module = None;
         }
         self.project = Some(project);
+    }
+
+    fn bind_document(&mut self, document_id: u64, path: Option<&Path>) {
+        if self.document_id == document_id && self.document_path.as_deref() == path {
+            return;
+        }
+        let next = path.map_or(DraftProject::Unsaved(document_id), |path| {
+            DraftProject::Saved(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
+        });
+        if self.document_id == document_id && self.draft_project != next {
+            // Save As keeps the same document. Move drafts of unfocused boards as well.
+            if let Some(drafts) = self.parked_drafts.remove(&self.draft_project) {
+                self.parked_drafts
+                    .entry(next.clone())
+                    .or_default()
+                    .extend(drafts);
+            }
+        } else if self.document_id != document_id {
+            if matches!(self.draft_project, DraftProject::Saved(_)) {
+                self.park_drafts();
+            } else {
+                if let Some(doc) = self.doc.as_mut() {
+                    doc.dirty_buffers.clear();
+                }
+                self.parked_drafts.remove(&self.draft_project);
+            }
+        }
+        self.document_id = document_id;
+        self.document_path = path.map(Path::to_path_buf);
+        self.draft_project = next;
+    }
+
+    fn park_drafts(&mut self) {
+        if let Some(doc) = self.doc.as_mut()
+            && !doc.dirty_buffers.is_empty()
+        {
+            self.parked_drafts
+                .entry(self.draft_project.clone())
+                .or_default()
+                .insert(
+                    (!doc.is_source()).then(|| doc.board.id.clone()),
+                    std::mem::take(&mut doc.dirty_buffers),
+                );
+        }
+    }
+
+    pub(super) fn project_code_moved_to(&mut self, board_id: &str) {
+        if self.doc.as_ref().is_some_and(BoardDoc::is_source) {
+            self.park_drafts();
+        }
+        if let Some(parked) = self.parked_drafts.get_mut(&self.draft_project)
+            && let Some(drafts) = parked.remove(&None)
+        {
+            parked.insert(Some(board_id.to_owned()), drafts);
+        }
+    }
+
+    pub(super) fn has_pending_drafts(&self, all_projects: bool) -> bool {
+        self.doc
+            .as_ref()
+            .is_some_and(|doc| !doc.dirty_buffers.is_empty())
+            || self.parked_drafts.iter().any(|(project, drafts)| {
+                !drafts.is_empty() && (all_projects || *project == self.draft_project)
+            })
     }
 
     #[cfg(test)]
@@ -257,67 +319,55 @@ impl CodeStudio {
         self.doc = BoardDoc::from_project(&project, &board_id);
         self.project = Some(project);
         self.bound_epoch = 0;
-        self.cpp_text.clear();
-        self.st_text.clear();
-        self.mpy_text.clear();
-        self.rust_text.clear();
-        self.asl_text.clear();
-        self.cpp_loaded = false;
-        self.st_loaded = false;
-        self.mpy_loaded = false;
-        self.rust_loaded = false;
-        self.asl_loaded = false;
+        self.views.clear();
+        self.active_edit = None;
         self.diagnostics.clear();
         self.updated = false;
         Ok(())
     }
 
     pub(super) fn prepare_visible(&mut self) {
-        match self.tab {
-            Tab::Cpp if !self.cpp_loaded => self.load_cpp(),
-            Tab::St if !self.st_loaded => self.load_st(),
-            Tab::Micropython if !self.mpy_loaded => self.load_mpy(),
-            Tab::Rust if !self.rust_loaded => self.load_rust(),
-            Tab::Asl if !self.asl_loaded => self.load_asl(),
-            Tab::Cpp
-            | Tab::St
-            | Tab::Micropython
-            | Tab::Rust
-            | Tab::Asl
-            | Tab::Ladder
-            | Tab::Grafcet => {}
+        if self.views.len() < Tab::ALL.len() {
+            self.reload_views();
         }
     }
 
     fn select_tab(&mut self, tab: Tab) {
         self.tab = tab;
-        self.reload_active_tab();
+        self.active_edit = None;
+        self.prepare_visible();
+        self.update_visible_diagnostics();
     }
 
-    fn reload_active_tab(&mut self) {
-        match self.tab {
-            Tab::Cpp => {
-                self.cpp_loaded = false;
-                self.load_cpp();
-            }
-            Tab::St => {
-                self.st_loaded = false;
-                self.load_st();
-            }
-            Tab::Micropython => {
-                self.mpy_loaded = false;
-                self.load_mpy();
-            }
-            Tab::Rust => {
-                self.rust_loaded = false;
-                self.load_rust();
-            }
-            Tab::Asl => {
-                self.asl_loaded = false;
-                self.load_asl();
-            }
-            Tab::Ladder | Tab::Grafcet => {}
-        }
+    fn reload_views(&mut self) {
+        self.active_edit = None;
+        self.refresh_projections();
+        self.update_visible_diagnostics();
+    }
+
+    fn refresh_projections(&mut self) {
+        self.views = Tab::ALL
+            .into_iter()
+            .map(|tab| (tab, self.project_view(tab)))
+            .collect();
+    }
+
+    fn update_visible_diagnostics(&mut self) {
+        self.diagnostics = self
+            .views
+            .get(&self.tab)
+            .map_or_else(Vec::new, |view| view.diagnostics.clone());
+    }
+
+    fn remember_failed_edit(&mut self, src: &str) {
+        self.active_edit = Some(src.to_owned());
+        self.views.insert(
+            self.tab,
+            CodeView {
+                text: src.to_owned(),
+                diagnostics: self.diagnostics.clone(),
+            },
+        );
     }
 
     pub(super) fn select_module(&mut self, module: Option<String>) {
@@ -326,11 +376,7 @@ impl CodeStudio {
         }
         self.selected_module = module;
         self.cursor = 0;
-        self.cpp_loaded = false;
-        self.st_loaded = false;
-        self.mpy_loaded = false;
-        self.rust_loaded = false;
-        self.reload_active_tab();
+        self.reload_views();
     }
 
     pub(super) fn add_module(&mut self, raw_name: &str) -> Result<(), String> {
@@ -376,7 +422,7 @@ impl CodeStudio {
         } else {
             Apply::NoBoard
         };
-        let res = self.finish_cpp(outcome);
+        let res = self.finish_edit(outcome);
         if res.is_ok() {
             self.new_module_name.clear();
             self.select_module(Some(mod_name));
@@ -415,149 +461,116 @@ impl CodeStudio {
     }
 
     pub(super) fn apply_cpp(&mut self, src: &str) -> Result<(), String> {
-        self.tab = Tab::Cpp;
-        self.cpp_text = src.to_owned();
-        self.cpp_loaded = true;
-        let catalog = self.catalog.clone();
-        let view_key = self.view_key_for(CPP_VIEW);
-        let target_mod = self.selected_module.clone();
-        let outcome = if let Some(doc) = self.doc.as_mut() {
-            let ctx = context_for(&doc.board);
-            let frontend = CppFrontend::new();
-            let result = if let Some(mod_name) = target_mod.as_deref() {
-                SyncEngine::new().apply_module_edit(
-                    doc,
-                    ModuleEdit {
-                        view_key: &view_key,
-                        module_name: mod_name,
-                        source: src,
-                    },
-                    &frontend,
-                    &ctx,
-                    &catalog,
-                )
-            } else {
-                SyncEngine::new().apply_view_edit(doc, view_key, src, &frontend, &ctx, &catalog)
-            };
-            match result {
-                Ok(report) => Apply::Ok(messages(&report.diagnostics)),
-                Err(err) => Apply::Err(messages(err.diagnostics()), err.to_string()),
-            }
-        } else {
-            Apply::NoBoard
-        };
-        self.finish_cpp(outcome)
+        self.apply_text(Tab::Cpp, CPP_VIEW, src, &CppFrontend::new())
     }
 
     pub(super) fn apply_st(&mut self, src: &str) -> Result<(), String> {
-        self.tab = Tab::St;
-        self.st_text = src.to_owned();
-        self.st_loaded = true;
-        let catalog = self.catalog.clone();
-        let view_key = self.view_key_for(ST_VIEW);
-        let target_mod = self.selected_module.clone();
-        let outcome = if let Some(doc) = self.doc.as_mut() {
-            let ctx = context_for(&doc.board);
-            let frontend = StFrontend::new();
-            let result = if let Some(mod_name) = target_mod.as_deref() {
-                SyncEngine::new().apply_module_edit(
-                    doc,
-                    ModuleEdit {
-                        view_key: &view_key,
-                        module_name: mod_name,
-                        source: src,
-                    },
-                    &frontend,
-                    &ctx,
-                    &catalog,
-                )
-            } else {
-                SyncEngine::new().apply_view_edit(doc, view_key, src, &frontend, &ctx, &catalog)
-            };
-            match result {
-                Ok(report) => Apply::Ok(messages(&report.diagnostics)),
-                Err(err) => Apply::Err(messages(err.diagnostics()), err.to_string()),
-            }
-        } else {
-            Apply::NoBoard
-        };
-        self.finish_cpp(outcome)
+        self.apply_text(Tab::St, ST_VIEW, src, &StFrontend::new())
     }
 
     pub(super) fn apply_mpy(&mut self, src: &str) -> Result<(), String> {
-        self.tab = Tab::Micropython;
-        self.mpy_text = src.to_owned();
-        self.mpy_loaded = true;
-        let catalog = self.catalog.clone();
-        let view_key = self.view_key_for(MPY_VIEW);
-        let target_mod = self.selected_module.clone();
-        let outcome = if let Some(doc) = self.doc.as_mut() {
-            let ctx = context_for(&doc.board);
-            let frontend = MicropythonFrontend::new();
-            let result = if let Some(mod_name) = target_mod.as_deref() {
-                SyncEngine::new().apply_module_edit(
-                    doc,
-                    ModuleEdit {
-                        view_key: &view_key,
-                        module_name: mod_name,
-                        source: src,
-                    },
-                    &frontend,
-                    &ctx,
-                    &catalog,
-                )
-            } else {
-                SyncEngine::new().apply_view_edit(doc, view_key, src, &frontend, &ctx, &catalog)
-            };
-            match result {
-                Ok(report) => Apply::Ok(messages(&report.diagnostics)),
-                Err(err) => Apply::Err(messages(err.diagnostics()), err.to_string()),
-            }
-        } else {
-            Apply::NoBoard
-        };
-        self.finish_cpp(outcome)
+        self.apply_text(Tab::Micropython, MPY_VIEW, src, &MicropythonFrontend::new())
     }
 
     pub(super) fn apply_rust(&mut self, src: &str) -> Result<(), String> {
-        self.tab = Tab::Rust;
-        self.rust_text = src.to_owned();
-        self.rust_loaded = true;
+        self.apply_text(Tab::Rust, RUST_VIEW, src, &RustFrontend::new())
+    }
+
+    fn apply_text(
+        &mut self,
+        tab: Tab,
+        key: &str,
+        src: &str,
+        frontend: &dyn LanguageFrontend,
+    ) -> Result<(), String> {
+        self.tab = tab;
         let catalog = self.catalog.clone();
-        let view_key = self.view_key_for(RUST_VIEW);
+        let view_key = self.view_key_for(key);
         let target_mod = self.selected_module.clone();
+        let mut board_conflict = false;
         let outcome = if let Some(doc) = self.doc.as_mut() {
             let ctx = context_for(&doc.board);
-            let frontend = RustFrontend::new();
+            let engine = SyncEngine::new();
             let result = if let Some(mod_name) = target_mod.as_deref() {
-                SyncEngine::new().apply_module_edit(
+                engine.apply_module_edit(
                     doc,
                     ModuleEdit {
                         view_key: &view_key,
                         module_name: mod_name,
                         source: src,
                     },
-                    &frontend,
+                    frontend,
                     &ctx,
                     &catalog,
                 )
             } else {
-                SyncEngine::new().apply_view_edit(doc, view_key, src, &frontend, &ctx, &catalog)
+                engine.apply_view_edit(doc, view_key, src, frontend, &ctx, &catalog)
             };
             match result {
                 Ok(report) => Apply::Ok(messages(&report.diagnostics)),
-                Err(err) => Apply::Err(messages(err.diagnostics()), err.to_string()),
+                Err(err) => {
+                    board_conflict = !doc.is_source()
+                        && target_mod.is_none()
+                        && err.diagnostics().iter().any(|diagnostic| {
+                            matches!(
+                                diagnostic.code,
+                                ErrorCode::ErrUnknownPort
+                                    | ErrorCode::ErrPinCapabilityMismatch
+                                    | ErrorCode::ErrHardwarePinConflict
+                                    | ErrorCode::ErrTypeMismatch
+                            )
+                        });
+                    Apply::Err(messages(err.diagnostics()), err.to_string())
+                }
             }
         } else {
             Apply::NoBoard
         };
-        self.finish_cpp(outcome)
+        let outcome = if board_conflict {
+            self.translate_as_project_code(&self.view_key_for(key), src, frontend)
+                .unwrap_or(outcome)
+        } else {
+            outcome
+        };
+        let result = self.finish_edit(outcome);
+        if result.is_ok() {
+            self.refresh_projections();
+            self.active_edit = Some(src.to_owned());
+        } else {
+            self.remember_failed_edit(src);
+        }
+        result
+    }
+
+    fn translate_as_project_code(
+        &mut self,
+        view_key: &str,
+        src: &str,
+        frontend: &dyn LanguageFrontend,
+    ) -> Option<Apply> {
+        let project = self.project.as_ref()?;
+        // A board draft may open an empty project source without replacing another script.
+        if project.source.is_some() {
+            return None;
+        }
+        let mut portable = BoardDoc::from_source(project);
+        let ctx = context_for(&portable.board);
+        let report = SyncEngine::new()
+            .apply_view_edit(&mut portable, view_key, src, frontend, &ctx, &self.catalog)
+            .ok()?;
+        if let Some(doc) = self.doc.as_mut() {
+            doc.dirty_buffers.remove(view_key);
+        }
+        self.park_drafts();
+        self.doc = Some(portable);
+        let mut diagnostics = messages(&report.diagnostics);
+        diagnostics
+            .push("Saved as project code. Choose a compatible board when you run it.".to_owned());
+        Some(Apply::Ok(diagnostics))
     }
 
     pub(super) fn apply_asl(&mut self, src: &str) -> Result<(), String> {
         self.tab = Tab::Asl;
-        self.asl_text = src.to_owned();
-        self.asl_loaded = true;
         let parsed = match load_project_str(src, None) {
             Ok(project) => project,
             Err(err) => {
@@ -570,30 +583,43 @@ impl CodeStudio {
                 return Err(err.to_string());
             }
         };
-        let Some(board_id) = self.doc.as_ref().map(|doc| doc.board.id.clone()) else {
-            self.diagnostics = vec!["No board loaded".to_owned()];
-            return Err("No board loaded".to_owned());
-        };
-        let Some(board) = parsed
-            .boards
-            .iter()
-            .find(|board| board.id == board_id)
-            .cloned()
-        else {
-            let diagnostic = Diagnostic::new(
-                ErrorCode::ErrTomlSyntax,
-                format!("focused board `{board_id}` is not in the ASL projection"),
-            );
-            self.record_dirty(ASL_VIEW, src, vec![diagnostic]);
-            return Err(format!(
-                "focused board `{board_id}` is not in the ASL projection"
-            ));
-        };
+        let diagnostics = validate_project(&parsed, &self.catalog, &ValidateOptions::default());
+        if diagnostics.has_errors() {
+            self.record_dirty(ASL_VIEW, src, diagnostics.all().to_vec());
+            return Err("ASL validation failed".to_owned());
+        }
+        let board = self.doc.as_ref().and_then(|doc| {
+            if doc.is_source() {
+                Some(parsed.source.as_deref().map_or_else(
+                    || SourceProgram::default().to_document_board(),
+                    SourceProgram::to_document_board,
+                ))
+            } else {
+                parsed
+                    .boards
+                    .iter()
+                    .find(|board| board.id == doc.board.id)
+                    .cloned()
+            }
+        });
+        if let Some(doc) = self.doc.as_ref()
+            && board.is_none()
         {
-            let Some(doc) = self.doc.as_mut() else {
-                return Err("No board loaded".to_owned());
-            };
-            doc.board = board;
+            let message = format!(
+                "focused board `{}` is not in the ASL projection",
+                doc.board.id
+            );
+            self.record_dirty(
+                ASL_VIEW,
+                src,
+                vec![Diagnostic::new(ErrorCode::ErrTomlSyntax, message.clone())],
+            );
+            return Err(message);
+        }
+        if let Some(doc) = self.doc.as_mut() {
+            if let Some(board) = board {
+                doc.board = board;
+            }
             doc.libraries = parsed.libraries.clone();
             doc.packs = parsed.packs.clone();
             doc.revision = doc.revision.saturating_add(1);
@@ -601,25 +627,19 @@ impl CodeStudio {
         }
         self.project = Some(parsed);
         self.updated = true;
-        self.cpp_loaded = false;
-        self.st_loaded = false;
-        self.mpy_loaded = false;
-        self.rust_loaded = false;
         self.diagnostics.clear();
+        self.refresh_projections();
+        self.active_edit = Some(src.to_owned());
         Ok(())
     }
 
     #[must_use]
     pub(super) fn editor_text(&self) -> String {
-        match self.tab {
-            Tab::Cpp => self.cpp_text.clone(),
-            Tab::St => self.st_text.clone(),
-            Tab::Micropython => self.mpy_text.clone(),
-            Tab::Rust => self.rust_text.clone(),
-            Tab::Asl => self.asl_text.clone(),
-            Tab::Ladder => derived_projection(self.board(), false),
-            Tab::Grafcet => derived_projection(self.board(), true),
-        }
+        self.active_edit.clone().unwrap_or_else(|| {
+            self.views
+                .get(&self.tab)
+                .map_or_else(String::new, |view| view.text.clone())
+        })
     }
 
     #[must_use]
@@ -741,224 +761,76 @@ impl CodeStudio {
         }
     }
 
-    fn load_cpp(&mut self) {
-        match self.project_cpp() {
-            CppLoad::Missing => {
-                self.cpp_text.clear();
-                self.diagnostics = vec!["No board loaded".to_owned()];
-            }
-            CppLoad::Ready { text, diagnostics } => {
-                self.cpp_text = text;
-                self.diagnostics = diagnostics;
-            }
-        }
-        self.cpp_loaded = true;
-    }
-
-    fn load_st(&mut self) {
-        match self.project_st() {
-            CppLoad::Missing => {
-                self.st_text.clear();
-                self.diagnostics = vec!["No board loaded".to_owned()];
-            }
-            CppLoad::Ready { text, diagnostics } => {
-                self.st_text = text;
-                self.diagnostics = diagnostics;
-            }
-        }
-        self.st_loaded = true;
-    }
-
-    fn load_mpy(&mut self) {
-        match self.project_mpy() {
-            CppLoad::Missing => {
-                self.mpy_text.clear();
-                self.diagnostics = vec!["No board loaded".to_owned()];
-            }
-            CppLoad::Ready { text, diagnostics } => {
-                self.mpy_text = text;
-                self.diagnostics = diagnostics;
-            }
-        }
-        self.mpy_loaded = true;
-    }
-
-    fn load_rust(&mut self) {
-        match self.project_rust() {
-            CppLoad::Missing => {
-                self.rust_text.clear();
-                self.diagnostics = vec!["No board loaded".to_owned()];
-            }
-            CppLoad::Ready { text, diagnostics } => {
-                self.rust_text = text;
-                self.diagnostics = diagnostics;
-            }
-        }
-        self.rust_loaded = true;
-    }
-
-    fn load_asl(&mut self) {
-        if let Some(dirty) = self
-            .doc
-            .as_ref()
-            .and_then(|doc| doc.dirty_buffer(ASL_VIEW).cloned())
-        {
-            self.asl_text = dirty.source;
-            self.diagnostics = messages(&dirty.diagnostics);
-            self.asl_loaded = true;
-            return;
-        }
-        match self.project.as_ref() {
-            Some(project) => match to_toml_string(project) {
-                Ok(text) => {
-                    self.asl_text = text;
-                    self.diagnostics.clear();
-                }
-                Err(err) => {
-                    self.diagnostics = vec![err.to_string()];
-                }
-            },
-            None => {
-                self.asl_text.clear();
-                self.diagnostics = vec!["No board loaded".to_owned()];
-            }
-        }
-        self.asl_loaded = true;
-    }
-
     fn toggle_foreign_preview(&mut self) {
         self.allow_foreign_preview = !self.allow_foreign_preview;
-        self.cpp_loaded = false;
-        self.st_loaded = false;
-        self.mpy_loaded = false;
-        self.rust_loaded = false;
+        self.reload_views();
     }
 
-    fn project_cpp(&self) -> CppLoad {
+    fn project_view(&self, tab: Tab) -> CodeView {
         let Some(doc) = &self.doc else {
-            return CppLoad::Missing;
+            return CodeView::default();
+        };
+        if tab == Tab::Asl {
+            if let Some(draft) = doc.dirty_buffer(ASL_VIEW) {
+                return CodeView {
+                    text: draft.source.clone(),
+                    diagnostics: messages(&draft.diagnostics),
+                };
+            }
+            return match self.project.as_ref().map(to_toml_string) {
+                Some(Ok(text)) => CodeView {
+                    text,
+                    diagnostics: Vec::new(),
+                },
+                Some(Err(err)) => CodeView {
+                    text: String::new(),
+                    diagnostics: vec![err.to_string()],
+                },
+                None => CodeView::default(),
+            };
+        }
+
+        let cpp = CppFrontend::new();
+        let st = StFrontend::new();
+        let mpy = MicropythonFrontend::new();
+        let rust = RustFrontend::new();
+        let ladder = LadderFrontend::new();
+        let sfc = SfcFrontend::new();
+        let (frontend, key): (&dyn LanguageFrontend, &str) = match tab {
+            Tab::Cpp => (&cpp, CPP_VIEW),
+            Tab::St => (&st, ST_VIEW),
+            Tab::Micropython => (&mpy, MPY_VIEW),
+            Tab::Rust => (&rust, RUST_VIEW),
+            Tab::Ladder => (&ladder, "ladder"),
+            Tab::Grafcet => (&sfc, "sfc"),
+            Tab::Asl => return CodeView::default(),
         };
         let ctx = context_for(&doc.board);
-        let frontend = CppFrontend::new();
-        let view_key = self.view_key_for(CPP_VIEW);
-        let scope = self.scope_for(Tab::Cpp);
-        match SyncEngine::new().project_view_or_dirty(
+        let view = SyncEngine::new().project_view_or_dirty(
             doc,
-            &view_key,
-            scope,
-            &frontend,
+            &self.view_key_for(key),
+            self.scope_for(tab),
+            frontend,
             &ctx,
             self.allow_foreign_preview,
-        ) {
-            Ok(ViewProjection::Dirty(buf)) => CppLoad::Ready {
-                text: buf.source,
-                diagnostics: messages(&buf.diagnostics),
+        );
+        match view {
+            Ok(ViewProjection::Dirty(draft)) => CodeView {
+                text: draft.source,
+                diagnostics: messages(&draft.diagnostics),
             },
-            Ok(ViewProjection::Clean(out)) => CppLoad::Ready {
-                text: out.value,
-                diagnostics: messages(&out.diagnostics),
+            Ok(ViewProjection::Clean(output)) => CodeView {
+                text: output.value,
+                diagnostics: messages(&output.diagnostics),
             },
-            Err(diags) => CppLoad::Ready {
+            Err(diagnostics) => CodeView {
                 text: String::new(),
-                diagnostics: messages(&diags),
+                diagnostics: messages(&diagnostics),
             },
         }
     }
 
-    fn project_st(&self) -> CppLoad {
-        let Some(doc) = &self.doc else {
-            return CppLoad::Missing;
-        };
-        let ctx = context_for(&doc.board);
-        let frontend = StFrontend::new();
-        let view_key = self.view_key_for(ST_VIEW);
-        let scope = self.scope_for(Tab::St);
-        match SyncEngine::new().project_view_or_dirty(
-            doc,
-            &view_key,
-            scope,
-            &frontend,
-            &ctx,
-            self.allow_foreign_preview,
-        ) {
-            Ok(ViewProjection::Dirty(buf)) => CppLoad::Ready {
-                text: buf.source,
-                diagnostics: messages(&buf.diagnostics),
-            },
-            Ok(ViewProjection::Clean(out)) => CppLoad::Ready {
-                text: out.value,
-                diagnostics: messages(&out.diagnostics),
-            },
-            Err(diags) => CppLoad::Ready {
-                text: String::new(),
-                diagnostics: messages(&diags),
-            },
-        }
-    }
-
-    fn project_mpy(&self) -> CppLoad {
-        let Some(doc) = &self.doc else {
-            return CppLoad::Missing;
-        };
-        let ctx = context_for(&doc.board);
-        let frontend = MicropythonFrontend::new();
-        let view_key = self.view_key_for(MPY_VIEW);
-        let scope = self.scope_for(Tab::Micropython);
-        match SyncEngine::new().project_view_or_dirty(
-            doc,
-            &view_key,
-            scope,
-            &frontend,
-            &ctx,
-            self.allow_foreign_preview,
-        ) {
-            Ok(ViewProjection::Dirty(buf)) => CppLoad::Ready {
-                text: buf.source,
-                diagnostics: messages(&buf.diagnostics),
-            },
-            Ok(ViewProjection::Clean(out)) => CppLoad::Ready {
-                text: out.value,
-                diagnostics: messages(&out.diagnostics),
-            },
-            Err(diags) => CppLoad::Ready {
-                text: String::new(),
-                diagnostics: messages(&diags),
-            },
-        }
-    }
-
-    fn project_rust(&self) -> CppLoad {
-        let Some(doc) = &self.doc else {
-            return CppLoad::Missing;
-        };
-        let ctx = context_for(&doc.board);
-        let frontend = RustFrontend::new();
-        let view_key = self.view_key_for(RUST_VIEW);
-        let scope = self.scope_for(Tab::Rust);
-        match SyncEngine::new().project_view_or_dirty(
-            doc,
-            &view_key,
-            scope,
-            &frontend,
-            &ctx,
-            self.allow_foreign_preview,
-        ) {
-            Ok(ViewProjection::Dirty(buf)) => CppLoad::Ready {
-                text: buf.source,
-                diagnostics: messages(&buf.diagnostics),
-            },
-            Ok(ViewProjection::Clean(out)) => CppLoad::Ready {
-                text: out.value,
-                diagnostics: messages(&out.diagnostics),
-            },
-            Err(diags) => CppLoad::Ready {
-                text: String::new(),
-                diagnostics: messages(&diags),
-            },
-        }
-    }
-
-    fn finish_cpp(&mut self, outcome: Apply) -> Result<(), String> {
+    fn finish_edit(&mut self, outcome: Apply) -> Result<(), String> {
         match outcome {
             Apply::NoBoard => {
                 self.diagnostics = vec!["No board loaded".to_owned()];
@@ -966,26 +838,11 @@ impl CodeStudio {
             }
             Apply::Ok(diagnostics) => {
                 self.diagnostics = diagnostics;
-                if self.tab != Tab::Cpp {
-                    self.cpp_loaded = false;
-                }
-                if self.tab != Tab::St {
-                    self.st_loaded = false;
-                }
-                if self.tab != Tab::Micropython {
-                    self.mpy_loaded = false;
-                }
-                if self.tab != Tab::Rust {
-                    self.rust_loaded = false;
-                }
-                if self.tab != Tab::Asl {
-                    self.asl_loaded = false;
-                }
-                let board = self.doc.as_ref().map(|doc| doc.board.clone());
-                if let Some(board) = board
+                if let Some(doc) = self.doc.as_ref()
                     && let Some(project) = &mut self.project
-                    && let Some(slot) = project.boards.iter_mut().find(|item| item.id == board.id)
+                    && doc.write_back_to_project(project)
                 {
+                    let board = &doc.board;
                     let uses_oop = board
                         .program
                         .types
@@ -1008,7 +865,6 @@ impl CodeStudio {
                     if uses_oop && !project.meta.requires.iter().any(|r| r == "asl-oop@1") {
                         project.meta.requires.push("asl-oop@1".to_owned());
                     }
-                    *slot = board;
                     self.updated = true;
                 }
                 Ok(())
@@ -1022,6 +878,7 @@ impl CodeStudio {
 
     fn record_dirty(&mut self, key: &str, src: &str, diagnostics: Vec<Diagnostic>) {
         self.diagnostics = messages(&diagnostics);
+        self.remember_failed_edit(src);
         let Some(doc) = self.doc.as_mut() else {
             return;
         };
@@ -1041,7 +898,7 @@ impl CodeStudio {
         self.doc.as_ref().map(|doc| &doc.board)
     }
 
-    fn has_board(&self) -> bool {
+    fn has_document(&self) -> bool {
         self.doc.is_some()
     }
 }
@@ -1054,6 +911,8 @@ enum Apply {
 
 impl DendriEditorApp {
     pub(super) fn sync_code(&mut self) {
+        self.code
+            .bind_document(self.session.document_id(), self.session.path());
         let epoch = self.session.epoch();
         let board_gen = self.session.board_generation();
         let generation = self.session.project_generation();
@@ -1061,7 +920,7 @@ impl DendriEditorApp {
             || self.code.bound_board_gen != board_gen
             || self.code.bound_generation != generation
         {
-            let board = self.session.focused_board_id().map(str::to_owned);
+            let board = self.session.authoring_board_id().map(str::to_owned);
             let project = self.session.project().cloned();
             self.code
                 .attach(epoch, board_gen, generation, project, board.as_deref());
@@ -1119,10 +978,15 @@ impl DendriEditorApp {
 
     pub(super) fn publish_code(&mut self) {
         if let Some(project) = self.code.take_update() {
+            let select_project_code =
+                project.source.is_some() && self.code.doc.as_ref().is_some_and(BoardDoc::is_source);
             self.session.install_project(project);
+            if select_project_code && self.session.authoring_board_id().is_some() {
+                self.session.focus_project_code();
+                self.code.bound_board_gen = self.session.board_generation();
+            }
             // Record our own committed generation so dirty buffers stay attached.
             self.code.bound_generation = self.session.project_generation();
-            self.code.bound_board_gen = self.session.board_generation();
         }
         let (line, column, language, diagnostics) = self.code.status_parts();
         self.session
@@ -1214,7 +1078,10 @@ impl DendriEditorApp {
         let files = self.code.module_files();
         let active_mod = self.code.selected_module.clone();
         let symbols = self.code.symbol_rows();
-        let has_board = self.code.has_board();
+        let has_document = self.code.has_document();
+        let boards = self.session.boards();
+        let current_board = self.session.authoring_board_id().map(str::to_owned);
+        let mut selected_board = current_board.clone();
         let mut clicked_module: Option<Option<String>> = None;
         let mut add_requested = false;
 
@@ -1225,6 +1092,23 @@ impl DendriEditorApp {
                 .max_height(ui.available_height().max(32.0))
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 3.0;
+                    if !boards.is_empty() {
+                        let label = ui.label("Code target");
+                        egui::ComboBox::from_id_salt("code_program_scope")
+                            .selected_text(current_board.as_deref().unwrap_or("Project code"))
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut selected_board, None, "Project code");
+                                for board in &boards {
+                                    ui.selectable_value(
+                                        &mut selected_board,
+                                        Some(board.id.clone()),
+                                        &board.id,
+                                    );
+                                }
+                            })
+                            .response
+                            .labelled_by(label.id);
+                    }
                     if files.len() > 1 {
                         ui.label(
                             egui::RichText::new("Project files")
@@ -1266,7 +1150,7 @@ impl DendriEditorApp {
                         );
                     }
 
-                    if has_board {
+                    if has_document {
                         ui.add_space(8.0);
                         let mod_lbl = ui.label(
                             egui::RichText::new("New module")
@@ -1298,6 +1182,17 @@ impl DendriEditorApp {
             Stroke::new(1.0, theme::to_color32(outline)),
         );
 
+        if selected_board != current_board {
+            if let Some(board) = selected_board {
+                if let Err(error) = self.session.focus_board(&board) {
+                    self.notice = Some(error.to_string());
+                }
+            } else {
+                self.session.focus_project_code();
+            }
+            self.sync_code();
+            return;
+        }
         if let Some(target) = clicked_module {
             self.code.select_module(target);
         }
@@ -1311,10 +1206,10 @@ impl DendriEditorApp {
         let subtle = theme::subtle_outline_color(colors);
         ui.painter()
             .rect_filled(rect, 0.0, theme::to_color32(colors.bg_surface));
-        if !self.code.has_board() {
+        if !self.code.has_document() {
             theme::clipped_pane(ui, rect, colors.bg_surface, egui::Margin::same(12), |ui| {
                 ui.label(
-                    egui::RichText::new("No board loaded")
+                    egui::RichText::new("Open a project to edit source")
                         .size(12.0)
                         .color(theme::to_color32(colors.text_muted)),
                 );
@@ -1489,6 +1384,12 @@ impl DendriEditorApp {
             colors.bg_surface,
             egui::Margin::symmetric(12, 6),
             |ui| {
+                if self.code.panel == Inspector::Diagnostics
+                    && !self.code.diagnostics.is_empty()
+                    && theme::toolbar_button(ui, "Copy diagnostics", false, colors).clicked()
+                {
+                    ui.ctx().copy_text(self.code.diagnostics.join("\n"));
+                }
                 egui::ScrollArea::vertical()
                     .id_salt("code_inspector_scroll")
                     .max_height(ui.available_height().max(32.0))
@@ -1648,292 +1549,27 @@ fn inspector_row_color(panel: Inspector, row: &str, colors: &ThemePalette) -> Co
 }
 
 fn context_for(board: &Board) -> BoardContext {
-    BoardContext::for_profile(&board.id, board.profile.as_str())
+    let mut context = BoardContext::for_profile(&board.id, board.profile.as_str());
+    context.scan_period_us = board.scan_period_us;
+    context
 }
 
 fn messages(diagnostics: &[Diagnostic]) -> Vec<String> {
     diagnostics
         .iter()
-        .map(|diag| format!("{}: {}", diag.severity.as_str(), diag.message))
+        .map(|diag| {
+            let mut message = format!(
+                "{} [{}]: {}",
+                diag.severity.as_str(),
+                diag.code.as_str(),
+                diag.message
+            );
+            if let Some(span) = diag.span {
+                message.push_str(&format!(" (bytes {span})"));
+            }
+            message
+        })
         .collect()
-}
-
-fn board_pous(board: &Board) -> Vec<&Pou> {
-    let mut pous = Vec::new();
-    for module in &board.program.modules {
-        pous.extend(module.pous.iter());
-    }
-    pous.extend(board.program.pous.iter());
-    pous
-}
-
-fn derived_projection(board: Option<&Board>, chart: bool) -> String {
-    let Some(board) = board else {
-        return "No board loaded".to_owned();
-    };
-    let mut lines = Vec::new();
-    for pou in board_pous(board) {
-        match &pou.body {
-            PouBody::Network(net) if !chart => {
-                lines.push(format!("PROGRAM {}", pou.name));
-                for stmt in project_network_to_statements(net) {
-                    format_stmt(&stmt, 1, &mut lines);
-                }
-                lines.push("END_PROGRAM".to_owned());
-            }
-            PouBody::Chart(sfc) if chart => {
-                lines.push(format!("PROGRAM {}", pou.name));
-                for stmt in project_chart_to_statements(sfc) {
-                    format_stmt(&stmt, 1, &mut lines);
-                }
-                lines.push("END_PROGRAM".to_owned());
-            }
-            PouBody::Network(_) | PouBody::Chart(_) | PouBody::Statements(_) => {}
-        }
-    }
-    if lines.is_empty() {
-        if chart {
-            "No grafcet chart".to_owned()
-        } else {
-            "No ladder network".to_owned()
-        }
-    } else {
-        lines.join("\n")
-    }
-}
-
-fn format_stmt(stmt: &Stmt, depth: usize, out: &mut Vec<String>) {
-    let pad = "  ".repeat(depth);
-    match &stmt.kind {
-        StmtKind::Assign { target, value } => {
-            out.push(format!(
-                "{pad}{} := {};",
-                format_lvalue(target),
-                format_expr(value)
-            ));
-        }
-        StmtKind::Call { callee, args } => {
-            let rendered: Vec<String> = args
-                .iter()
-                .map(|arg| match &arg.name {
-                    Some(name) => format!("{name} := {}", format_expr(&arg.value)),
-                    None => format_expr(&arg.value),
-                })
-                .collect();
-            out.push(format!("{pad}{callee}({});", rendered.join(", ")));
-        }
-        StmtKind::MethodCall {
-            receiver,
-            method,
-            args,
-        } => {
-            let rendered: Vec<String> = args
-                .iter()
-                .map(|arg| match &arg.name {
-                    Some(name) => format!("{name} := {}", format_expr(&arg.value)),
-                    None => format_expr(&arg.value),
-                })
-                .collect();
-            out.push(format!(
-                "{pad}{}.{method}({});",
-                format_lvalue(receiver),
-                rendered.join(", ")
-            ));
-        }
-        StmtKind::FbInvoke { instance, inputs } => {
-            let rendered: Vec<String> = inputs
-                .iter()
-                .map(|(name, expr)| format!("{name} := {}", format_expr(expr)))
-                .collect();
-            out.push(format!(
-                "{pad}{}({});",
-                format_lvalue(instance),
-                rendered.join(", ")
-            ));
-        }
-        StmtKind::If {
-            condition,
-            then_body,
-            elif_arms,
-            else_body,
-        } => {
-            out.push(format!("{pad}IF {} THEN", format_expr(condition)));
-            for inner in then_body {
-                format_stmt(inner, depth + 1, out);
-            }
-            for arm in elif_arms {
-                out.push(format!("{pad}ELSIF {} THEN", format_expr(&arm.condition)));
-                for inner in &arm.body {
-                    format_stmt(inner, depth + 1, out);
-                }
-            }
-            if !else_body.is_empty() {
-                out.push(format!("{pad}ELSE"));
-                for inner in else_body {
-                    format_stmt(inner, depth + 1, out);
-                }
-            }
-            out.push(format!("{pad}END_IF;"));
-        }
-        StmtKind::Switch {
-            scrutinee,
-            cases,
-            default,
-        } => {
-            out.push(format!("{pad}CASE {} OF", format_expr(scrutinee)));
-            for case in cases {
-                let labels: Vec<String> = case
-                    .patterns
-                    .iter()
-                    .map(|pat| match pat {
-                        CasePattern::Value(expr) => format_expr(expr),
-                        CasePattern::Range { start, end } => {
-                            format!("{}..{}", format_expr(start), format_expr(end))
-                        }
-                    })
-                    .collect();
-                out.push(format!("{pad}  {}:", labels.join(", ")));
-                for inner in &case.body {
-                    format_stmt(inner, depth + 2, out);
-                }
-            }
-            if let Some(body) = default {
-                out.push(format!("{pad}ELSE"));
-                for inner in body {
-                    format_stmt(inner, depth + 1, out);
-                }
-            }
-            out.push(format!("{pad}END_CASE;"));
-        }
-        StmtKind::While { condition, body } => {
-            out.push(format!("{pad}WHILE {} DO", format_expr(condition)));
-            for inner in body {
-                format_stmt(inner, depth + 1, out);
-            }
-            out.push(format!("{pad}END_WHILE;"));
-        }
-        StmtKind::For {
-            counter,
-            from,
-            to,
-            step,
-            inclusive: _,
-            body,
-        } => {
-            out.push(format!(
-                "{pad}FOR {counter} := {} TO {} BY {} DO",
-                format_expr(from),
-                format_expr(to),
-                format_expr(step)
-            ));
-            for inner in body {
-                format_stmt(inner, depth + 1, out);
-            }
-            out.push(format!("{pad}END_FOR;"));
-        }
-        StmtKind::Break => out.push(format!("{pad}EXIT;")),
-        StmtKind::Continue => out.push(format!("{pad}CONTINUE;")),
-        StmtKind::Return { value } => match value {
-            Some(expr) => out.push(format!("{pad}RETURN {};", format_expr(expr))),
-            None => out.push(format!("{pad}RETURN;")),
-        },
-        StmtKind::Wait { duration } => {
-            out.push(format!("{pad}WAIT({});", format_expr(duration)));
-        }
-        StmtKind::Foreign { language, text, .. } => {
-            out.push(format!("{pad}(* foreign {language}: {text} *)"));
-        }
-    }
-}
-
-fn format_lvalue(lv: &LValue) -> String {
-    match lv {
-        LValue::Var { name, .. } => name.clone(),
-        LValue::Index { base, index, .. } => {
-            format!("{}[{}]", format_lvalue(base), format_expr(index))
-        }
-        LValue::Field { base, field, .. } => format!("{}.{field}", format_lvalue(base)),
-    }
-}
-
-fn format_expr(expr: &Expr) -> String {
-    match &expr.kind {
-        ExprKind::Literal(lit) => match lit {
-            Literal::Bool(true) => "TRUE".to_owned(),
-            Literal::Bool(false) => "FALSE".to_owned(),
-            Literal::Int(value) => value.to_string(),
-            Literal::Float(value) => value.to_string(),
-            Literal::TimeUs(us) => format!("T#{us}us"),
-            Literal::String(text) => format!("'{text}'"),
-        },
-        ExprKind::Ident(name) => name.clone(),
-        ExprKind::Index { base, index } => {
-            format!("{}[{}]", format_expr(base), format_expr(index))
-        }
-        ExprKind::Field { base, field } => format!("{}.{field}", format_expr(base)),
-        ExprKind::Call { callee, args } => {
-            let rendered: Vec<String> = args
-                .iter()
-                .map(|arg| match &arg.name {
-                    Some(name) => format!("{name} := {}", format_expr(&arg.value)),
-                    None => format_expr(&arg.value),
-                })
-                .collect();
-            format!("{callee}({})", rendered.join(", "))
-        }
-        ExprKind::MethodCall {
-            receiver,
-            method,
-            args,
-        } => {
-            let rendered: Vec<String> = args
-                .iter()
-                .map(|arg| match &arg.name {
-                    Some(name) => format!("{name} := {}", format_expr(&arg.value)),
-                    None => format_expr(&arg.value),
-                })
-                .collect();
-            format!(
-                "{}.{method}({})",
-                format_expr(receiver),
-                rendered.join(", ")
-            )
-        }
-        ExprKind::Unary { op, operand } => {
-            let op_text = match op {
-                UnaryOp::Neg => "-",
-                UnaryOp::Pos => "+",
-                UnaryOp::Not => "NOT ",
-                UnaryOp::BitNot => "NOT ",
-            };
-            format!("({op_text}{})", format_expr(operand))
-        }
-        ExprKind::Binary { op, left, right } => {
-            let op_text = match op {
-                BinaryOp::Mul => "*",
-                BinaryOp::Div => "/",
-                BinaryOp::Mod => "MOD",
-                BinaryOp::Add => "+",
-                BinaryOp::Sub => "-",
-                BinaryOp::Shl => "SHL",
-                BinaryOp::Shr => "SHR",
-                BinaryOp::Lt => "<",
-                BinaryOp::Le => "<=",
-                BinaryOp::Gt => ">",
-                BinaryOp::Ge => ">=",
-                BinaryOp::Eq => "=",
-                BinaryOp::Ne => "<>",
-                BinaryOp::BitAnd => "&",
-                BinaryOp::BitXor => "XOR",
-                BinaryOp::BitOr => "|",
-                BinaryOp::And => "AND",
-                BinaryOp::Xor => "XOR",
-                BinaryOp::Or => "OR",
-            };
-            format!("({} {op_text} {})", format_expr(left), format_expr(right))
-        }
-        ExprKind::Foreign { language, text } => format!("FOREIGN('{language}', '{text}')"),
-    }
 }
 
 fn nonempty(rows: Vec<String>, empty: &str) -> Vec<String> {
@@ -2105,6 +1741,7 @@ mod tests {
     use crate::keymap::Action;
     use crate::prefs::Preferences;
     use crate::session::AppKind;
+    use dendri_ast::PouBody;
     use dendri_ast::{AuthoringLanguage, Comment};
     use dendri_frontend_core::{
         BoardProgramBundle, assert_c1_multiset_invariant, assert_c4_reimport_idempotence,
@@ -2113,8 +1750,7 @@ mod tests {
 
     const FIXTURE: &str = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "Code Fixture"
 
@@ -2179,6 +1815,385 @@ void loop() {
             .iter()
             .find(|board| board.id == id)
             .map(|board| board.authoring_language)
+    }
+
+    #[test]
+    fn invalid_view_drafts_survive_board_project_and_revision_changes() {
+        let project_file = std::path::Path::new("first.toml");
+        let project = load_project_str(FIXTURE, None).unwrap();
+        let mut code = CodeStudio::new();
+        code.bind_document(1, Some(project_file));
+        code.attach(1, 1, 1, Some(project), Some("uno"));
+        code.apply_cpp(BLINK).expect("commit valid source");
+        let committed = code.board().unwrap().program.clone();
+        let mut project = code.project.clone().unwrap();
+        code.select_tab(Tab::Asl);
+        let invalid_asl = "[[boards.program.";
+        assert!(code.apply_asl(invalid_asl).is_err());
+        assert_eq!(code.board().unwrap().program, committed);
+
+        code.attach(1, 2, 1, Some(project.clone()), Some("plc"));
+        code.select_tab(Tab::Asl);
+        let plc_draft = "[project";
+        assert!(code.apply_asl(plc_draft).is_err());
+        code.bind_document(2, Some(std::path::Path::new("second.toml")));
+        code.attach(2, 3, 2, Some(project.clone()), Some("uno"));
+        code.select_tab(Tab::Asl);
+        assert_ne!(code.editor_text(), invalid_asl);
+
+        code.bind_document(3, Some(project_file));
+        code.attach(3, 4, 3, Some(project.clone()), Some("uno"));
+        code.select_tab(Tab::Asl);
+        assert_eq!(code.editor_text(), invalid_asl);
+        assert_eq!(code.board().unwrap().program, committed);
+
+        // An authoritative Undo/rebind restores the previous executable program.
+        project.boards[0].program = load_project_str(FIXTURE, None)
+            .unwrap()
+            .boards
+            .remove(0)
+            .program;
+        code.attach(3, 4, 4, Some(project.clone()), Some("uno"));
+        code.select_tab(Tab::Asl);
+        assert_eq!(code.editor_text(), invalid_asl);
+        assert_eq!(code.board().unwrap().program, project.boards[0].program);
+        code.attach(3, 5, 4, Some(project), Some("plc"));
+        code.select_tab(Tab::Asl);
+        assert_eq!(code.editor_text(), plc_draft);
+    }
+
+    #[test]
+    fn a_blank_project_accepts_its_first_board_through_asl() {
+        let mut editor = DendriEditorApp::with_preferences(Preferences::default(), None, false);
+        editor.session.new_project();
+        editor.sync_code();
+        assert!(editor.session.project().unwrap().boards.is_empty());
+        assert!(editor.code.apply_asl("[[boards").is_err());
+        assert!(editor.code.has_pending_drafts(false));
+        editor.code.apply_asl(FIXTURE).unwrap();
+        editor.publish_code();
+        editor.sync_code();
+        assert!(!editor.code.has_pending_drafts(false));
+        assert_eq!(editor.session.focused_board_id(), Some("uno"));
+        assert_eq!(editor.code.board().unwrap().id, "uno");
+    }
+
+    #[test]
+    fn micropython_sensor_script_updates_every_view_with_or_without_uno() {
+        let source = include_str!("../../../dendri-sync/tests/fixtures/ultrasonic_indicators.py");
+        for with_uno in [false, true] {
+            let mut editor = DendriEditorApp::with_preferences(Preferences::default(), None, false);
+            editor.session.new_project();
+            if with_uno {
+                let project = load_project_str(FIXTURE, None).expect("Uno project");
+                editor.session.install_project(project);
+                assert_eq!(editor.session.authoring_board_id(), Some("uno"));
+            }
+            editor.sync_code();
+            editor.code.apply_mpy(source).unwrap_or_else(|error| {
+                panic!("Uno={with_uno}: {error}: {:?}", editor.code.diagnostics)
+            });
+            editor.publish_code();
+            assert_eq!(editor.code.views.len(), Tab::ALL.len());
+            let project = editor.session.project().expect("project");
+            let program = if with_uno {
+                &project.boards.first().expect("Uno still loaded").program
+            } else {
+                &project.source.as_ref().expect("project code").program
+            };
+            let timeout = program
+                .data
+                .iter()
+                .find(|decl| decl.name == "TIMEOUT_ECO")
+                .expect("timeout");
+            assert_eq!(
+                timeout.ty,
+                dendri_ast::TypeRef::scalar(dendri_ast::ScalarType::Dint)
+            );
+            for (tab, text) in [
+                (Tab::Cpp, "pulseIn("),
+                (Tab::St, "PULSE_IN_US("),
+                (Tab::Micropython, "time_pulse_us("),
+                (Tab::Rust, "pulse_in_us("),
+                (Tab::Asl, "PULSE_IN_US("),
+                (Tab::Ladder, "STRUCTURED_POU"),
+                (Tab::Grafcet, "PULSE_IN_US("),
+            ] {
+                let view = editor.code.views.get(&tab).expect("generated view");
+                assert!(
+                    view.text.contains(text),
+                    "{tab:?} with Uno={with_uno}: {:?}",
+                    view.diagnostics
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn board_incompatible_script_remains_translatable_and_selects_hardware_only_on_run() {
+        let mut editor = DendriEditorApp::with_preferences(Preferences::default(), None, false);
+        let project = load_project_str(FIXTURE, None).expect("Uno project");
+        let board_count = project.boards.len();
+        let board_before = project.boards.first().expect("Uno board").clone();
+        editor.session.install_project(project);
+        editor.sync_code();
+        let script = "from machine import Pin, PWM\nbeeper = PWM(Pin(\"GP26\"))\n\ndef loop():\n    beeper.duty_u16(32768)\n";
+        editor.code.apply_mpy(script).unwrap_or_else(|error| {
+            panic!(
+                "portable import failed: {error}: {:?}",
+                editor.code.diagnostics
+            )
+        });
+        editor.publish_code();
+        assert_eq!(editor.session.focused_board_id(), Some("uno"));
+        assert_eq!(editor.session.authoring_board_id(), None);
+        let project = editor.session.project().expect("project");
+        assert_eq!(project.boards.first(), Some(&board_before));
+        assert!(project.source.as_ref().is_some_and(|source| {
+            source
+                .program
+                .hardware
+                .iter()
+                .any(|binding| binding.pin == "GP26")
+        }));
+        let cpp = editor.code.views.get(&Tab::Cpp).expect("generated C++");
+        assert!(cpp.text.contains("analogWrite"), "{:?}", cpp.diagnostics);
+
+        let directory = tempfile::tempdir().expect("test directory");
+        let file = directory.path().join("portable.toml");
+        editor
+            .session
+            .save_as(&file, |_, _| unreachable!())
+            .expect("save");
+        editor.session.open_path(&file).expect("reopen");
+        editor.sync_code();
+        let reopened_uno = editor
+            .session
+            .project()
+            .unwrap()
+            .boards
+            .first()
+            .unwrap()
+            .clone();
+        assert_eq!(editor.session.authoring_board_id(), None);
+        assert!(
+            editor
+                .code
+                .board()
+                .is_some_and(|board| board.id == SourceProgram::DOCUMENT_ID)
+        );
+        editor
+            .session
+            .inspect_board("uno")
+            .expect("inspect circuit");
+        assert_eq!(editor.session.authoring_board_id(), None);
+
+        use egui_kittest::kittest::Queryable;
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1280.0, 800.0))
+            .build_eframe(move |_| editor);
+        harness.state_mut().perform(Action::Step);
+        let _ = harness.run_ok();
+        harness.get_by_label("Arduino Uno R3").click();
+        let _ = harness.run_ok();
+        let editor = harness.state();
+        assert!(
+            editor.board_picker.is_some(),
+            "incompatible board must leave the picker open"
+        );
+        assert!(editor.session.project().unwrap().source.is_some());
+        assert_eq!(editor.session.project().unwrap().boards.len(), board_count);
+
+        harness.get_by_label("Raspberry Pi Pico").click();
+        let _ = harness.run_ok();
+        let editor = harness.state();
+        assert!(editor.board_picker.is_none());
+        let project = editor.session.project().unwrap();
+        let pico = project
+            .boards
+            .iter()
+            .find(|board| board.profile == "raspberry-pi-pico")
+            .expect("compatible target");
+        assert_eq!(project.boards.first(), Some(&reopened_uno));
+        let ctx = context_for(pico);
+        let mut vm = dendri_vm::BoardVm::new(
+            pico,
+            dendri_vm::VmConfig {
+                codecs: ctx.codecs,
+                ..dendri_vm::VmConfig::default()
+            },
+        )
+        .expect("compile project code on Pico");
+        let mut io = dendri_vm::MemoryBoardIo::default();
+        vm.step_cooperative(10_000, &mut io)
+            .expect("execute project code on Pico");
+        assert!(io.pwm_outputs.get("GP26").is_some_and(|&duty| duty > 0));
+    }
+
+    #[test]
+    fn project_code_is_editable_translatable_and_saved_before_simulation() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1280.0, 800.0))
+            .build_eframe(|_| {
+                let mut editor =
+                    DendriEditorApp::with_preferences(Preferences::default(), None, false);
+                editor.session.new_project();
+                editor.perform(Action::OpenCodeStudio);
+                editor
+            });
+        let _ = harness.run_ok();
+        harness.get_by_label("MicroPython").click();
+        let _ = harness.run_ok();
+        harness
+            .get_by_role(egui::accesskit::Role::MultilineTextInput)
+            .click();
+        let source = "# Project counter\nspeed: int = 0\n\ndef loop() -> None:\n    global speed\n    speed = speed + 1\n";
+        harness.event(egui::Event::Text(source.to_owned()));
+        let _ = harness.run_ok();
+
+        let project = harness.state().session.project().unwrap();
+        assert!(project.boards.is_empty());
+        let program = project
+            .source
+            .as_deref()
+            .expect("text entered in CodeStudio")
+            .program
+            .clone();
+        assert!(program.data.iter().any(|decl| decl.name == "speed"));
+        for (tab, output) in [
+            ("C++", "speed ="),
+            ("IEC ST", "speed :="),
+            ("Rust", "speed"),
+        ] {
+            harness.get_by_label(tab).click();
+            let _ = harness.run_ok();
+            let editor = &harness.state().code;
+            assert!(
+                editor.editor_text().contains(output),
+                "{tab}: {:?}",
+                editor.diagnostics
+            );
+        }
+
+        let editor = harness.state_mut();
+        editor.code.select_tab(Tab::Micropython);
+        assert!(editor.code.apply_mpy("def loop(").is_err());
+        assert_eq!(
+            editor
+                .session
+                .project()
+                .unwrap()
+                .source
+                .as_ref()
+                .unwrap()
+                .program,
+            program
+        );
+        editor.code.apply_mpy(source).unwrap();
+        editor.publish_code();
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("counter.toml");
+        editor
+            .session
+            .save_as(&path, |_, _| unreachable!())
+            .unwrap();
+        editor.session.open_path(&path).unwrap();
+        editor.sync_code();
+        assert!(editor.code.editor_text().contains("# Project counter"));
+        let saved = editor.session.project().unwrap();
+        assert!(saved.boards.is_empty());
+        let program = saved.source.as_ref().unwrap().program.clone();
+
+        editor.perform(Action::Step);
+        let _ = harness.run_ok();
+        harness.get_by_label("Cancel").click();
+        let _ = harness.run_ok();
+        assert!(harness.state().session.project().unwrap().boards.is_empty());
+        harness.state_mut().perform(Action::Step);
+        let _ = harness.run_ok();
+        harness.get_by_label("Arduino Uno R3").click();
+        let _ = harness.run_ok();
+        let editor = harness.state_mut();
+        let project = editor.session.project().unwrap();
+        assert!(project.source.is_none());
+        let board = project.boards.first().expect("placed board");
+        assert_eq!(board.program, program);
+        assert!(
+            board
+                .comments
+                .iter()
+                .any(|comment| comment.text.contains("Project counter"))
+        );
+        assert_eq!(editor.session.focused_board_id(), Some(board.id.as_str()));
+        let mut kernel = dendri_sim_kernel::SimKernel::new(
+            project,
+            dendri_sim_kernel::KernelConfig::default(),
+            dendri_sim_kernel::InputTimeline::new(),
+        )
+        .unwrap();
+        kernel.run_until(200).unwrap();
+        assert!(
+            kernel
+                .board_global(&board.id, "speed")
+                .unwrap()
+                .as_i128()
+                .unwrap()
+                > 0
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while editor.session.status_text(None).clock == "00:00:00.000"
+            && std::time::Instant::now() < deadline
+        {
+            editor.poll_live(None);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_ne!(editor.session.status_text(None).clock, "00:00:00.000");
+        assert!(editor.session.undo());
+        assert!(editor.session.project().unwrap().boards.is_empty());
+        assert_eq!(
+            editor
+                .session
+                .project()
+                .unwrap()
+                .source
+                .as_ref()
+                .unwrap()
+                .program,
+            program
+        );
+    }
+
+    #[test]
+    fn visual_apps_can_create_and_share_project_code_without_a_board() {
+        let mut editor = DendriEditorApp::with_preferences(Preferences::default(), None, false);
+        editor.session.new_project();
+        editor.sync_ladder();
+        editor.ladder.add_rung().expect("create a ladder network");
+        editor.publish_ladder();
+        editor.sync_grafcet();
+        editor.grafcet.add_initial_step().expect("create a chart");
+        editor.publish_grafcet();
+        editor.sync_code();
+        let project = editor.session.project().unwrap();
+        assert!(project.boards.is_empty());
+        let pous = &project.source.as_ref().unwrap().program.pous;
+        assert!(
+            pous.iter()
+                .any(|pou| matches!(pou.body, PouBody::Network(_)))
+        );
+        assert!(pous.iter().any(|pou| matches!(pou.body, PouBody::Chart(_))));
+        editor.code.select_tab(Tab::St);
+        assert!(
+            editor
+                .code
+                .editor_text()
+                .contains("FUNCTION_BLOCK Sequence"),
+            "{:?}",
+            editor.code.diagnostics
+        );
     }
 
     #[test]
@@ -2341,8 +2356,7 @@ void loop() {
     fn micropython_and_rust_tabs_roundtrip_and_project_live_board() {
         const ESP32_FIXTURE: &str = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "ESP32 Multi-Lang"
 
@@ -2419,9 +2433,10 @@ END_NETWORK
             span: Span::default(),
         };
         let project = Project {
+            hmi: None,
+            source: None,
             meta: ProjectMeta {
-                schema_version: "2.0".to_owned(),
-                asl_version: "0.1.0".to_owned(),
+                asl_version: dendri_ast::ASL_VERSION.to_owned(),
                 requires: vec!["asl-core@1".to_owned()],
                 name: "LadderProj".to_owned(),
                 author: String::new(),
@@ -2434,18 +2449,19 @@ END_NETWORK
             components: Vec::new(),
             wires: Vec::new(),
         };
-        let rendered = derived_projection(project.boards.first(), false);
-        assert!(rendered.contains("PROGRAM OB_MAIN"), "{rendered}");
-        assert!(rendered.contains("MotorOut :="), "{rendered}");
-        assert!(rendered.contains("END_PROGRAM"), "{rendered}");
+        let mut app = DendriEditorApp::with_preferences(Preferences::default(), None, false);
+        app.session.install_project(project);
+        app.sync_code();
+        app.code.select_tab(Tab::Ladder);
+        let rendered = app.code.editor_text();
+        assert!(rendered.contains("NETWORK OB_MAIN"), "{rendered}");
+        assert!(rendered.contains("MotorOut"), "{rendered}");
+        assert!(rendered.contains("END_NETWORK"), "{rendered}");
         assert!(
             !rendered.contains("Stmt {"),
             "raw debug output leaked: {rendered}"
         );
 
-        let mut app = DendriEditorApp::with_preferences(Preferences::default(), None, false);
-        app.session.install_project(project);
-        app.sync_code();
         app.sync_ladder();
         app.ladder.add_rung().expect("add rung");
         app.publish_ladder();
@@ -2540,9 +2556,10 @@ END_NETWORK
         let parsed =
             dendri_lang_micropython::parse_multi_file_project(&files, &ctx).expect("parse mod");
         let project = dendri_ast::Project {
+            hmi: None,
+            source: None,
             meta: dendri_ast::ProjectMeta {
-                schema_version: "2.0".to_owned(),
-                asl_version: "0.1.0".to_owned(),
+                asl_version: dendri_ast::ASL_VERSION.to_owned(),
                 requires: vec!["asl-core@1".to_owned()],
                 name: "ModularTank".to_owned(),
                 author: String::new(),
@@ -2656,9 +2673,10 @@ END_NETWORK
         let parsed = dendri_lang_micropython::parse_multi_file_project(&files, &ctx)
             .expect("parse mixed project");
         let project = dendri_ast::Project {
+            hmi: None,
+            source: None,
             meta: dendri_ast::ProjectMeta {
-                schema_version: "2.0".to_owned(),
-                asl_version: "0.1.0".to_owned(),
+                asl_version: dendri_ast::ASL_VERSION.to_owned(),
                 requires: vec!["asl-core@1".to_owned()],
                 name: "MixedDriver".to_owned(),
                 author: String::new(),

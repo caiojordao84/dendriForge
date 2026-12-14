@@ -291,6 +291,50 @@ pub struct BoardProgram {
     pub pous: Vec<Pou>,
 }
 
+impl BoardProgram {
+    /// Finds the first declaration that needs a target representation for TEMPLATE.
+    #[must_use]
+    pub fn template_type_span(&self) -> Option<Span> {
+        fn find(types: &[TypeDecl], data: &[DataDecl], pous: &[Pou]) -> Option<Span> {
+            data.iter()
+                .find(|decl| decl.ty.uses_template())
+                .map(|decl| decl.span)
+                .or_else(|| {
+                    types.iter().find_map(|ty| match ty {
+                        TypeDecl::Struct { fields, span, .. }
+                            if fields.iter().any(|field| field.ty.uses_template()) =>
+                        {
+                            Some(*span)
+                        }
+                        TypeDecl::Interface { methods, span, .. }
+                            if methods.iter().any(|method| {
+                                method.return_type.uses_template()
+                                    || method.params.iter().any(|param| param.ty.uses_template())
+                            }) =>
+                        {
+                            Some(*span)
+                        }
+                        _ => None,
+                    })
+                })
+                .or_else(|| {
+                    pous.iter().find_map(|pou| {
+                        let has_template = pou.params.iter().any(|param| param.ty.uses_template())
+                            || pou.locals.iter().any(|local| local.ty.uses_template())
+                            || matches!(&pou.kind, PouKind::Fc { return_type }
+                            | PouKind::Method { return_type, .. } if return_type.uses_template());
+                        has_template.then_some(pou.span)
+                    })
+                })
+        }
+        find(&self.types, &self.data, &self.pous).or_else(|| {
+            self.modules
+                .iter()
+                .find_map(|module| find(&module.types, &module.data, &module.pous))
+        })
+    }
+}
+
 /// Canvas placement geometry for a board or component instance.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -345,6 +389,68 @@ pub struct Board {
     pub assumptions: Vec<Assumption>,
     pub presentation: BoardPresentation,
     pub span: Span,
+}
+
+/// Project-level ASL code authored without a board instance.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SourceProgram {
+    pub authoring_language: AuthoringLanguage,
+    pub program: BoardProgram,
+    pub comments: Vec<Comment>,
+    pub assumptions: Vec<Assumption>,
+    pub presentation: BoardPresentation,
+}
+
+impl Default for SourceProgram {
+    fn default() -> Self {
+        Self {
+            authoring_language: AuthoringLanguage::Asl,
+            program: BoardProgram::default(),
+            comments: Vec::new(),
+            assumptions: Vec::new(),
+            presentation: BoardPresentation::default(),
+        }
+    }
+}
+
+impl SourceProgram {
+    /// Stable identity for diagnostics and source comment anchors.
+    pub const DOCUMENT_ID: &'static str = "project_code";
+
+    /// Adapts the program to the existing board-based document and language APIs.
+    /// The adapter is never installed as a board instance in a project.
+    #[must_use]
+    pub fn to_document_board(&self) -> Board {
+        Board {
+            id: Self::DOCUMENT_ID.to_owned(),
+            profile: "source-only".to_owned(),
+            authoring_language: self.authoring_language,
+            execution: if self.authoring_language == AuthoringLanguage::St {
+                ExecutionKind::PlcScan
+            } else {
+                ExecutionKind::Cooperative
+            },
+            scan_period_us: None,
+            layout: BoardLayout::default(),
+            program: self.program.clone(),
+            comments: self.comments.clone(),
+            assumptions: self.assumptions.clone(),
+            presentation: self.presentation.clone(),
+            span: Span::default(),
+        }
+    }
+
+    /// Extracts the fields belonging to the source document from its editing adapter.
+    #[must_use]
+    pub fn from_document_board(board: &Board) -> Self {
+        Self {
+            authoring_language: board.authoring_language,
+            program: board.program.clone(),
+            comments: board.comments.clone(),
+            assumptions: board.assumptions.clone(),
+            presentation: board.presentation.clone(),
+        }
+    }
 }
 
 /// External `.dendrilib` lock entry (`[[libraries]]`).
@@ -404,11 +510,13 @@ pub struct Wire {
     pub span: Span,
 }
 
+/// Version of the canonical ASL semantics implemented by this reader.
+pub const ASL_VERSION: &str = "0.0.1";
+
 /// Top-level `[project]` header (`01` §6.3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectMeta {
-    pub schema_version: String,
     pub asl_version: String,
     pub requires: Vec<String>,
     pub name: String,
@@ -418,6 +526,23 @@ pub struct ProjectMeta {
     pub description: String,
 }
 
+impl ProjectMeta {
+    /// Reports an ASL revision this reader cannot interpret.
+    #[must_use]
+    pub fn incompatible_version(&self) -> Option<dendri_span::Diagnostic> {
+        (self.asl_version != ASL_VERSION).then(|| {
+            dendri_span::Diagnostic::new(
+                dendri_span::ErrorCode::ErrUnsupportedVersion,
+                format!(
+                    "unsupported project asl_version `{}` (supported: `{ASL_VERSION}`)",
+                    self.asl_version
+                ),
+            )
+            .with_hint("Open this file with a reader that supports its declared ASL version.")
+        })
+    }
+}
+
 /// Complete single-file multi-board `dendriForge` v2 project.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Project {
@@ -425,6 +550,8 @@ pub struct Project {
     pub libraries: Vec<LibraryLock>,
     pub packs: Vec<PackLock>,
     pub comments: Vec<Comment>,
+    pub source: Option<Box<SourceProgram>>,
+    pub hmi: Option<Box<crate::hmi::HmiDashboard>>,
     pub boards: Vec<Board>,
     pub components: Vec<ComponentInstance>,
     pub wires: Vec<Wire>,

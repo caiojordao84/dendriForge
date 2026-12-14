@@ -1,7 +1,8 @@
 //! Batched orthogonal router. Paths are axis-aligned. Parallel runs take distinct
 //! tracks. Junctions and jump points are markers; they are not curved wires.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound::Excluded;
 
 /// Track pitch. Parallel vertical runs are this many pixels apart.
 pub const TRACK_PX: i32 = 8;
@@ -20,6 +21,24 @@ pub struct Routed {
     pub points: BTreeMap<String, Vec<(i32, i32)>>,
     pub jumps: Vec<(i32, i32)>,
     pub junctions: Vec<(i32, i32)>,
+}
+
+/// Retain routed paths while world-space terminal positions are unchanged.
+#[derive(Debug, Default)]
+pub struct RouteCache {
+    ends: Vec<WireEnd>,
+    routed: Option<Routed>,
+}
+
+impl RouteCache {
+    pub fn resolve(&mut self, scene: &crate::Scene) -> &Routed {
+        let ends = scene.wire_ends();
+        if self.ends != ends {
+            self.ends = ends;
+            self.routed = None;
+        }
+        self.routed.get_or_insert_with(|| route_all(&self.ends))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -42,9 +61,22 @@ pub fn route_all(wires: &[WireEnd]) -> Routed {
         points.insert(wire.id.clone(), poly);
     }
     let segments = segments_of(&points);
+    let mut horizontal = BTreeMap::<i32, Vec<(&str, Seg)>>::new();
+    let mut vertical = BTreeMap::<i32, Vec<(&str, Seg)>>::new();
+    let mut ends = BTreeMap::<(i32, i32), usize>::new();
+    for (id, segment) in segments {
+        let axis = if segment.y0 == segment.y1 {
+            horizontal.entry(segment.y0)
+        } else {
+            vertical.entry(segment.x0)
+        };
+        axis.or_default().push((id, segment));
+        *ends.entry((segment.x0, segment.y0)).or_default() += 1;
+        *ends.entry((segment.x1, segment.y1)).or_default() += 1;
+    }
     Routed {
-        jumps: jumps_of(&segments),
-        junctions: junctions_of(&segments),
+        jumps: jumps_of(&horizontal, &vertical),
+        junctions: junctions_of(ends, &horizontal, &vertical),
         points,
     }
 }
@@ -68,7 +100,7 @@ fn channel(a: i32, b: i32, track: i32) -> i32 {
     }
 }
 
-fn segments_of(points: &BTreeMap<String, Vec<(i32, i32)>>) -> Vec<(String, Seg)> {
+fn segments_of(points: &BTreeMap<String, Vec<(i32, i32)>>) -> Vec<(&str, Seg)> {
     let mut out = Vec::new();
     for (id, poly) in points {
         let mut previous = None;
@@ -77,7 +109,7 @@ fn segments_of(points: &BTreeMap<String, Vec<(i32, i32)>>) -> Vec<(String, Seg)>
                 && (x0 != point.0 || y0 != point.1)
             {
                 out.push((
-                    id.clone(),
+                    id.as_str(),
                     Seg {
                         x0,
                         y0,
@@ -92,87 +124,48 @@ fn segments_of(points: &BTreeMap<String, Vec<(i32, i32)>>) -> Vec<(String, Seg)>
     out
 }
 
-fn jumps_of(segments: &[(String, Seg)]) -> Vec<(i32, i32)> {
-    let mut jumps = Vec::new();
-    for (index, (id, seg)) in segments.iter().enumerate() {
-        let horizontal = seg.y0 == seg.y1;
-        let vertical = seg.x0 == seg.x1;
-        if !horizontal && !vertical {
-            continue;
-        }
-        let rest = segments.iter().skip(index.saturating_add(1));
-        for (other_id, other) in rest {
-            if id == other_id {
-                continue;
-            }
-            if let Some(at) = crossing(*seg, *other) {
-                jumps.push(at);
-            }
-        }
-    }
-    jumps.sort_unstable();
-    jumps.dedup();
-    jumps
-}
+type SegmentsByAxis<'a> = BTreeMap<i32, Vec<(&'a str, Seg)>>;
 
-fn crossing(a: Seg, b: Seg) -> Option<(i32, i32)> {
-    let a_h = a.y0 == a.y1;
-    let a_v = a.x0 == a.x1;
-    let b_h = b.y0 == b.y1;
-    let b_v = b.x0 == b.x1;
-    if a_h && b_v {
-        interior_cross(a, b)
-    } else if a_v && b_h {
-        interior_cross(b, a)
-    } else {
-        None
+fn jumps_of(horizontal: &SegmentsByAxis<'_>, vertical: &SegmentsByAxis<'_>) -> Vec<(i32, i32)> {
+    let mut jumps = BTreeSet::new();
+    for (&y, segments) in horizontal {
+        for &(id, segment) in segments {
+            let (left, right) = ordered(segment.x0, segment.x1);
+            for (&x, crossing) in vertical.range((Excluded(left), Excluded(right))) {
+                if crossing
+                    .iter()
+                    .any(|&(other_id, other)| other_id != id && interior(other, (x, y)))
+                {
+                    jumps.insert((x, y));
+                }
+            }
+        }
     }
-}
-
-fn interior_cross(horizontal: Seg, vertical: Seg) -> Option<(i32, i32)> {
-    let x = vertical.x0;
-    let y = horizontal.y0;
-    let (hx0, hx1) = ordered(horizontal.x0, horizontal.x1);
-    let (vy0, vy1) = ordered(vertical.y0, vertical.y1);
-    if x > hx0 && x < hx1 && y > vy0 && y < vy1 {
-        Some((x, y))
-    } else {
-        None
-    }
+    jumps.into_iter().collect()
 }
 
 fn ordered(a: i32, b: i32) -> (i32, i32) {
     if a <= b { (a, b) } else { (b, a) }
 }
 
-fn junctions_of(segments: &[(String, Seg)]) -> Vec<(i32, i32)> {
-    let mut candidates = Vec::new();
-    for (_, seg) in segments {
-        candidates.push((seg.x0, seg.y0));
-        candidates.push((seg.x1, seg.y1));
-    }
-    candidates.sort_unstable();
-    candidates.dedup();
-    let mut junctions = Vec::new();
-    for point in candidates {
-        let mut ends = 0;
-        let mut interiors = 0;
-        for (_, seg) in segments {
-            if is_endpoint(*seg, point) {
-                ends += 1;
-            } else if interior(*seg, point) {
-                interiors += 1;
-            }
-        }
-        if ends >= 3 || (ends >= 1 && interiors >= 1) {
-            junctions.push(point);
-        }
-    }
-    junctions
-}
-
-fn is_endpoint(seg: Seg, point: (i32, i32)) -> bool {
-    (seg.x0, seg.y0) == point || (seg.x1, seg.y1) == point
+fn junctions_of(
+    ends: BTreeMap<(i32, i32), usize>,
+    horizontal: &SegmentsByAxis<'_>,
+    vertical: &SegmentsByAxis<'_>,
+) -> Vec<(i32, i32)> {
+    ends.into_iter()
+        .filter_map(|(point, count)| {
+            let (x, y) = point;
+            (count >= 3
+                || horizontal
+                    .get(&y)
+                    .into_iter()
+                    .chain(vertical.get(&x))
+                    .flatten()
+                    .any(|&(_, segment)| interior(segment, point)))
+            .then_some(point)
+        })
+        .collect()
 }
 
 fn interior(seg: Seg, point: (i32, i32)) -> bool {

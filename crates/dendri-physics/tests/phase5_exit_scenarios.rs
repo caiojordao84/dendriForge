@@ -18,13 +18,52 @@ use dendri_bus::{
     ModbusResponse, UartBus, UartEndpointConfig,
 };
 use dendri_circuit::{
-    ComponentSpec, CurrentSourceDcParams, ResistorParams, SpiceCircuitBackend, SwitchParams,
+    Circuit, ComponentSpec, CurrentSourceDcParams, ResistorParams, SpiceCircuitBackend,
+    SwitchParams, VoltageSourceDcParams,
 };
 use dendri_physics::{
-    DoubleActingCylinder, DoubleActingCylinderParams, LcdCharFramebuffer, LimitSwitch,
-    LimitSwitchParams, PhysicsWorld, PneumaticValve52, PneumaticValve52Params, ThermalChamber,
-    ThermalChamberParams,
+    DoubleActingCylinder, DoubleActingCylinderParams, FluidTank, FluidTankParams,
+    LcdCharFramebuffer, LimitSwitch, LimitSwitchParams, PhysicsWorld, PneumaticValve52,
+    PneumaticValve52Params, ThermalChamber, ThermalChamberParams,
 };
+
+#[test]
+fn failed_voltage_taps_freeze_dependent_plants_until_the_circuit_recovers() {
+    let circuit_with_supplies = |supplies: &[(&str, f64)]| {
+        let mut circuit = Circuit::default();
+        circuit.add_component("g", ComponentSpec::Ground).unwrap();
+        for &(name, voltage) in supplies {
+            circuit
+                .add_component(
+                    name,
+                    ComponentSpec::VoltageSourceDc(VoltageSourceDcParams::ideal(voltage)),
+                )
+                .unwrap();
+            circuit.connect(name, "NEG", "g", "GND");
+            if name != "v" {
+                circuit.connect(name, "POS", "v", "POS");
+            }
+        }
+        circuit.solve_dc_op();
+        circuit
+    };
+    let mut world = PhysicsWorld::new();
+    for id in ["affected", "linked", "independent"] {
+        world.add_component(id, Box::new(FluidTank::new(FluidTankParams::default())));
+    }
+    world.add_voltage_tap("affected", "inlet_valve", "v", "POS", "g", "GND");
+    world.add_link("affected", "level_norm", "linked", "inlet_valve");
+    let mut failed = circuit_with_supplies(&[("v", 1.0), ("conflict", 2.0)]);
+    world.step(10_000, &mut failed);
+    assert!(world.outputs("affected").is_none());
+    assert!(world.outputs("linked").is_none());
+    assert!(world.outputs("independent").is_some());
+
+    let mut recovered = circuit_with_supplies(&[("v", 1.0)]);
+    world.step(10_000, &mut recovered);
+    assert!(world.outputs("affected").unwrap().scalars["height_m"] > 0.0);
+    assert!(world.outputs("linked").is_some());
+}
 use dendri_project::load_project_str;
 use dendri_sim_kernel::{
     DigitalWireFabric, ElectricalBackend, InputTimeline, KernelConfig, SimKernel,
@@ -137,8 +176,7 @@ impl ElectricalBackend for PneumaticCoSimBackend {
 fn electro_pneumatic_a_plus_b_plus_a_minus_b_minus_closed_loop_grafcet() {
     let project_toml = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "Phase5ElectroPneumaticABSequence"
 
@@ -631,8 +669,7 @@ impl ElectricalBackend for BusCoSimBackend {
 fn multi_board_uno_plc_uart_ob50_modbus_tcp_and_lcd_cosim() {
     let project_toml = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "Phase5UnoPlcUartModbus"
 

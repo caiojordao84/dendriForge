@@ -1,8 +1,11 @@
 //! Open project, focused board, and the status-bar model.
 //! Virtual time stays at zero until a simulation snapshot exists. Run controls do not invent a clock.
 
-use dendri_ast::{ExecutionKind, Project};
-use dendri_project::{ProjectError, load_project_path, save_project_atomic};
+use dendri_ast::{ExecutionKind, Project, ProjectMeta};
+use dendri_project::{
+    ProjectError, ProjectRevision, load_project_path, open_project_revision, read_project_revision,
+    save_project_checked,
+};
 use dendri_span::{FileId, SourceMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -172,7 +175,10 @@ pub(crate) struct Session {
     undo_stack: Vec<Project>,
     redo_stack: Vec<Project>,
     path: Option<PathBuf>,
+    disk_revision: Option<ProjectRevision>,
+    document_id: u64,
     focused_board: Option<String>,
+    focus_project_code: bool,
     dirty: bool,
     run: RunState,
     virtual_time_us: u64,
@@ -187,6 +193,7 @@ pub(crate) struct Session {
     copilot: CopilotStatus,
     epoch: u64,
     project_generation: u64,
+    simulation_generation: u64,
     board_generation: u64,
     file_id: Option<FileId>,
 }
@@ -199,7 +206,10 @@ impl Default for Session {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             path: None,
+            disk_revision: None,
+            document_id: 0,
             focused_board: None,
+            focus_project_code: false,
             dirty: false,
             run: RunState::Idle,
             virtual_time_us: 0,
@@ -214,6 +224,7 @@ impl Default for Session {
             copilot: CopilotStatus::default(),
             epoch: 0,
             project_generation: 0,
+            simulation_generation: 0,
             board_generation: 0,
             file_id: None,
         }
@@ -234,58 +245,129 @@ impl Session {
         let board = project.boards.first().map(|board| board.id.clone());
         self.sources = sources;
         self.file_id = Some(file);
+        self.focus_project_code = project.source.is_some();
         self.project = Some(project);
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.path = None;
+        self.disk_revision = None;
+        self.document_id = self.document_id.saturating_add(1);
         self.focused_board = board;
         self.dirty = true;
         self.epoch = self.epoch.saturating_add(1);
         self.project_generation = self.project_generation.saturating_add(1);
+        self.simulation_generation = self.simulation_generation.saturating_add(1);
         self.board_generation = self.board_generation.saturating_add(1);
         Ok(())
     }
 
     pub(crate) fn open_path(&mut self, path: &Path) -> Result<(), SessionError> {
         let mut sources = SourceMap::new();
-        let (file, project) =
-            load_project_path(path, &mut sources).map_err(SessionError::Project)?;
+        let (file, project, revision) =
+            open_project_revision(path, &mut sources).map_err(SessionError::Project)?;
         let board = project.boards.first().map(|board| board.id.clone());
         self.sources = sources;
         self.file_id = Some(file);
+        self.focus_project_code = project.source.is_some();
         self.project = Some(project);
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.path = Some(path.to_path_buf());
+        self.disk_revision = Some(revision);
+        self.document_id = self.document_id.saturating_add(1);
         self.focused_board = board;
         self.dirty = false;
         self.epoch = self.epoch.saturating_add(1);
         self.project_generation = self.project_generation.saturating_add(1);
+        self.simulation_generation = self.simulation_generation.saturating_add(1);
         self.board_generation = self.board_generation.saturating_add(1);
         Ok(())
     }
 
-    pub(crate) fn save(&mut self) -> Result<(), SessionError> {
+    pub(crate) fn save(
+        &mut self,
+        archive: impl FnOnce(&Path, &[u8]) -> Result<(), ProjectError>,
+    ) -> Result<(), SessionError> {
         let path = self.path.clone().ok_or(SessionError::NoProject)?;
-        self.write_to(&path)
+        self.save_as(&path, archive)
     }
 
-    pub(crate) fn save_as(&mut self, path: &Path) -> Result<(), SessionError> {
-        self.write_to(path)?;
+    pub(crate) fn save_as(
+        &mut self,
+        path: &Path,
+        archive: impl FnOnce(&Path, &[u8]) -> Result<(), ProjectError>,
+    ) -> Result<(), SessionError> {
+        let project = self.project.as_ref().ok_or(SessionError::NoProject)?;
+        let write_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let same_target = self.path.as_deref().is_some_and(|open| {
+            open == path || std::fs::canonicalize(open).is_ok_and(|open| open == write_path)
+        });
+        let destination_revision = if same_target {
+            self.disk_revision.clone()
+        } else {
+            read_project_revision(&write_path).map_err(SessionError::Project)?
+        };
+        let next = save_project_checked(
+            &write_path,
+            project,
+            destination_revision.as_ref(),
+            |bytes| archive(path, bytes),
+        )
+        .map_err(SessionError::Project)?;
         self.path = Some(path.to_path_buf());
+        self.disk_revision = Some(next);
+        self.dirty = false;
         Ok(())
     }
 
+    pub(crate) fn accept_disk_revision(&mut self) -> Result<(), SessionError> {
+        let path = self.path.as_deref().ok_or(SessionError::NoProject)?;
+        self.disk_revision = read_project_revision(path).map_err(SessionError::Project)?;
+        Ok(())
+    }
+
+    #[must_use]
+    pub(crate) const fn document_id(&self) -> u64 {
+        self.document_id
+    }
+
     pub(crate) fn focus_board(&mut self, id: &str) -> Result<(), SessionError> {
+        self.set_board_focus(id, false)
+    }
+
+    pub(crate) fn inspect_board(&mut self, id: &str) -> Result<(), SessionError> {
+        self.set_board_focus(id, self.focus_project_code)
+    }
+
+    fn set_board_focus(&mut self, id: &str, focus_project_code: bool) -> Result<(), SessionError> {
         let project = self.project.as_ref().ok_or(SessionError::NoProject)?;
         if !project.boards.iter().any(|board| board.id == id) {
             return Err(SessionError::UnknownBoard(id.to_owned()));
         }
-        if self.focused_board.as_deref() != Some(id) {
+        if self.focus_project_code != focus_project_code
+            || self.focused_board.as_deref() != Some(id)
+        {
             self.focused_board = Some(id.to_owned());
+            self.focus_project_code = focus_project_code;
             self.board_generation = self.board_generation.saturating_add(1);
         }
         Ok(())
+    }
+
+    pub(crate) fn focus_project_code(&mut self) {
+        if self.project.is_some() && self.focused_board.is_some() && !self.focus_project_code {
+            self.focus_project_code = true;
+            self.board_generation = self.board_generation.saturating_add(1);
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn authoring_board_id(&self) -> Option<&str> {
+        if self.focus_project_code {
+            None
+        } else {
+            self.focused_board_id()
+        }
     }
 
     pub(crate) fn play(&mut self) {
@@ -408,6 +490,11 @@ impl Session {
     }
 
     #[must_use]
+    pub(crate) fn simulation_generation(&self) -> u64 {
+        self.simulation_generation
+    }
+
+    #[must_use]
     pub(crate) fn board_generation(&self) -> u64 {
         self.board_generation
     }
@@ -422,12 +509,11 @@ impl Session {
         self.epoch
     }
 
-    /// Replaces the open project after a committed CodeStudio edit.
-    /// Does not bump [`Self::epoch`], so an in-progress dirty buffer stays attached.
+    /// Loads the startup preference's blank sketch with a default board.
     pub(crate) fn install_blank(&mut self) {
-        const SRC: &str = r#"[project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+        let source = format!(
+            r#"[project]
+asl_version = "{}"
 requires = ["asl-core@1"]
 name = "untitled"
 
@@ -436,14 +522,49 @@ id = "board"
 profile = "arduino-uno-r3"
 authoring_language = "cpp"
 execution = "cooperative"
-"#;
-        if let Ok(project) = dendri_project::load_project_str(SRC, None) {
-            self.undo_stack.clear();
-            self.redo_stack.clear();
-            self.project = None;
-            self.install_project(project);
-            self.path = None;
+"#,
+            dendri_ast::ASL_VERSION
+        );
+        if let Ok(project) = dendri_project::load_project_str(&source, None) {
+            self.replace_with_unsaved(project);
         }
+    }
+
+    pub(crate) fn new_project(&mut self) {
+        self.replace_with_unsaved(Project {
+            hmi: None,
+            source: None,
+            meta: ProjectMeta {
+                asl_version: dendri_ast::ASL_VERSION.to_owned(),
+                requires: vec!["asl-core@1".to_owned()],
+                name: "untitled".to_owned(),
+                author: String::new(),
+                description: String::new(),
+            },
+            libraries: Vec::new(),
+            packs: Vec::new(),
+            boards: Vec::new(),
+            components: Vec::new(),
+            wires: Vec::new(),
+            comments: Vec::new(),
+        });
+        self.dirty = false;
+    }
+
+    fn replace_with_unsaved(&mut self, project: Project) {
+        self.sources = SourceMap::new();
+        self.file_id = None;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.path = None;
+        self.disk_revision = None;
+        self.focus_project_code = false;
+        self.document_id = self.document_id.saturating_add(1);
+        self.epoch = self.epoch.saturating_add(1);
+        self.project = None;
+        self.apply_project(project);
+        self.reset();
+        self.virtual_time_us = 0;
     }
 
     pub(crate) fn install_project(&mut self, project: Project) {
@@ -459,7 +580,31 @@ execution = "cooperative"
         self.apply_project(project);
     }
 
+    pub(crate) fn update_hmi(&mut self, dashboard: dendri_ast::hmi::HmiDashboard) {
+        if let Some(project) = &self.project
+            && project.hmi.as_deref() != Some(&dashboard)
+        {
+            let mut project = project.clone();
+            project.hmi = Some(Box::new(dashboard));
+            self.install_project(project);
+        }
+    }
+
     fn apply_project(&mut self, project: Project) {
+        // Builder edits share project history without restarting the current simulation.
+        if self.project.as_ref().is_none_or(|previous| {
+            previous.hmi == project.hmi
+                || previous.meta != project.meta
+                || previous.source != project.source
+                || previous.libraries != project.libraries
+                || previous.packs != project.packs
+                || previous.boards != project.boards
+                || previous.components != project.components
+                || previous.wires != project.wires
+                || previous.comments != project.comments
+        }) {
+            self.simulation_generation = self.simulation_generation.saturating_add(1);
+        }
         let keep = self.focused_board.clone();
         let next = if keep
             .as_ref()
@@ -500,8 +645,11 @@ execution = "cooperative"
                 self.redo_stack.remove(0);
             }
         }
+        let simulation_generation = self.simulation_generation;
         self.apply_project(previous);
-        self.epoch = self.epoch.saturating_add(1);
+        if self.simulation_generation != simulation_generation {
+            self.epoch = self.epoch.saturating_add(1);
+        }
         true
     }
 
@@ -516,8 +664,11 @@ execution = "cooperative"
                 self.undo_stack.remove(0);
             }
         }
+        let simulation_generation = self.simulation_generation;
         self.apply_project(next);
-        self.epoch = self.epoch.saturating_add(1);
+        if self.simulation_generation != simulation_generation {
+            self.epoch = self.epoch.saturating_add(1);
+        }
         true
     }
 
@@ -711,13 +862,6 @@ execution = "cooperative"
             clock: format_virtual_time(self.virtual_time_us),
         }
     }
-
-    fn write_to(&mut self, path: &Path) -> Result<(), SessionError> {
-        let project = self.project.as_ref().ok_or(SessionError::NoProject)?;
-        save_project_atomic(path, project).map_err(SessionError::Project)?;
-        self.dirty = false;
-        Ok(())
-    }
 }
 
 #[must_use]
@@ -864,8 +1008,7 @@ mod tests {
 
     const FIXTURE: &str = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "Shell Fixture"
 
@@ -926,6 +1069,34 @@ scan_period_us = 10000
     }
 
     #[test]
+    fn refusing_a_future_project_version_preserves_the_active_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::new();
+        let original = open_fixture(&mut session, dir.path());
+        let mut edit = session.project().unwrap().clone();
+        edit.meta.name = "Current draft".to_owned();
+        session.install_project(edit.clone());
+
+        let future = dir.path().join("future.toml");
+        let text = FIXTURE.replace(r#"asl_version = "0.0.1""#, r#"asl_version = "99.0.0""#);
+        std::fs::write(&future, &text).unwrap();
+        let err = session.open_path(&future).unwrap_err();
+        let SessionError::Project(error) = err else {
+            panic!("{err:?}");
+        };
+        let diagnostic = error.as_diagnostic().unwrap();
+        assert_eq!(
+            diagnostic.code,
+            dendri_span::ErrorCode::ErrUnsupportedVersion
+        );
+        assert!(diagnostic.span.is_some() && diagnostic.file_id.is_some());
+        assert_eq!(session.path(), Some(original.as_path()));
+        assert_eq!(session.project(), Some(&edit));
+        assert!(session.is_dirty());
+        assert_eq!(std::fs::read_to_string(&future).unwrap(), text);
+    }
+
+    #[test]
     fn open_save_and_focus_follow_the_board() {
         let dir = tempfile::tempdir().expect("temp");
         let mut session = Session::new();
@@ -940,7 +1111,7 @@ scan_period_us = 10000
         assert_eq!(session.board_name(), "plc");
 
         let dest = dir.path().join("copy.toml");
-        session.save_as(&dest).expect("save as");
+        session.save_as(&dest, |_, _| Ok(())).expect("save as");
         let mut again = Session::new();
         again.open_path(&dest).expect("reopen");
         assert_eq!(again.project_name(), "Shell Fixture");

@@ -100,6 +100,21 @@ impl AssetCatalog {
     }
 }
 
+/// Resolves the execution catalog from the selected asset kit, using the reference
+/// catalog when the supplied assets cannot be validated.
+#[must_use]
+pub fn execution_catalog(
+    workspace_root: &Path,
+    assets_dir: &Path,
+) -> Box<dyn dendri_validate::ProfileCatalog + Send + Sync> {
+    if let Ok(catalog) = AssetCatalog::load_validated(workspace_root, assets_dir)
+        && !catalog.boards.is_empty()
+    {
+        return Box::new(catalog);
+    }
+    Box::new(dendri_validate::MemoryProfileCatalog::builtin_reference())
+}
+
 impl ProfileCatalog for AssetCatalog {
     fn board_profile(&self, id: &str) -> Option<&BoardProfileMeta> {
         self.board_meta.get(id)
@@ -931,6 +946,8 @@ fn validate_component_dir(
             id: id.clone(),
             ports: meta_ports,
             display_charset,
+            primitive_model: comp.physics.model.clone(),
+            parameters: Some(comp.params.clone()),
         },
     );
     catalog.components.insert(id, comp);

@@ -156,6 +156,7 @@ pub(crate) const fn scalar_to_cpp_type(scalar: &ScalarType, ctx: &BoardContext) 
             }
         }
         ScalarType::String { .. } => "const char*",
+        ScalarType::Template => "Template",
         ScalarType::Analog => "int32_t",
         ScalarType::Code { .. } => {
             if ctx.int_bits <= 16 {
@@ -607,6 +608,7 @@ const fn scalar_upper_name(s: &ScalarType) -> &'static str {
         ScalarType::Lreal => "LREAL",
         ScalarType::Time => "TIME",
         ScalarType::String { .. } => "STRING",
+        ScalarType::Template => "TEMPLATE",
         ScalarType::Analog => "ANALOG",
         ScalarType::Duty => "DUTY",
         ScalarType::Code { .. } => "CODE",

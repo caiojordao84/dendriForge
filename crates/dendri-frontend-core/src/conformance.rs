@@ -1108,7 +1108,7 @@ impl FeatureMatrixCollector {
         &self.entries
     }
 
-    /// Renders a deterministic, sorted Markdown feature matrix table across all Wave 1 languages.
+    /// Renders a deterministic, sorted Markdown feature matrix table for the recorded frontends.
     #[must_use]
     pub fn to_markdown(&self) -> String {
         type RowKey<'a> = (&'a str, &'a str);
@@ -1159,7 +1159,10 @@ impl FeatureMatrixCollector {
             }
         }
 
+        let escape_pipe = |text: &str| text.replace('|', "\\|");
         for ((category, feature), langs) in grouped {
+            let category = escape_pipe(category);
+            let feature = escape_pipe(feature);
             let cell = |id: LanguageId| -> &'static str {
                 langs.get(&id).map_or("—", |e| e.support.badge())
             };
@@ -1169,7 +1172,7 @@ impl FeatureMatrixCollector {
                     notes_parts.push(format!(
                         "`{}`: {} (`{}`)",
                         lang.as_str(),
-                        entry.notes,
+                        escape_pipe(&entry.notes),
                         entry.evidence_test
                     ));
                 } else {
@@ -1184,7 +1187,7 @@ impl FeatureMatrixCollector {
                         cell(LanguageId::St),
                         cell(LanguageId::Ladder),
                         cell(LanguageId::Sfc),
-                        notes_parts.join("; ")
+                        notes_parts.join(" · ")
                     ));
                 }
                 (true, false) => {
@@ -1195,7 +1198,7 @@ impl FeatureMatrixCollector {
                         cell(LanguageId::Ladder),
                         cell(LanguageId::Sfc),
                         cell(LanguageId::Micropython),
-                        notes_parts.join("; ")
+                        notes_parts.join(" · ")
                     ));
                 }
                 (false, true) => {
@@ -1206,7 +1209,7 @@ impl FeatureMatrixCollector {
                         cell(LanguageId::Ladder),
                         cell(LanguageId::Sfc),
                         cell(LanguageId::Rust),
-                        notes_parts.join("; ")
+                        notes_parts.join(" · ")
                     ));
                 }
                 (true, true) => {
@@ -1218,7 +1221,7 @@ impl FeatureMatrixCollector {
                         cell(LanguageId::Sfc),
                         cell(LanguageId::Micropython),
                         cell(LanguageId::Rust),
-                        notes_parts.join("; ")
+                        notes_parts.join(" · ")
                     ));
                 }
             }

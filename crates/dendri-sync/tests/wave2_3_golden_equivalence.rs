@@ -73,9 +73,10 @@ fn make_board(
 
 fn single_board_project(name: &str, requires: Vec<&str>, board: Board) -> Project {
     Project {
+        hmi: None,
+        source: None,
         meta: ProjectMeta {
-            schema_version: "2.0".to_owned(),
-            asl_version: "0.1.0".to_owned(),
+            asl_version: dendri_ast::ASL_VERSION.to_owned(),
             requires: requires.into_iter().map(str::to_owned).collect(),
             name: name.to_owned(),
             author: "DendriForge".to_owned(),
@@ -712,9 +713,10 @@ impl Program {
 
     // 3a. Negative voltage-domain guard: 5V Uno -> 3.3V ESP32 MUST trigger ErrUnsafeVoltageDomain
     let bad_5v_3v3 = Project {
+        hmi: None,
+        source: None,
         meta: ProjectMeta {
-            schema_version: "2.0".to_owned(),
-            asl_version: "0.1.0".to_owned(),
+            asl_version: dendri_ast::ASL_VERSION.to_owned(),
             requires: vec!["asl-core@1".to_owned()],
             name: "unsafe_5v_to_3v3".to_owned(),
             author: "DendriForge".to_owned(),
@@ -745,9 +747,10 @@ impl Program {
 
     // 3b. Valid 4-board cell: 3.3V ESP32.GPIO2 -> 3.3V Pico.GP14 + independent 5V Uno & 24V PLC
     let cell = Project {
+        hmi: None,
+        source: None,
         meta: ProjectMeta {
-            schema_version: "2.0".to_owned(),
-            asl_version: "0.1.0".to_owned(),
+            asl_version: dendri_ast::ASL_VERSION.to_owned(),
             requires: vec!["asl-core@1".to_owned()],
             name: "wave3_four_board_heterogeneous_cell".to_owned(),
             author: "DendriForge".to_owned(),

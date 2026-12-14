@@ -37,6 +37,10 @@ pub enum BinaryOp {
     Mul,
     Div,
     Mod,
+    /// Integer division rounded toward negative infinity.
+    FloorDiv,
+    /// Remainder with the sign of the divisor.
+    FloorMod,
     // Precedence 4 — Additive
     Add,
     Sub,
@@ -134,6 +138,24 @@ impl Expr {
     #[must_use]
     pub const fn new(kind: ExprKind, span: Span) -> Self {
         Self { kind, span }
+    }
+
+    /// Returns the four positional fields of a TEMPLATE_INTERPOLATION constructor.
+    #[must_use]
+    pub fn template_interpolation_args(&self) -> Option<&[CallArg; 4]> {
+        let ExprKind::Call { callee, args } = &self.kind else {
+            return None;
+        };
+        if callee != "TEMPLATE_INTERPOLATION" || args.iter().any(|arg| arg.name.is_some()) {
+            return None;
+        }
+        args.as_slice().try_into().ok()
+    }
+
+    /// Returns whether this interpolation captures a null value.
+    #[must_use]
+    pub fn is_template_none(&self) -> bool {
+        matches!(&self.kind, ExprKind::Call { callee, args } if callee == "TEMPLATE_NONE" && args.is_empty())
     }
 
     /// Recursively strips byte spans to `Span::default()` for structural equality checks.

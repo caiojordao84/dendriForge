@@ -11,7 +11,7 @@ pub mod kernel;
 pub mod timeline;
 pub mod worker;
 
-pub use backend::{DigitalWireFabric, ElectricalBackend};
+pub use backend::{DigitalWireFabric, ElectricalBackend, ElectricalFailure};
 pub use dendri_vm::FbOverlay;
 pub use kernel::{BoardSnapshot, SimKernel, SimSnapshot};
 pub use timeline::{InputTimeline, StimulusEvent, StimulusKind};
@@ -81,6 +81,8 @@ pub enum KernelError {
     },
     #[error("hardware interrupt cascade depth exceeded ({limit}) at t={time_us}us")]
     IsrCascadeOverflow { time_us: u64, limit: usize },
+    #[error("electrical backend did not consume its event at t={time_us}us")]
+    ElectricalEventStalled { time_us: u64 },
     #[error("invalid cyclic interrupt period 0 on board `{board_id}`")]
     ZeroCyclicPeriod { board_id: String },
     #[error("invalid PLC scan period 0 on board `{board_id}`")]

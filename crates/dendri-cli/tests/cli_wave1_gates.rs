@@ -1,4 +1,4 @@
-//! Integration tests for `dendri-cli` Wave 1 commands:
+//! Integration tests for `dendri-cli` commands:
 //! `packs-check`, `bench-spice`, `translate`, and `roundtrip`.
 
 use dendri_cli::bench_spice::{MAX_ALLOWED_REL_ERROR, run_bench_spice};
@@ -73,7 +73,7 @@ fn bench_spice_passes_all_analytical_benchmarks_within_0_1_percent() {
 }
 
 #[test]
-fn roundtrip_and_translate_cover_all_four_wave1_languages_and_foreign_gate() {
+fn roundtrip_and_translate_cover_six_languages_and_foreign_gate() {
     let assets_dir = workspace_root().join("assets");
     let plc_ctx = build_board_context(
         CliBoardProfile::Plc1200Open1214,
@@ -148,6 +148,55 @@ END_SFC_CHART
 "#;
     let sfc_rt = run_roundtrip(sfc_src, CliLanguage::Sfc, &plc_ctx).expect("SFC roundtrip");
     assert_eq!(sfc_rt.pou_count, 1);
+
+    let esp_ctx = build_board_context(
+        CliBoardProfile::Esp32DevkitcV4,
+        CliStDialect::IecEd3,
+        false,
+        Some(&assets_dir),
+    );
+    let mpy_src = r#"from machine import Pin
+led = Pin(2, Pin.OUT)
+
+def loop() -> None:
+    led.value(True)
+"#;
+    let rust_src = r#"use dendri_hal::prelude::*;
+
+pub struct Program {
+    pub led: PinOut,
+}
+
+impl Program {
+    pub fn new() -> Self {
+        Self { led: PinOut::new(PinId::Gpio2) }
+    }
+
+    pub fn loop_tick(&mut self) {
+        self.led.write(true);
+    }
+}
+"#;
+    let mpy_roundtrip = run_roundtrip(mpy_src, CliLanguage::Micropython, &esp_ctx).unwrap();
+    let rust_roundtrip = run_roundtrip(rust_src, CliLanguage::Rust, &esp_ctx).unwrap();
+    assert_eq!(mpy_roundtrip.pou_count, 1);
+    assert_eq!(rust_roundtrip.pou_count, 1);
+    let mpy_to_rust = run_translate(
+        mpy_src,
+        CliLanguage::Micropython,
+        CliLanguage::Rust,
+        &esp_ctx,
+    )
+    .unwrap();
+    assert!(mpy_to_rust.emitted.contains("self.led.write(true)"));
+    let rust_to_mpy = run_translate(
+        rust_src,
+        CliLanguage::Rust,
+        CliLanguage::Micropython,
+        &esp_ctx,
+    )
+    .unwrap();
+    assert!(rust_to_mpy.emitted.contains("led.value(True)"));
 
     // 5. Cross-language translate: C++ -> ST -> C++ and Ladder -> ST
     let cpp_to_st = run_translate(cpp_src, CliLanguage::Cpp, CliLanguage::St, &plc_ctx)

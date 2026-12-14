@@ -4,6 +4,7 @@
 //! `micropython` (or host `python3`) against a deterministic `machine` + `time` shim,
 //! and verifies bit-identical pin, `duty_u16`, and global variable traces against `dendri-vm`.
 
+use crate::scenarios::{SIGNED_DIVISION_CASES, SIGNED_DIVISION_CPP};
 use crate::toolchain::{DiffError, Toolchains};
 use dendri_ast::{
     ASL_ANALOG_FULL_SCALE, AnalogStatus, AuthoringLanguage, Board, BoardLayout, Comment,
@@ -12,9 +13,10 @@ use dendri_ast::{
 use dendri_frontend_core::{
     BoardContext, BoardProgramBundle, LanguageFrontend, LanguageId, hostile_comment_corpus,
 };
+use dendri_lang_cpp::CppFrontend;
 use dendri_lang_micropython::MicropythonFrontend;
 use dendri_span::Span;
-use dendri_vm::{BoardVm, MemoryBoardIo, VmConfig};
+use dendri_vm::{BoardVm, MemoryBoardIo, Value, VmConfig};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
@@ -133,8 +135,7 @@ def ticks_diff(a, b):
     return int(a) - int(b)
 "#;
 
-/// Builds all 4 Wave 2 MicroPython differential scenarios (ESP32 GPIO, Pico `read_u16`/`duty_u16`,
-/// `asl-oop@1` class/protocol dispatch, and `C3` hostile comments).
+/// Builds the MicroPython differential scenarios, including translated signed division.
 pub fn build_mpy_scenarios() -> Result<Vec<MpyDiffScenario>, DiffError> {
     let fe = MicropythonFrontend::new();
     let mut scenarios = Vec::new();
@@ -341,6 +342,34 @@ def loop() -> None:
         });
     }
 
+    {
+        let name = "cpp_to_mpy_signed_division";
+        let ctx = BoardContext::esp32_devkitc_v4(name);
+        let bundle = CppFrontend::new()
+            .parse(SIGNED_DIVISION_CPP, &ctx)
+            .map_err(|diags| DiffError::FrontendFailed {
+                scenario: name.to_owned(),
+                details: format!("C++ parse: {diags:#?}"),
+            })?
+            .value;
+        scenarios.push(MpyDiffScenario {
+            name,
+            ctx,
+            bundle,
+            watch_digital_ports: vec![],
+            watch_pwm_ports: vec![],
+            watch_globals: ["quotient", "remainder_value", "invalid"]
+                .map(str::to_owned)
+                .to_vec(),
+            steps: (0..SIGNED_DIVISION_CASES)
+                .map(|_| MpyStep {
+                    digital_inputs: BTreeMap::new(),
+                    analog_inputs_ppb: BTreeMap::new(),
+                })
+                .collect(),
+        });
+    }
+
     Ok(scenarios)
 }
 
@@ -389,9 +418,12 @@ pub fn run_mpy_host_scenario(
         source,
     })?;
 
-    // 4. Execute emitted MicroPython on host Python 3 / MicroPython
-    let output = Command::new(py_bin)
-        .arg("-I")
+    // Isolated mode is a CPython option; the MicroPython Unix port rejects it.
+    let mut command = Command::new(py_bin);
+    if toolchains.micropython.is_none() {
+        command.arg("-I");
+    }
+    let output = command
         .arg(&driver_path)
         .current_dir(tmp.path())
         .output()
@@ -400,29 +432,14 @@ pub fn run_mpy_host_scenario(
             source,
         })?;
 
-    // MicroPython CLI does not support `-I`; retry without `-I` if needed
-    let output = if !output.status.success()
-        && String::from_utf8_lossy(&output.stderr).contains("unrecognized")
-    {
-        Command::new(py_bin)
-            .arg(&driver_path)
-            .current_dir(tmp.path())
-            .output()
-            .map_err(|source| DiffError::Io {
-                context: format!("spawn {}", py_bin.display()),
-                source,
-            })?
-    } else {
-        output
-    };
-
     if !output.status.success() {
         return Err(DiffError::ExecutionFailed {
             tool: "python3/micropython",
             scenario: scenario.name.to_owned(),
             stderr: format!(
-                "{}\n--- emitted MicroPython ---\n{}",
+                "{}{}\n--- emitted MicroPython ---\n{}",
                 String::from_utf8_lossy(&output.stderr),
+                String::from_utf8_lossy(&output.stdout),
                 emitted.value
             ),
         });
@@ -502,7 +519,11 @@ fn run_mpy_scenario_on_vm(scenario: &MpyDiffScenario) -> Result<Vec<String>, Dif
             parts.push(format!("PWM[{port}]={u16_code}"));
         }
         for g in &scenario.watch_globals {
-            let val = vm.get_global(g).and_then(|v| v.as_i128().ok()).unwrap_or(0);
+            let val = match vm.get_global(g) {
+                Some(Value::Bool(value)) => i128::from(*value),
+                Some(value) => value.as_i128().unwrap_or(0),
+                None => 0,
+            };
             parts.push(format!("G[{g}]={val}"));
         }
         trace.push(parts.join(" "));

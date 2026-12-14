@@ -1931,6 +1931,22 @@ impl<'a> Parser<'a> {
             let semi = self.expect_kind(&TokenKind::Semi, "`;`")?;
             self.attach_inner_and_trailing_comments(semi.span.end, semi.end_line, &stmt_id);
 
+            if let LValue::Field { base, field, .. } = &lvalue
+                && matches!(base.as_ref(), LValue::Var { name, .. } if name.eq_ignore_ascii_case("Serial"))
+                && let Some(method) = ["begin", "print", "println"]
+                    .into_iter()
+                    .find(|name| field.eq_ignore_ascii_case(name))
+            {
+                return Ok(Stmt::new(
+                    stmt_id,
+                    StmtKind::Call {
+                        callee: format!("Serial.{method}"),
+                        args,
+                    },
+                    start_tok.span.merge(semi.span),
+                ));
+            }
+
             let is_fb = match &lvalue {
                 LValue::Var { name, .. } => {
                     self.fb_vars.contains(name) && args.iter().all(|a| a.name.is_some())
@@ -2633,6 +2649,12 @@ impl PrattDriver for SfcExprDriver<'_, '_> {
             TokenKind::Minus => (BinaryOp::Sub, 8, Associativity::Left),
             TokenKind::Star => (BinaryOp::Mul, 9, Associativity::Left),
             TokenKind::Slash => (BinaryOp::Div, 9, Associativity::Left),
+            TokenKind::Ident(s) if s.eq_ignore_ascii_case("DIV_FLOOR") => {
+                (BinaryOp::FloorDiv, 9, Associativity::Left)
+            }
+            TokenKind::Ident(s) if s.eq_ignore_ascii_case("MOD_FLOOR") => {
+                (BinaryOp::FloorMod, 9, Associativity::Left)
+            }
             TokenKind::Ident(s) if s.eq_ignore_ascii_case("MOD") => {
                 (BinaryOp::Mod, 9, Associativity::Left)
             }

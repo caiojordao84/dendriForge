@@ -60,9 +60,10 @@ fn load_live_catalog() -> AssetCatalog {
 
 fn build_single_board_project(board: Board) -> Project {
     Project {
+        hmi: None,
+        source: None,
         meta: ProjectMeta {
-            schema_version: "2.0".to_owned(),
-            asl_version: "0.1.0".to_owned(),
+            asl_version: dendri_ast::ASL_VERSION.to_owned(),
             requires: vec!["asl-core@1".to_owned()],
             name: format!("wave1_golden_{}", board.id),
             author: "DendriForge".to_owned(),
@@ -2376,24 +2377,35 @@ fn collect_rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn crate_contains_fn(crate_dir: &Path, fn_name: &str) -> bool {
+fn crate_contains_test(crate_dir: &Path, fn_name: &str) -> bool {
     let mut files = Vec::new();
     collect_rust_sources(&crate_dir.join("src"), &mut files);
     collect_rust_sources(&crate_dir.join("tests"), &mut files);
-
-    let needle_paren = format!("fn {fn_name}(");
-    let needle_space = format!("fn {fn_name} ");
-    let needle_generic = format!("fn {fn_name}<");
 
     for file in files {
         let Ok(src) = fs::read_to_string(&file) else {
             continue;
         };
-        if src.contains(&needle_paren)
-            || src.contains(&needle_space)
-            || src.contains(&needle_generic)
-        {
-            return true;
+        let mut is_test = false;
+        let mut ignored = false;
+        for line in src.lines().map(str::trim) {
+            if line == "#[test]" {
+                is_test = true;
+            } else if line.starts_with("#[ignore") {
+                ignored = true;
+            } else if !(line.starts_with("#[") || line.starts_with("//") || line.is_empty()) {
+                if is_test
+                    && !ignored
+                    && line
+                        .strip_prefix("fn ")
+                        .and_then(|signature| signature.split_once('('))
+                        .is_some_and(|(name, _)| name.trim() == fn_name)
+                {
+                    return true;
+                }
+                is_test = false;
+                ignored = false;
+            }
         }
     }
     false
@@ -2415,6 +2427,7 @@ fn render_feature_matrix_document(collector: &FeatureMatrixCollector) -> String 
     doc.push_str(
         "> MUST NOT be hand-edited. Regenerate with `DENDRI_UPDATE_FEATURE_MATRIX=1 cargo test -p dendri-sync --test wave1_golden_equivalence scenario_7`.\n\n",
     );
+    doc.push_str("Each row describes the cases exercised by its named tests. **Full** applies to the tested scope, **Partial** records a restricted path, and **F0** or **F1** identifies the preservation or declaration contract. An empty cell means the matrix makes no claim for that frontend.\n\n");
     doc.push_str(&collector.to_markdown());
     doc
 }
@@ -2482,8 +2495,8 @@ fn scenario_7_feature_matrix_auto_generation_and_drift_gate() {
                 entry.feature
             );
             assert!(
-                crate_contains_fn(&crate_dir, &entry.evidence_test),
-                "evidence_test `fn {}` declared by `{rel_crate_dir}` does not exist in src/ or tests/",
+                crate_contains_test(&crate_dir, &entry.evidence_test),
+                "evidence_test `fn {}` declared by `{rel_crate_dir}` must name an active test in src/ or tests/",
                 entry.evidence_test
             );
             collector.record(entry.clone());
@@ -2499,13 +2512,18 @@ fn scenario_7_feature_matrix_auto_generation_and_drift_gate() {
         "unexpected feature matrix header:\n{rendered}"
     );
 
+    for row in rendered.lines().filter(|line| line.starts_with('|')) {
+        assert_eq!(row.replace("\\|", "").split('|').count(), 11, "{row}");
+    }
+
     // Guard against fragmented per-language taxonomy drift: cross-cutting Wave 1-3 contracts
     // (Comments, Conformance LOSSLESS_ASL, Negative Fixtures, Foreign F0, Hardware I/O, OBs/POUs)
     // MUST align into unified rows across all six language columns.
     let six_lang_rows = rendered
         .lines()
         .filter(|line| {
-            let cols: Vec<&str> = line.split('|').map(str::trim).collect();
+            let cells = line.replace("\\|", "");
+            let cols: Vec<&str> = cells.split('|').map(str::trim).collect();
             cols.len() >= 9
                 && !matches!(cols[1], "" | "Category" | "---")
                 && cols[3] != "—"
@@ -2756,9 +2774,10 @@ END_SFC_CHART
     // 9a. Electrical safety contract check: directly wiring 5V Uno D8 to 24V PLC Ia.0 MUST fail
     // with `ErrUnsafeVoltageDomain` in `dendri-validate`.
     let unsafe_proj = Project {
+        hmi: None,
+        source: None,
         meta: ProjectMeta {
-            schema_version: "2.0".to_owned(),
-            asl_version: "0.1.0".to_owned(),
+            asl_version: dendri_ast::ASL_VERSION.to_owned(),
             requires: vec!["asl-core@1".to_owned()],
             name: "wave1_unsafe_voltage_domain".to_owned(),
             author: "DendriForge".to_owned(),
@@ -2795,9 +2814,10 @@ END_SFC_CHART
     // - plc_leader (24V PlcScan, IEC ST in proj_st / Ladder in proj_lad)
     // - plc_follower (24V PlcScan, GRAFCET/SFC wired 24V <-> 24V from plc_leader.Qa.0 -> plc_follower.Ia.0)
     let build_three_board_project = |leader_board: Board| Project {
+        hmi: None,
+        source: None,
         meta: ProjectMeta {
-            schema_version: "2.0".to_owned(),
-            asl_version: "0.1.0".to_owned(),
+            asl_version: dendri_ast::ASL_VERSION.to_owned(),
             requires: vec!["asl-core@1".to_owned()],
             name: "wave1_multi_board_all_four_frontends".to_owned(),
             author: "DendriForge".to_owned(),

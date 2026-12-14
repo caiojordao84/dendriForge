@@ -31,11 +31,11 @@ pub use crate::toolchain::{DiffError, Toolchains};
 /// Selects which real-toolchain differential gate suite(s) to execute.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiffSuite {
-    /// Host `g++` + deterministic Arduino API shim (6 Wave 1 C++ scenarios incl. Ladder->C++ & C3).
+    /// Host `g++` + deterministic Arduino API shim, including Ladder and SFC exports.
     CppHost,
     /// RuSTy `plc` (LLVM native) + deterministic I/O shim (6 ST/Ladder/SFC scenarios incl. C3).
     RustySt,
-    /// Host `micropython` / `python3` + deterministic `machine`/`time` shim (4 Wave 2 MicroPython scenarios).
+    /// Host `micropython` / `python3` + deterministic `machine`/`time` shim.
     Micropython,
     /// Host `rustc --edition 2024 -D warnings` (`#![forbid(unsafe_code)]`) (4 Wave 3 Rust HAL scenarios).
     RustHost,

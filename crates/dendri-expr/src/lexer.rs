@@ -9,6 +9,8 @@ pub enum TokenKind {
     // Literals
     Bool(bool),
     Int(i128),
+    /// The unsigned magnitude of `i128::MIN`, valid only after a prefix minus.
+    IntMinMagnitude,
     Float(f64),
     TimeUs(i64),
     String(String),
@@ -19,6 +21,8 @@ pub enum TokenKind {
     Not,
     BitNot,
     Mod,
+    FloorDiv,
+    FloorMod,
     Shl,
     Shr,
     BitAnd,
@@ -78,26 +82,55 @@ pub enum LexError {
     },
 }
 
+impl LexError {
+    /// Byte range relative to the source passed to the lexer.
+    #[must_use]
+    pub const fn span(&self) -> Span {
+        match *self {
+            Self::UnexpectedChar { span, .. }
+            | Self::UnterminatedString { span }
+            | Self::InvalidEscape { span }
+            | Self::InvalidNumber { span, .. }
+            | Self::InvalidTimeLiteral { span, .. }
+            | Self::UnexpectedTokenChar { span, .. } => span,
+        }
+    }
+}
+
+/// Decodes one canonical double-quoted string and returns its consumed byte count.
+/// Used by the ASL lexer and the visual languages' textual notation.
+pub fn scan_quoted_string(source: &str) -> Result<(String, usize), LexError> {
+    let mut lexer = Lexer::new(source);
+    let value = lexer.lex_string_value()?;
+    Ok((value, lexer.pos))
+}
+
 /// Returns `true` if `ident` is a reserved keyword in the canonical ASL expression grammar.
 #[must_use]
 pub fn is_reserved_keyword(ident: &str) -> bool {
-    matches!(
-        ident,
-        "true"
-            | "false"
-            | "FOREIGN"
-            | "NOT"
-            | "BIT_NOT"
-            | "MOD"
-            | "SHL"
-            | "SHR"
-            | "BIT_AND"
-            | "BIT_XOR"
-            | "BIT_OR"
-            | "AND"
-            | "XOR"
-            | "OR"
-    )
+    keyword_kind(ident).is_some()
+}
+
+fn keyword_kind(text: &str) -> Option<TokenKind> {
+    Some(match text {
+        "true" => TokenKind::Bool(true),
+        "false" => TokenKind::Bool(false),
+        "FOREIGN" => TokenKind::Foreign,
+        "NOT" => TokenKind::Not,
+        "BIT_NOT" => TokenKind::BitNot,
+        "MOD" => TokenKind::Mod,
+        "DIV_FLOOR" => TokenKind::FloorDiv,
+        "MOD_FLOOR" => TokenKind::FloorMod,
+        "SHL" => TokenKind::Shl,
+        "SHR" => TokenKind::Shr,
+        "BIT_AND" => TokenKind::BitAnd,
+        "BIT_XOR" => TokenKind::BitXor,
+        "BIT_OR" => TokenKind::BitOr,
+        "AND" => TokenKind::And,
+        "XOR" => TokenKind::Xor,
+        "OR" => TokenKind::Or,
+        _ => return None,
+    })
 }
 
 /// Tokenizes `src` into a complete vector ending with [`TokenKind::Eof`].
@@ -276,23 +309,7 @@ impl<'a> Lexer<'a> {
             }
         }
         let text = self.src.get(start..self.pos).unwrap_or("");
-        let kind = match text {
-            "true" => TokenKind::Bool(true),
-            "false" => TokenKind::Bool(false),
-            "FOREIGN" => TokenKind::Foreign,
-            "NOT" => TokenKind::Not,
-            "BIT_NOT" => TokenKind::BitNot,
-            "MOD" => TokenKind::Mod,
-            "SHL" => TokenKind::Shl,
-            "SHR" => TokenKind::Shr,
-            "BIT_AND" => TokenKind::BitAnd,
-            "BIT_XOR" => TokenKind::BitXor,
-            "BIT_OR" => TokenKind::BitOr,
-            "AND" => TokenKind::And,
-            "XOR" => TokenKind::Xor,
-            "OR" => TokenKind::Or,
-            _ => TokenKind::Ident(text.to_owned()),
-        };
+        let kind = keyword_kind(text).unwrap_or_else(|| TokenKind::Ident(text.to_owned()));
         Token {
             kind,
             span: self.span_from(start),
@@ -346,13 +363,11 @@ impl<'a> Lexer<'a> {
                     span,
                 });
             }
-            let val =
-                i128::from_str_radix(&cleaned, radix).map_err(|_| LexError::InvalidNumber {
+            return Ok(Token {
+                kind: integer_kind(&cleaned, radix).ok_or_else(|| LexError::InvalidNumber {
                     text: raw_full.to_owned(),
                     span,
-                })?;
-            return Ok(Token {
-                kind: TokenKind::Int(val),
+                })?,
                 span,
             });
         }
@@ -413,12 +428,11 @@ impl<'a> Lexer<'a> {
                 span,
             })
         } else {
-            let val: i128 = cleaned.parse().map_err(|_| LexError::InvalidNumber {
-                text: raw.to_owned(),
-                span,
-            })?;
             Ok(Token {
-                kind: TokenKind::Int(val),
+                kind: integer_kind(&cleaned, 10).ok_or_else(|| LexError::InvalidNumber {
+                    text: raw.to_owned(),
+                    span,
+                })?,
                 span,
             })
         }
@@ -428,18 +442,11 @@ impl<'a> Lexer<'a> {
         let start = self.pos;
         self.bump_char(); // 'T' / 't'
         self.bump_char(); // '#'
-        let body_start = self.pos;
-        while let Some(ch) = self.peek_char() {
-            if ch.is_ascii_alphanumeric() || ch == '_' {
-                self.bump_char();
-            } else {
-                break;
-            }
-        }
+        let (body, value) = crate::duration::scan_duration(self.remaining());
+        self.pos += body.len();
         let full = self.src.get(start..self.pos).unwrap_or("");
-        let body = self.src.get(body_start..self.pos).unwrap_or("");
         let span = self.span_from(start);
-        let total_us = parse_iec_duration_us(body).ok_or_else(|| LexError::InvalidTimeLiteral {
+        let total_us = value.ok_or_else(|| LexError::InvalidTimeLiteral {
             text: full.to_owned(),
             span,
         })?;
@@ -451,16 +458,26 @@ impl<'a> Lexer<'a> {
 
     fn lex_string(&mut self) -> Result<Token, LexError> {
         let start = self.pos;
-        self.bump_char(); // opening '"'
+        let value = self.lex_string_value()?;
+        Ok(Token {
+            kind: TokenKind::String(value),
+            span: self.span_from(start),
+        })
+    }
+
+    fn lex_string_value(&mut self) -> Result<String, LexError> {
+        let start = self.pos;
+        if self.bump_char() != Some('"') {
+            return Err(LexError::UnexpectedTokenChar {
+                found: self.src.get(start..self.pos).unwrap_or("").to_owned(),
+                expected: "\"",
+                span: self.span_from(start),
+            });
+        }
         let mut out = String::new();
         while let Some(ch) = self.bump_char() {
             match ch {
-                '"' => {
-                    return Ok(Token {
-                        kind: TokenKind::String(out),
-                        span: self.span_from(start),
-                    });
-                }
+                '"' => return Ok(out),
                 '\\' => {
                     let esc_start = self.pos.saturating_sub(1);
                     let Some(esc) = self.bump_char() else {
@@ -482,14 +499,11 @@ impl<'a> Lexer<'a> {
                                 });
                             }
                             let hex_start = self.pos;
-                            while let Some(hc) = self.peek_char() {
-                                if hc == '}' {
-                                    break;
-                                }
+                            while self.peek_char().is_some_and(|c| c.is_ascii_hexdigit()) {
                                 self.bump_char();
                             }
                             let hex_str = self.src.get(hex_start..self.pos).unwrap_or("");
-                            if self.bump_char() != Some('}')
+                            if self.peek_char() != Some('}')
                                 || hex_str.is_empty()
                                 || hex_str.len() > 6
                             {
@@ -497,6 +511,7 @@ impl<'a> Lexer<'a> {
                                     span: self.span_from(esc_start),
                                 });
                             }
+                            self.bump_char(); // closing brace
                             let code = u32::from_str_radix(hex_str, 16).map_err(|_| {
                                 LexError::InvalidEscape {
                                     span: self.span_from(esc_start),
@@ -529,52 +544,10 @@ impl<'a> Lexer<'a> {
     }
 }
 
-/// Parses compound IEC durations like `500us`, `1s500ms`, `2m`, `1h30m` into microseconds.
-fn parse_iec_duration_us(body: &str) -> Option<i64> {
-    if body.is_empty() {
-        return None;
+fn integer_kind(digits: &str, radix: u32) -> Option<TokenKind> {
+    let magnitude = u128::from_str_radix(digits, radix).ok()?;
+    if magnitude == i128::MIN.unsigned_abs() {
+        return Some(TokenKind::IntMinMagnitude);
     }
-    let bytes = body.as_bytes();
-    let mut i = 0usize;
-    let mut total: i64 = 0;
-    let mut parsed_any = false;
-
-    while i < bytes.len() {
-        let num_start = i;
-        while bytes
-            .get(i)
-            .is_some_and(|b| b.is_ascii_digit() || *b == b'_')
-        {
-            i = i.saturating_add(1);
-        }
-        if i == num_start {
-            return None;
-        }
-        let cleaned: String = body
-            .get(num_start..i)?
-            .chars()
-            .filter(|&c| c != '_')
-            .collect();
-        let amount: i64 = cleaned.parse().ok()?;
-
-        let unit_start = i;
-        while bytes.get(i).is_some_and(u8::is_ascii_alphabetic) {
-            i = i.saturating_add(1);
-        }
-        let unit = body.get(unit_start..i)?;
-        let mult: i64 = match unit {
-            "us" | "US" => 1,
-            "ms" | "MS" => 1_000,
-            "s" | "S" => 1_000_000,
-            "m" | "M" => 60_000_000,
-            "h" | "H" => 3_600_000_000,
-            "d" | "D" => 86_400_000_000,
-            _ => return None,
-        };
-        let term = amount.checked_mul(mult)?;
-        total = total.checked_add(term)?;
-        parsed_any = true;
-    }
-
-    parsed_any.then_some(total)
+    i128::try_from(magnitude).ok().map(TokenKind::Int)
 }

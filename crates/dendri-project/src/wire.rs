@@ -1,5 +1,6 @@
 //! Strict `#[serde(deny_unknown_fields)]` TOML wire DTOs for `dendri-project`.
 
+use dendri_ast::hmi::HmiDashboard;
 use dendri_ast::{
     ActionQualifier, Assumption, AuthoringLanguage, BoardLayout, BoardPresentation, Comment,
     ExecutionKind, FbKind, ForeignFidelity, HardwareBinding, LadderCoilKind, LadderCompareOp,
@@ -13,19 +14,48 @@ use toml::Spanned;
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RawProject {
-    pub project: Spanned<ProjectMeta>,
+    pub project: RawProjectMeta,
     #[serde(default)]
     pub libraries: Vec<LibraryLock>,
     #[serde(default)]
     pub packs: Vec<PackLock>,
     #[serde(default)]
     pub comments: Vec<Spanned<Comment>>,
+    pub source: Option<RawSource>,
+    pub hmi: Option<Spanned<HmiDashboard>>,
     #[serde(default)]
     pub boards: Vec<Spanned<RawBoard>>,
     #[serde(default)]
     pub components: Vec<Spanned<RawComponentInstance>>,
     #[serde(default)]
     pub wires: Vec<Spanned<RawWire>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RawProjectMeta {
+    pub asl_version: Spanned<String>,
+    pub requires: Vec<String>,
+    pub name: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub description: String,
+    // Older files can carry this metadata. ASL compatibility uses asl_version.
+    #[serde(rename = "schema_version")]
+    _legacy_schema_version: Option<String>,
+}
+
+impl From<RawProjectMeta> for ProjectMeta {
+    fn from(raw: RawProjectMeta) -> Self {
+        Self {
+            asl_version: raw.asl_version.into_inner(),
+            requires: raw.requires,
+            name: raw.name,
+            author: raw.author,
+            description: raw.description,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -37,12 +67,41 @@ pub(crate) struct OutProject {
     pub packs: Vec<PackLock>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub comments: Vec<Comment>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<OutSource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hmi: Option<Box<HmiDashboard>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub boards: Vec<OutBoard>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub components: Vec<OutComponentInstance>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub wires: Vec<OutWire>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RawSource {
+    pub authoring_language: AuthoringLanguage,
+    #[serde(default)]
+    pub program: RawBoardProgram,
+    #[serde(default)]
+    pub comments: Vec<Spanned<Comment>>,
+    #[serde(default)]
+    pub assumptions: Vec<Spanned<Assumption>>,
+    #[serde(default)]
+    pub presentation: BoardPresentation,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct OutSource {
+    pub authoring_language: AuthoringLanguage,
+    pub program: OutBoardProgram,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub comments: Vec<Comment>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub assumptions: Vec<Assumption>,
+    pub presentation: BoardPresentation,
 }
 
 #[derive(Debug, Deserialize)]

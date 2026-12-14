@@ -26,7 +26,7 @@ use dendri_frontend_core::{
     check_program_foreign_export, relocate_inner_comments, render_comment_for_language,
     restore_eol,
 };
-use dendri_span::{Diagnostic, Span};
+use dendri_span::{Diagnostic, ErrorCode, Span};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Emits canonical MicroPython source text + non-fatal diagnostics from a [`BoardProgramBundle`].
@@ -43,7 +43,61 @@ pub(crate) fn emit_micropython(
     );
 
     let mut emitter = MpyEmitter::new(bundle, projected_comments, ctx);
-    let raw = emitter.emit_program()?;
+    let mut raw = emitter.emit_program()?;
+    let mut helpers = String::new();
+    for (used, name, definition) in [
+        (
+            emitter.trunc_div,
+            crate::arithmetic::TRUNC_DIV,
+            crate::arithmetic::DIV_DEFINITION,
+        ),
+        (
+            emitter.trunc_mod,
+            crate::arithmetic::TRUNC_MOD,
+            crate::arithmetic::MOD_DEFINITION,
+        ),
+        (
+            program_uses_any_callee(&bundle.program, &["TIME_DIFF"]),
+            crate::arithmetic::TIME_DIFF,
+            crate::arithmetic::TIME_DIFF_DEFINITION,
+        ),
+    ] {
+        if !used {
+            continue;
+        }
+        let program = &bundle.program;
+        let conflicts = program.hardware.iter().any(|binding| binding.label == name)
+            || program.data.iter().any(|decl| decl.name == name)
+            || program.pous.iter().any(|pou| {
+                pou.name == name
+                    || pou.locals.iter().any(|decl| decl.name == name)
+                    || pou.params.iter().any(|decl| decl.name == name)
+            })
+            || program.types.iter().any(|decl| match decl {
+                TypeDecl::Struct { name: declared, .. }
+                | TypeDecl::Enum { name: declared, .. }
+                | TypeDecl::Interface { name: declared, .. }
+                | TypeDecl::Foreign {
+                    name: Some(declared),
+                    ..
+                } => declared == name,
+                TypeDecl::Extends { .. }
+                | TypeDecl::Implements { .. }
+                | TypeDecl::Foreign { name: None, .. } => false,
+            });
+        if conflicts {
+            return Err(vec![
+                Diagnostic::new(
+                    ErrorCode::ErrUnsupportedCapability,
+                    format!("MicroPython export reserves `{name}` for integer arithmetic"),
+                )
+                .with_board_id(&ctx.board_id),
+            ]);
+        }
+        helpers.push_str(definition);
+        helpers.push('\n');
+    }
+    raw.insert_str(0, &helpers);
     diags.extend(emitter.diagnostics);
 
     let final_code = restore_eol(&raw, bundle.presentation.eol_style);
@@ -62,6 +116,8 @@ struct MpyEmitter<'a> {
     hw_labels: BTreeSet<String>,
     hw_kinds: BTreeMap<String, HardwareKind>,
     in_method_owner: Option<String>,
+    trunc_div: bool,
+    trunc_mod: bool,
 }
 
 impl<'a> MpyEmitter<'a> {
@@ -116,6 +172,8 @@ impl<'a> MpyEmitter<'a> {
             hw_labels,
             hw_kinds,
             in_method_owner: None,
+            trunc_div: false,
+            trunc_mod: false,
         }
     }
 
@@ -316,15 +374,20 @@ impl<'a> MpyEmitter<'a> {
         {
             typing_syms.push("Final");
         }
-        if prog
+        let needs_protocol = prog
             .types
             .iter()
-            .any(|t| matches!(t, TypeDecl::Interface { .. }))
-        {
-            typing_syms.push("Protocol");
-        }
+            .any(|t| matches!(t, TypeDecl::Interface { .. }));
         if !typing_syms.is_empty() {
             out.push_str(&format!("from typing import {}\n", typing_syms.join(", ")));
+        }
+        if needs_protocol {
+            // ASL checks interface conformance statically. The emitted class only needs
+            // a native base at runtime, including on MicroPython without typing.
+            out.push_str("from builtins import object as Protocol\n");
+        }
+        if prog.template_type_span().is_some() || program_uses_any_callee(prog, &["TEMPLATE"]) {
+            out.push_str("from string.templatelib import Template, Interpolation\n");
         }
         if prog
             .types
@@ -1464,14 +1527,17 @@ impl<'a> MpyEmitter<'a> {
                     BinaryOp::Add => "+",
                     BinaryOp::Sub => "-",
                     BinaryOp::Mul => "*",
+                    BinaryOp::Div if expr_looks_float(left) || expr_looks_float(right) => "/",
                     BinaryOp::Div => {
-                        if expr_looks_float(left) || expr_looks_float(right) {
-                            "/"
-                        } else {
-                            "//"
-                        }
+                        self.trunc_div = true;
+                        return Ok(format!("{}({l}, {r})", crate::arithmetic::TRUNC_DIV));
                     }
-                    BinaryOp::Mod => "%",
+                    BinaryOp::Mod => {
+                        self.trunc_mod = true;
+                        return Ok(format!("{}({l}, {r})", crate::arithmetic::TRUNC_MOD));
+                    }
+                    BinaryOp::FloorDiv => "//",
+                    BinaryOp::FloorMod => "%",
                     BinaryOp::Eq => "==",
                     BinaryOp::Ne => "!=",
                     BinaryOp::Lt => "<",
@@ -1528,6 +1594,25 @@ impl<'a> MpyEmitter<'a> {
         args: &[CallArg],
     ) -> Result<String, Vec<Diagnostic>> {
         match callee {
+            "TEMPLATE" => Ok(format!("Template({})", self.format_call_args(args)?)),
+            "TEMPLATE_INTERPOLATION" if args.len() == 4 => {
+                let value = if args[0].value.is_template_none() {
+                    "None".to_owned()
+                } else {
+                    self.format_expr(&args[0].value)?
+                };
+                let expression = self.format_expr(&args[1].value)?;
+                let conversion = match &args[2].value.kind {
+                    ExprKind::Literal(Literal::String(flag)) if flag.is_empty() => {
+                        "None".to_owned()
+                    }
+                    _ => self.format_expr(&args[2].value)?,
+                };
+                let spec = self.format_expr(&args[3].value)?;
+                Ok(format!(
+                    "Interpolation({value}, {expression}, {conversion}, {spec})"
+                ))
+            }
             "DIGITAL_READ" if args.len() == 1 => {
                 let pin_expr = args
                     .first()
@@ -1653,7 +1738,7 @@ impl<'a> MpyEmitter<'a> {
                         .map(|a| a.value.clone())
                         .unwrap_or_else(dummy_expr),
                 )?;
-                Ok(format!("str_concat({a}, {b})"))
+                Ok(format!("\"{{}}{{}}\".format({a}, {b})"))
             }
             "INT_TO_STR_PAD" if args.len() == 2 => {
                 let v = self.format_expr(
@@ -1668,7 +1753,13 @@ impl<'a> MpyEmitter<'a> {
                         .map(|a| a.value.clone())
                         .unwrap_or_else(dummy_expr),
                 )?;
-                Ok(format!("int_to_str_pad({v}, {w})"))
+                if matches!(args[1].value.kind, ExprKind::Literal(Literal::Int(0))) {
+                    Ok(format!("\"{{:d}}\".format({v})"))
+                } else if matches!(args[1].value.kind, ExprKind::Literal(Literal::Int(1..=255))) {
+                    Ok(format!("\"{{:>{w}d}}\".format({v})"))
+                } else {
+                    Ok(format!("int_to_str_pad({v}, {w})"))
+                }
             }
             "ANALOG_TO_CODE" if args.len() == 2 => {
                 let src_expr = &args
@@ -1779,7 +1870,7 @@ impl<'a> MpyEmitter<'a> {
                         .map(|x| x.value.clone())
                         .unwrap_or_else(dummy_expr),
                 )?;
-                Ok(format!("time.ticks_diff({a}, {b})"))
+                Ok(format!("{}({a}, {b})", crate::arithmetic::TIME_DIFF))
             }
             "SEL" if args.len() == 3 => {
                 let cond = self.format_expr(
@@ -1902,7 +1993,8 @@ fn format_type_ref(ty: &TypeRef) -> String {
         TypeRef::Scalar { ty: s } => match s {
             ScalarType::Bool => "bool".to_owned(),
             ScalarType::Sint => "int8".to_owned(),
-            ScalarType::Int | ScalarType::Dint | ScalarType::Time => "int".to_owned(),
+            ScalarType::Int => "\"int16\"".to_owned(),
+            ScalarType::Dint | ScalarType::Time => "int".to_owned(),
             ScalarType::Lint => "int64".to_owned(),
             ScalarType::Usint => "uint8".to_owned(),
             ScalarType::Uint => "uint16".to_owned(),
@@ -1915,6 +2007,7 @@ fn format_type_ref(ty: &TypeRef) -> String {
             ScalarType::Real => "float".to_owned(),
             ScalarType::Lreal => "float64".to_owned(),
             ScalarType::String { .. } => "str".to_owned(),
+            ScalarType::Template => "Template".to_owned(),
             ScalarType::Analog | ScalarType::Duty | ScalarType::Code { .. } => "int".to_owned(),
         },
         TypeRef::Array { elem, .. } => format!("list[{}]", format_type_ref(elem)),
@@ -1952,6 +2045,9 @@ fn default_value_for_type(ty: &TypeRef) -> String {
         TypeRef::Scalar {
             ty: ScalarType::String { .. },
         } => "\"\"".to_owned(),
+        TypeRef::Scalar {
+            ty: ScalarType::Template,
+        } => "Template(\"\")".to_owned(),
         TypeRef::Array { elem, len } => {
             let dv = default_value_for_type(elem);
             let items: Vec<String> = (0..*len).map(|_| dv.clone()).collect();
@@ -2030,6 +2126,7 @@ fn escape_py_string(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\x{:02x}", u32::from(c))),
             other => out.push(other),
         }
     }

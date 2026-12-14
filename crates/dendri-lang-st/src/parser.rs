@@ -1973,6 +1973,22 @@ impl<'a> Parser<'a> {
             let id = self.alloc_id();
             let span = self.record_anchor(&id, first_idx, self.last_tok_idx(), false);
 
+            if let LValue::Field { base, field, .. } = &lvalue
+                && matches!(base.as_ref(), LValue::Var { name, .. } if name.eq_ignore_ascii_case("Serial"))
+                && let Some(method) = ["begin", "print", "println"]
+                    .into_iter()
+                    .find(|name| field.eq_ignore_ascii_case(name))
+            {
+                return Ok(Stmt::new(
+                    id,
+                    StmtKind::Call {
+                        callee: format!("Serial.{method}"),
+                        args,
+                    },
+                    span,
+                ));
+            }
+
             match lvalue {
                 LValue::Var { name, .. } => {
                     // Blocking `WAIT(duration);` statement (`docs/lbc/st.md` §1.4)

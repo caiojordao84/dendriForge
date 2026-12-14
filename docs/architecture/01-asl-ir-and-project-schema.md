@@ -1,4 +1,4 @@
-# 01 — ASL v2 Intermediate Representation, Numeric Contract, Modules, Comments & Project Schema
+# 01 — ASL Intermediate Representation, Numeric Contract, Modules, Comments & Project Schema
 
 > **Normative Specification** | Baseline (Rev 2) — ADRs 005–008, 018, 025–028  
 > **Conventions:** `MUST` / `MUST NOT` / `SHOULD` / `MAY` as in RFC 2119.  
@@ -8,7 +8,7 @@
 
 ## 1. Design Philosophy: Foundation Stone + Rosetta Stone
 
-ASL v2 (**Abstract Syntax Language**) is the **sole executable intermediate representation** of `dendriForge`. Every board program — whether authored in C++ (Arduino), IEC 61131-3 Structured Text, Ladder Diagram (LD), GRAFCET/SFC, or later MicroPython and Rust — compiles to and projects from the exact same strictly-typed ASL v2 AST.
+ASL (**Abstract Syntax Language**) is the **sole executable intermediate representation** of `dendriForge`. Every board program — whether authored in C++ (Arduino), IEC 61131-3 Structured Text, Ladder Diagram (LD), GRAFCET/SFC, MicroPython, or Rust — compiles to and projects from the exact same strictly-typed ASL AST.
 
 ### Core Rules
 1. **One AST in memory, zero escape hatches:** There is no `Expr::ExprText`, no duplicate `Expr::Lit`, no `VendorExtension`, and no untyped `String` initializers. Every expression, statement, declaration, and literal is statically typed and span-tracked.
@@ -18,9 +18,9 @@ ASL v2 (**Abstract Syntax Language**) is the **sole executable intermediate repr
 
 ---
 
-## 2. ASL v2 Type System (ADR-005)
+## 2. ASL Type System (ADR-005)
 
-ASL v2 combines **IEC 61131-3 strong static typing** with **deterministic embedded semantics** (no pointers, no raw memory aliasing, no dynamic heap allocation, no generics in user code).
+ASL combines **IEC 61131-3 strong static typing** with **deterministic embedded semantics** (no pointers, no raw memory aliasing, no dynamic heap allocation, no generics in user code).
 
 ### 2.1 Primitive Scalar Types (Fixed Width & Exact Semantics)
 
@@ -33,15 +33,24 @@ ASL v2 combines **IEC 61131-3 strong static typing** with **deterministic embedd
 | `REAL` / `LREAL` | 32 / 64 | IEEE-754 `f32` / `f64` (no implicit FMA; `libm` transcendentals) | IEEE-754 (explicit `NaN`/`Inf` validation hooks) |
 | `TIME` | 64 | Duration in **microseconds** (`i64` / `u64`) | Supports `T#500us`, `T#200ms`, `T#1s500ms`, `T#2m` |
 | `STRING` | Bounded | UTF-8 fixed-capacity string (`STRING[N]`, default `N = 255`) | Deterministic truncation/error; zero unbounded OOM |
+| `TEMPLATE` | Structured | Ordered literal segments and captured interpolation records | Values are captured once, left to right |
 | `ANALOG` | 32 | Signed fixed-point analog quantity at scale `M = 10⁹` (§3) | Domain `[-2.147M, +2.147M]` (supports bipolar & industrial PLC over/underrange) |
 | `DUTY` | 32 | **Unsigned** fixed-point PWM duty cycle in `[0, M]` (§3.5) | Values `> M` clamp to `M` with `WARN_DUTY_CLAMPED` |
 | `CODE` | Codec-bound | Signed or unsigned native converter code bound to a declared codec id (§3.5) | Forbidden to mix with plain integers without explicit conversion |
 
 > **No silent cross-sign comparison bug:** Mixed numeric operations require explicit widening or explicit cast (`INT_TO_DINT`, `UINT_TO_REAL`, `ANALOG_TO_CODE`, `CODE_TO_ANALOG`). Because all expressions are statically type-checked before execution, `Int(1) != Uint(1)` runtime corruption cannot occur.
 
+`TEMPLATE(text, TEMPLATE_INTERPOLATION(value, expression, conversion, format), text, ...)`
+is the canonical constructor in persisted ASL expressions. It alternates
+text and interpolation records, beginning and ending with text. Each
+interpolation stores the capture expression's value, source text, conversion
+flag and format specification. The empty conversion string represents an
+absent flag, and `TEMPLATE_NONE()` represents a null capture. Concatenation
+joins the boundary text segments and preserves all interpolation records.
+
 ### 2.2 Composite & User-Defined Types
 - **Fixed-size Arrays:** `ARRAY[N] OF T` (0-indexed `0..N`, statically bounded; runtime bounds checks return a clean runtime diagnostic, never a Rust panic). Multidimensional arrays supported as `ARRAY[M] OF ARRAY[N] OF T`.
-- **Flat Structs (`STRUCT`):** Named product types with typed fields (`struct.field` read/write). No recursive structs; C++ `class`/`struct` with methods is outside `asl-core@1` (deferred to `asl-oop`, `DEF-004`, and preserved as `Foreign (F0)` meanwhile).
+- **Flat Structs (`STRUCT`):** Named product types with typed fields (`struct.field` read/write). No recursive structs; Supported C++ classes and structs with methods use `asl-oop@1`.
 - **Enumerations (`ENUM`):** Named strongly-typed symbolic constants backed by an explicit integer width (default `DINT`).
 - **First-Class Function Block (FB) Instances:** Standard IEC 61131-3 stateful blocks are real types in the type system:
   - Timers: `TON`, `TOF`, `TP` — fields `.IN`, `.PT`, `.Q`, `.ET`
@@ -229,7 +238,7 @@ Expressions serialize in `.toml` as a canonical string parsed by the official, 1
 |---:|---|---|
 | 1 (Highest) | Primary: literals (`true`, `false`, `42`, `-5`, `16#FF`, `3.14`, `T#200ms`, `"hi"`), identifiers, `a[i]`, `s.field`, `fn(args...)`, `FOREIGN("lang", "text")`, `(expr)` | Left |
 | 2 | Unary: `-x`, `+x`, `NOT x`, `BIT_NOT x` | Right |
-| 3 | Multiplicative: `*`, `/`, `MOD` | Left |
+| 3 | Multiplicative: `*`, `/`, `MOD`, `DIV_FLOOR`, `MOD_FLOOR` | Left |
 | 4 | Additive: `+`, `-` | Left |
 | 5 | Bitwise shift: `SHL`, `SHR` | Left |
 | 6 | Relational: `<`, `<=`, `>`, `>=` (non-chaining!) | Non-assoc |
@@ -239,8 +248,14 @@ Expressions serialize in `.toml` as a canonical string parsed by the official, 1
 | 10 | Logical: `XOR` | Left |
 | 11 | Logical: `OR` (short-circuit) | Left |
 
-- **String escaping:** Full standard escapes (`\"`, `\\`, `\n`, `\r`, `\t`, `\0`, `\u{...}`); unterminated strings are hard lex errors.
+- The ASL 0.0.1 expression lexer skips whitespace and reports byte ranges in the decoded expression. Identifiers use `[A-Za-z_][A-Za-z0-9_]*` and are case-sensitive. `true`, `false`, `FOREIGN` and the word operators in the table are reserved.
+- The lexer recognizes decimal integers, based integers with prefixes `2#`, `8#`, `10#` and `16#`, decimal floats with a fractional part or exponent, TIME with `T#` or `t#`, and double-quoted UTF-8 strings. Numeric digits can contain underscore separators.
+- The punctuation tokens are `(`, `)`, `[`, `]`, `,`, `.` and `:=`. The latter assigns a named call argument. Statement boundaries and field names in the project file belong to the TOML decoder.
+- A minus immediately before a numeric literal forms a signed literal. Use `-(5)` for a unary negation AST node. Integer literals span the signed `i128` range and floating-point literals must be finite.
+- TIME bodies support an optional sign, case-insensitive `d`, `h`, `m`, `s`, `ms` and `us` units, and compound terms such as `T#1s500ms`. Fractional terms such as `T#-1.5ms` must resolve to whole microseconds within the signed `i64` range.
+- **String escaping:** The canonical grammar accepts `\"`, `\\`, `\n`, `\r`, `\t`, `\0`, `\u{...}`. Unterminated strings produce a lexical error.
 - **No chained comparisons:** `a < b < c` is a syntax error.
+- With integer operands, `/` truncates toward zero and `MOD` gives the corresponding remainder. `DIV_FLOOR` rounds toward negative infinity and `MOD_FLOOR` gives the corresponding remainder, which has the sign of the divisor when nonzero. All four report division by zero in the VM. Quotient overflow follows the configured fixed-width integer policy.
 - **Canonical round-trip property:** `parse_expr(&print_expr(&e)) == Ok(e)` enforced by `proptest`.
 
 ---
@@ -266,7 +281,7 @@ Every board's ASL `Program` organizes execution into **Organization Blocks (OBs)
   - `std.iec.*` (IEC 61131-3 timers, counters, edges, bistables, math, bitwise, conversions, communication FBs) is platform-neutral.
   - Platform modules (`std.arduino.*`, `std.plc.*`, later `std.micropython.*`, …) are visible **only** when imported or implied by a frontend (e.g., `#include <Arduino.h>` implies `std.arduino.*`). A pure-PLC ST/Ladder project cannot accidentally resolve Arduino APIs (`ERR_UNRESOLVED_IMPORT`).
 - Imports MUST be explicit and acyclic (`ERR_IMPORT_CYCLE`, `ERR_UNRESOLVED_IMPORT`). Nothing leaks into an implicit global namespace.
-- **Versioned Capabilities:** Projects declare `requires = ["asl-core@1", ...]`. Future capabilities (`asl-oop` `DEF-004`, `asl-motion` `DEF-005`) are negotiated explicitly; any unknown capability MUST be rejected with `ERR_UNSUPPORTED_CAPABILITY` (never partially loaded).
+- **Versioned Capabilities:** Projects declare `requires = ["asl-core@1", ...]`. The validator accepts `asl-core@1` and `asl-oop@1`. Unknown capabilities produce `ERR_UNSUPPORTED_CAPABILITY` in static and execution validation. A structurally readable project can still be opened for repair.
 - **Initialization Order:** Module top-level initializers execute once in topological dependency order prior to `OB_STARTUP`.
 - **Storage:** Modules embed inside the single project `.toml` by default, or reference external `.dendrilib` files via `(name, version, sha256)` lock entries. Source file boundaries live in presentation metadata (`origin_file`) to reproduce user file layouts.
 
@@ -286,11 +301,19 @@ Unsupported or vendor-specific code MUST NEVER trigger a dead-end refusal. `Fore
 - **Cross-Language Export:** Other views display `Foreign` as a locked box. Exporting a file containing `Foreign` to a *different* language fails for that file (`ERR_FOREIGN_EXPORT_BLOCKED`); `--allow-foreign` emits a marked `"NOT TRANSLATED"` comment block. Same-language round-trips are never blocked.
 - **Direct register access** (e.g., AVR `PORTB |= (1<<5)`) starts at `F0` in Wave 1 and becomes modelable later via board register maps.
 
-### 6.3 Multi-Board Single-File `.toml` Project Layout
+### 6.3 Single-File `.toml` Project Layout
+
+A project can keep an independent program in the optional `[source]` table. Its `authoring_language`, `[source.program]`, comments, assumptions and presentation use the same ASL representation as board code. The loader accepts projects without `[source]`. Plain C++ `int` uses 32 bits for source editing before a board is selected.
+
+The source document is available for semantic validation and language projection. Simulation runs programs attached to physical boards. Assigning project code to a board moves the same ASL program and its metadata into `[[boards]]`, with validation against the chosen profile.
+
+The optional `[hmi]` table stores `version = 1`, the dashboard title and an ordered `widgets` array. Each widget has a stable ID, a binding and its display or control settings. Projects without `[hmi]` get an automatically generated dashboard. Changes in Builder enter the project's Undo and Redo history. A missing target produces a validation warning and stays visible in Builder, where the widget can be rebound. Operator inputs, telemetry, trends and alarms are runtime state.
+
+Entries in `[components.params]` use the type, unit and limits in the component profile. Numeric strings contain the number in the declared unit, such as `r_ohm = "220"`. Missing parameters use the profile defaults. Unknown keys and malformed, non-finite or out-of-range values are validation errors. The solver receives these resolved values from the execution gate.
+
 ```toml
 [project]
-schema_version = "2.0"
-asl_version    = "0.1.0"
+asl_version    = "0.0.1"
 requires       = ["asl-core@1"]
 name           = "Uno-PLC-Conveyor-Cell"
 author         = "Engineering Team"
@@ -384,6 +407,14 @@ to        = "mcu_sensor.D2"
 signal    = "digital"
 waypoints = []
 ```
+
+### 6.4 Project version acceptance and migration
+
+The `[project]` table requires `asl_version = "0.0.1"` for this ASL implementation. `requires` declares the capabilities the program uses. The reader accepts the historical `schema_version` field as input metadata. The serializer writes the ASL version and capabilities as the compatibility declaration.
+
+The loader checks the declared ASL version before decoding the program. Static and execution validation apply the same policy to projects assembled directly in memory. An unsupported ASL value produces `ERR_UNSUPPORTED_VERSION` with the supported value. A missing `asl_version` produces `ERR_TOML_SYNTAX`.
+
+To migrate from a different version, use a reader that supports the file's declared versions to export its sources. Import the sources into a fresh project and verify the board profiles, wiring, HMI bindings, and runtime behavior before replacing your original. Source import recreates the program and its supported metadata. Hardware layout and dashboards may need to be recreated in the new project.
 
 ---
 

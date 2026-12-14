@@ -58,6 +58,10 @@ GridPos         ::= "@" "(" UintLiteral "," UintLiteral ")" ;     (* (row, col) 
 Fidelity        ::= "F0" | "F1" | "F2" ;
 ```
 
+Spaces or tabs can fill the normally open contact and normal coil glyphs. The
+scanner delegates embedded expressions, lvalues and double-quoted literals to
+the [canonical ASL grammar](../architecture/01-asl-ir-and-project-schema.md#42-formal-canonical-expression-grammar-pratt-parser--canonical-printer).
+
 ### 1.2 Normative Materialized Power-Flow Semantics (Load-Time Lowering)
 
 At load time inside `dendri-vm` (strictly in memory, never written back to ASL), `PouBody::Network` lowers into ephemeral boolean power-rail registers (`RailReg`) and edge-memory slots (`EdgeReg`):
@@ -130,7 +134,7 @@ At load time inside `dendri-vm` (strictly in memory, never written back to ASL),
 
 ## 2. Per-Board Type Mapping
 
-Ladder contacts and coils operate strictly on ASL `BOOL` (1-bit). Boxes (`Compare`, `Fb`, `Call`) support the full ASL v2 type system (`01` §2):
+Ladder contacts and coils operate strictly on ASL `BOOL` (1-bit). Boxes (`Compare`, `Fb`, `Call`) support the full ASL type system (`01` §2):
 
 | Ladder Element | Allowed ASL Types | Board `[cpu] int_bits` Interaction |
 |---|---|---|

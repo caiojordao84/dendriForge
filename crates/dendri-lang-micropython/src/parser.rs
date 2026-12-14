@@ -6,7 +6,7 @@ use crate::board_pins::{
     default_raw_adc_codec_id, is_known_port, resolve_pin_from_int, resolve_pin_from_str,
     supports_analog_in, supports_digital_out, supports_pull, supports_pwm,
 };
-use crate::lexer::{Token, TokenKind, lex_micropython};
+use crate::lexer::{TemplateFormatPart, Token, TokenKind, lex_micropython};
 use dendri_ast::{
     AccessModifier, BinaryOp, BoardPresentation, BoardProgram, CallArg, Comment, CommentAnchor,
     CommentOrigin, CommentPlacement, CommentStyle, DataDecl, ElifArm, EnumVariant, Expr, ExprKind,
@@ -82,6 +82,9 @@ pub(crate) struct ExternalMpyTypes {
     /// Static wiring factory dicts (`(module_name, fn_name) -> { key -> WiringEntry }`).
     pub wiring_factories: BTreeMap<(String, String), BTreeMap<String, WiringEntry>>,
 }
+
+#[path = "pin_handles.rs"]
+mod pin_handles;
 
 /// Parses MicroPython source text into a validated [`BoardProgramBundle`] (ASL IR + verbatim comments).
 pub(crate) fn parse_micropython(
@@ -243,6 +246,9 @@ enum MpyHandleKind {
     I2c,
 }
 
+// ASL's portable representation of MicroPython int, independent of the C ABI.
+const MPY_INT: ScalarType = ScalarType::Dint;
+
 struct MpyParser<'a> {
     src: &'a str,
     tokens: Vec<Token>,
@@ -291,6 +297,7 @@ struct MpyParser<'a> {
     pending_irqs: Vec<PendingIrq>,
     in_method_owner: Option<String>,
     in_loop_depth: usize,
+    arithmetic_helpers: BTreeSet<String>,
 }
 
 impl<'a> MpyParser<'a> {
@@ -348,6 +355,7 @@ impl<'a> MpyParser<'a> {
             pending_irqs: Vec::new(),
             in_method_owner: None,
             in_loop_depth: 0,
+            arithmetic_helpers: BTreeSet::new(),
         }
     }
 
@@ -557,6 +565,8 @@ impl<'a> MpyParser<'a> {
                 self.parse_class_decl(false);
             } else if matches!(start_tok.kind, TokenKind::KwDef) {
                 self.parse_top_level_def();
+            } else if self.take_lifecycle_call_pair() {
+                break;
             } else if self.is_top_level_main_loop_start() {
                 self.parse_top_level_main_loop();
             } else if self.is_if_main_guard() {
@@ -668,6 +678,7 @@ impl<'a> MpyParser<'a> {
             }
         }
 
+        self.lower_startup_hardware();
         self.apply_pending_irqs();
         self.reconcile_loop_vars_and_code_types();
         self.flush_remaining_comments();
@@ -797,6 +808,54 @@ impl<'a> MpyParser<'a> {
         false
     }
 
+    fn take_lifecycle_call_pair(&mut self) -> bool {
+        let saved = self.pos;
+        for (name, ob_kind) in [("setup", ObKind::Startup), ("loop", ObKind::Main)] {
+            if !matches!(&self.peek().kind, TokenKind::Ident(found) if found == name)
+                || !matches!(self.peek_n(1).kind, TokenKind::LParen)
+                || !matches!(self.peek_n(2).kind, TokenKind::RParen)
+                || !self
+                    .pous
+                    .iter()
+                    .any(|p| matches!(&p.kind, PouKind::Ob { ob } if *ob == ob_kind))
+            {
+                self.pos = saved;
+                return false;
+            }
+            self.pos = self.pos.saturating_add(3);
+            self.skip_newlines();
+        }
+        if !self.is_eof() {
+            self.pos = saved;
+            return false;
+        }
+        for pou in &mut self.pous {
+            if matches!(pou.kind, PouKind::Ob { ob: ObKind::Main })
+                && let PouBody::Statements(stmts) = &mut pou.body
+                && let [
+                    Stmt {
+                        kind: StmtKind::While { condition, body },
+                        id,
+                        ..
+                    },
+                ] = stmts.as_mut_slice()
+                && matches!(condition.kind, ExprKind::Literal(Literal::Bool(true)))
+                && body.iter().all(|stmt| {
+                    matches!(stmt.kind, StmtKind::Call { .. } | StmtKind::Assign { .. })
+                })
+            {
+                for comment in &mut self.comments {
+                    if matches!(&comment.anchor, CommentAnchor::Node { id: anchor } if anchor == id)
+                    {
+                        comment.anchor = CommentAnchor::Node { id: pou.id.clone() };
+                    }
+                }
+                *stmts = std::mem::take(body);
+            }
+        }
+        true
+    }
+
     fn is_top_level_main_loop_start(&self) -> bool {
         matches!(self.peek().kind, TokenKind::KwWhile)
             && matches!(
@@ -829,7 +888,7 @@ impl<'a> MpyParser<'a> {
         self.diagnostics.truncate(saved_diag_len);
         let mut stmts = self.sanitize_stmts_for_asl(raw_stmts, &mut locals);
         let env = self.build_pou_type_env(&[], &[], &BTreeMap::new(), &locals);
-        coerce_mixed_numeric_stmts(&mut stmts, &env, self.ctx.c_int_asl_type());
+        coerce_mixed_numeric_stmts(&mut stmts, &env, MPY_INT);
         self.pous.push(Pou {
             id,
             name: "OB_MAIN".to_owned(),
@@ -1304,7 +1363,20 @@ impl<'a> MpyParser<'a> {
                 .to_owned();
             let foreign_name = format!("import_{}", module.replace('.', "_"));
             if leading_dots == 0 {
+                if raw_text
+                    .split_whitespace()
+                    .eq(["from", "builtins", "import", "object", "as", "Protocol"])
+                {
+                    return;
+                }
                 match module.as_str() {
+                    "string.templatelib" => {
+                        self.module_aliases.insert(module.clone(), module);
+                        for (alias, sym) in imported_aliases {
+                            self.symbol_aliases.insert(alias, sym);
+                        }
+                        return;
+                    }
                     "machine" | "time" | "utime" => {
                         self.imports.insert("std.mpy.*".to_owned());
                         for (alias, sym) in imported_aliases {
@@ -1611,7 +1683,7 @@ impl<'a> MpyParser<'a> {
             self.types.push(TypeDecl::Enum {
                 id,
                 name,
-                backing: self.ctx.c_int_asl_type(),
+                backing: MPY_INT,
                 variants,
                 span: start_tok.span.merge(end_span),
             });
@@ -1983,7 +2055,7 @@ impl<'a> MpyParser<'a> {
         let return_type = if self.eat(&TokenKind::Arrow) {
             self.parse_type_annotation()
         } else if infer_abstract_hints && (name.starts_with("read_") || name.starts_with("get_")) {
-            TypeRef::scalar(self.ctx.c_int_asl_type())
+            TypeRef::scalar(MPY_INT)
         } else if infer_abstract_hints
             && (name.starts_with("is_") || name.starts_with("has_") || name.ends_with("_pressed"))
         {
@@ -2362,7 +2434,7 @@ impl<'a> MpyParser<'a> {
                     .or_else(|| known_field_ty.clone())
                     .unwrap_or_else(|| {
                         rhs_expr.as_ref().map_or_else(
-                            || TypeRef::scalar(self.ctx.c_int_asl_type()),
+                            || TypeRef::scalar(MPY_INT),
                             |e| {
                                 if let ExprKind::Ident(pn) = &e.kind
                                     && let Some(pt) = param_types.get(pn)
@@ -2487,7 +2559,7 @@ impl<'a> MpyParser<'a> {
             );
             self.rewrite_mutated_in_params(&init_params, &mut init_locals, &mut init_stmts);
             let env = self.build_pou_type_env(&init_params, locals, inherited_fields, &init_locals);
-            coerce_mixed_numeric_stmts(&mut init_stmts, &env, self.ctx.c_int_asl_type());
+            coerce_mixed_numeric_stmts(&mut init_stmts, &env, MPY_INT);
             let mid = self.fresh_id();
             Some(ParsedMethod {
                 name: "init".to_owned(),
@@ -2608,7 +2680,7 @@ impl<'a> MpyParser<'a> {
         self.rewrite_mutated_in_params(&params, &mut locals, &mut body);
         // 6. Coerce mixed numeric, BOOL bitwise/shift, and integer condition truthiness.
         let type_env = self.build_pou_type_env(&params, fb_locals, inherited_fields, &locals);
-        coerce_mixed_numeric_stmts(&mut body, &type_env, self.ctx.c_int_asl_type());
+        coerce_mixed_numeric_stmts(&mut body, &type_env, MPY_INT);
         self.in_method_owner = prev_owner;
 
         ParsedMethod {
@@ -2862,7 +2934,7 @@ impl<'a> MpyParser<'a> {
     }
 
     /// Read-only lookahead classifying whether a top-level `def` fits strict ASL (`PouKind::Fc`)
-    /// or uses dynamic Python features (dicts, untyped non-void returns, `raise`, etc.).
+    /// or uses dynamic Python features (dicts, `raise`, etc.).
     fn def_is_strict_asl_pou(&self, name: &str) -> bool {
         if name == "setup" || name == "loop" {
             return true;
@@ -2893,10 +2965,6 @@ impl<'a> MpyParser<'a> {
             }
             idx = idx.saturating_add(1);
         }
-        let has_return_annot = matches!(
-            self.tokens.get(idx).map(|t| &t.kind),
-            Some(TokenKind::Arrow)
-        );
         let mut bdepth = 0usize;
         let mut entered = false;
         while let Some(tok) = self.tokens.get(idx) {
@@ -2918,14 +2986,6 @@ impl<'a> MpyParser<'a> {
                 )
             {
                 return false;
-            } else if matches!(tok.kind, TokenKind::KwReturn) && entered && !has_return_annot {
-                let next_k = self.tokens.get(idx.saturating_add(1)).map(|t| &t.kind);
-                if !matches!(
-                    next_k,
-                    Some(TokenKind::Newline | TokenKind::Dedent | TokenKind::Eof) | None
-                ) {
-                    return false;
-                }
             } else if matches!(tok.kind, TokenKind::Eof) {
                 break;
             }
@@ -2940,6 +3000,23 @@ impl<'a> MpyParser<'a> {
         } else {
             String::new()
         };
+        let definition = match peek_name.as_str() {
+            crate::arithmetic::TRUNC_DIV => Some(crate::arithmetic::DIV_DEFINITION),
+            crate::arithmetic::TRUNC_MOD => Some(crate::arithmetic::MOD_DEFINITION),
+            crate::arithmetic::TIME_DIFF => Some(crate::arithmetic::TIME_DIFF_DEFINITION),
+            _ => None,
+        };
+        if let Some(definition) = definition
+            && let Some(suffix) = self
+                .src
+                .get(usize::try_from(self.peek().span.start).unwrap_or(0)..)
+            && (suffix.starts_with(definition)
+                || suffix.starts_with(&definition.replace('\n', "\r\n")))
+        {
+            self.arithmetic_helpers.insert(peek_name);
+            let _ = self.skip_block_and_get_end_span();
+            return;
+        }
         if !peek_name.is_empty() && !self.def_is_strict_asl_pou(&peek_name) {
             let start_tok = self.peek().clone();
             let end_sp = self.skip_block_and_get_end_span();
@@ -3016,7 +3093,7 @@ impl<'a> MpyParser<'a> {
             self.rewrite_mutated_in_params(&params, &mut locals, &mut body);
         }
         let type_env = self.build_pou_type_env(&params, &[], &empty_inherited, &locals);
-        coerce_mixed_numeric_stmts(&mut body, &type_env, self.ctx.c_int_asl_type());
+        coerce_mixed_numeric_stmts(&mut body, &type_env, MPY_INT);
 
         let (pou_name, pou_kind) = if name == "setup" && params.is_empty() {
             (
@@ -3056,14 +3133,14 @@ impl<'a> MpyParser<'a> {
                 annotated.insert(pname.clone());
                 self.parse_type_annotation()
             } else {
-                TypeRef::scalar(self.ctx.c_int_asl_type())
+                TypeRef::scalar(MPY_INT)
             };
             let mut default_value: Option<String> = None;
             if self.eat(&TokenKind::Assign) {
                 let def_expr = self.parse_expr();
                 if let Some(lit) = extract_const_default_literal(&def_expr) {
                     if !annotated.contains(&pname) {
-                        ty = type_from_literal(&lit, self.ctx.c_int_asl_type());
+                        ty = type_from_literal(&lit, MPY_INT);
                         annotated.insert(pname.clone());
                     }
                     default_value = ParamDecl::format_default_literal(&lit);
@@ -3130,7 +3207,7 @@ impl<'a> MpyParser<'a> {
                     p.ty = fty.clone();
                 } else if let Some(&alen) = hints.array_params.get(&p.name) {
                     p.ty = TypeRef::Array {
-                        elem: Box::new(TypeRef::scalar(self.ctx.c_int_asl_type())),
+                        elem: Box::new(TypeRef::scalar(MPY_INT)),
                         len: alen,
                     };
                 } else if hints.string_params.contains(&p.name) {
@@ -3157,9 +3234,7 @@ impl<'a> MpyParser<'a> {
         if !ictx.has_explicit_ret {
             let env =
                 self.build_pou_type_env(params, ictx.fb_locals, ictx.inherited_fields, ictx.locals);
-            if let Some(inferred) =
-                infer_return_type_from_stmts(ictx.body, &env, self.ctx.c_int_asl_type())
-            {
+            if let Some(inferred) = infer_return_type_from_stmts(ictx.body, &env, MPY_INT) {
                 *return_type = inferred;
             }
         }
@@ -3232,13 +3307,13 @@ impl<'a> MpyParser<'a> {
         env: &BTreeMap<String, TypeRef>,
     ) {
         let mut list_vars: BTreeMap<String, TypeRef> = BTreeMap::new();
-        collect_empty_list_vars(stmts, &mut list_vars, self.ctx.c_int_asl_type());
+        collect_empty_list_vars(stmts, &mut list_vars, MPY_INT);
         if list_vars.is_empty() {
             return;
         }
         // Infer element type (`REAL` if any appended expression is float/real, else `DINT`)
         for (vname, elem_ty) in &mut list_vars {
-            if list_has_real_append(stmts, vname, env, self.ctx.c_int_asl_type()) {
+            if list_has_real_append(stmts, vname, env, MPY_INT) {
                 *elem_ty = TypeRef::scalar(ScalarType::Real);
             }
         }
@@ -3911,7 +3986,16 @@ impl<'a> MpyParser<'a> {
             if matches!(self.peek().kind, TokenKind::LBracket)
                 && !self.is_list_comprehension_ahead()
             {
-                let (ty, initial, end_span) = self.parse_untyped_decl_initializer();
+                let values = self.parse_plain_list_elements();
+                let end_span = self.peek().span;
+                let elem = values.first().map_or_else(
+                    || TypeRef::scalar(MPY_INT),
+                    |value| self.infer_expr_type(value, &[]),
+                );
+                let ty = TypeRef::Array {
+                    elem: Box::new(elem),
+                    len: u32::try_from(values.len()).unwrap_or_default(),
+                };
                 let at_eol = matches!(
                     self.peek().kind,
                     TokenKind::Newline | TokenKind::Dedent | TokenKind::Eof
@@ -3926,16 +4010,40 @@ impl<'a> MpyParser<'a> {
                     self.attach_trailing_comment(line, CommentAnchor::Node { id: id.clone() });
                     self.data.push(DataDecl {
                         id,
-                        name: ident,
+                        name: ident.clone(),
                         scope: StorageScope::Var,
                         ty,
-                        initial,
+                        initial: None,
                         span: start_tok.span.merge(end_span),
                     });
+                    for (index, value) in values.into_iter().enumerate() {
+                        let span = start_tok.span.merge(value.span);
+                        let id = self.fresh_id();
+                        self.startup_stmts.push(Stmt::new(
+                            id,
+                            StmtKind::Assign {
+                                target: LValue::Index {
+                                    base: Box::new(LValue::Var {
+                                        name: ident.clone(),
+                                        span: start_tok.span,
+                                    }),
+                                    index: Box::new(Expr::new(
+                                        ExprKind::Literal(Literal::Int(index as i128)),
+                                        span,
+                                    )),
+                                    span,
+                                },
+                                value,
+                            },
+                            span,
+                        ));
+                    }
                     return;
                 }
             } else {
-                let expr = self.parse_expr();
+                let mut expr = self.parse_expr();
+                let env = self.build_pou_type_env(&[], &[], &BTreeMap::new(), &[]);
+                coerce_mixed_numeric_expr(&mut expr, &env, MPY_INT);
                 let at_eol = matches!(
                     self.peek().kind,
                     TokenKind::Newline | TokenKind::Dedent | TokenKind::Eof
@@ -4463,7 +4571,7 @@ impl<'a> MpyParser<'a> {
     ///    `ANALOG_TO_CODE(_, codec_id)` (e.g. `pot.read_u16()`) to `CODE<codec_id>` so
     ///    `dendri-validate` enforces `ADR-005` strict typing cleanly.
     fn reconcile_loop_vars_and_code_types(&mut self) {
-        let int_ty = TypeRef::scalar(self.ctx.c_int_asl_type());
+        let int_ty = TypeRef::scalar(MPY_INT);
 
         // 1. Collect global variables assigned from `ANALOG_TO_CODE(_, codec_id)`, `MILLIS`/`MICROS`/`TIME_DIFF`, & mutated globals
         let mut assigned_code_globals: BTreeMap<String, String> = BTreeMap::new();
@@ -4664,9 +4772,54 @@ impl<'a> MpyParser<'a> {
         if self.try_parse_tuple_assign_stmts(out) {
             return;
         }
-        if let Some(stmt) = self.parse_stmt() {
+        if let Some(mut stmt) = self.parse_stmt() {
+            let config = self.lower_local_pin_assignment(&mut stmt);
             out.push(stmt);
+            out.extend(config);
         }
+    }
+
+    fn lower_local_pin_assignment(&mut self, stmt: &mut Stmt) -> Option<Stmt> {
+        let StmtKind::Assign {
+            target: LValue::Var { name, span },
+            value,
+        } = &mut stmt.kind
+        else {
+            return None;
+        };
+        let ExprKind::Call { callee, args } = &value.kind else {
+            return None;
+        };
+        if callee != "Pin"
+            || self.current_global_decls.contains(name)
+            || args.len() > 3
+            || args.iter().any(|arg| {
+                arg.name
+                    .as_deref()
+                    .is_some_and(|name| !matches!(name, "mode" | "pull"))
+            })
+        {
+            return None;
+        }
+        let (pin, config) = extract_pin_ctor_args(args)?;
+        if args.len() > 1 && config.is_none() {
+            return None;
+        }
+        self.local_hw_handles
+            .insert(name.clone(), MpyHandleKind::Pin);
+        *value = pin;
+        let (mode, pull) = config?;
+        self.imports.insert("std.mpy.*".to_owned());
+        Some(Stmt::new(
+            self.fresh_id(),
+            pin_config(
+                Expr::new(ExprKind::Ident(name.clone()), *span),
+                mode,
+                pull,
+                stmt.span,
+            ),
+            stmt.span,
+        ))
     }
 
     fn try_parse_deterministic_try_stmts(&mut self, out: &mut Vec<Stmt>) -> bool {
@@ -5384,13 +5537,12 @@ impl<'a> MpyParser<'a> {
             Some(BinaryOp::Sub)
         } else if matches!(self.peek().kind, TokenKind::StarAssign) {
             Some(BinaryOp::Mul)
-        } else if matches!(
-            self.peek().kind,
-            TokenKind::SlashAssign | TokenKind::FloorDivAssign
-        ) {
+        } else if matches!(self.peek().kind, TokenKind::SlashAssign) {
             Some(BinaryOp::Div)
+        } else if matches!(self.peek().kind, TokenKind::FloorDivAssign) {
+            Some(BinaryOp::FloorDiv)
         } else if matches!(self.peek().kind, TokenKind::PercentAssign) {
-            Some(BinaryOp::Mod)
+            Some(BinaryOp::FloorMod)
         } else if matches!(self.peek().kind, TokenKind::AmpAssign) {
             Some(BinaryOp::BitAnd)
         } else if matches!(self.peek().kind, TokenKind::PipeAssign) {
@@ -5434,11 +5586,16 @@ impl<'a> MpyParser<'a> {
                     sp,
                 );
             };
+            let (left, right) = if op == BinaryOp::Div {
+                (promote_expr_to_real(lhs), promote_expr_to_real(rhs))
+            } else {
+                (lhs, rhs)
+            };
             let value = Expr::new(
                 ExprKind::Binary {
                     op,
-                    left: Box::new(lhs),
-                    right: Box::new(rhs),
+                    left: Box::new(left),
+                    right: Box::new(right),
                 },
                 sp,
             );
@@ -5701,6 +5858,26 @@ impl<'a> MpyParser<'a> {
                     );
                 }
                 let pwm_codec = default_mpy_pwm_u16_codec_id(self.ctx);
+                if pwm_codec != "mpy_pwm_u16" {
+                    // The declared hardware codec describes the output pin. The argument
+                    // to duty_u16 still belongs to the source API's normalized range.
+                    return Some(Stmt::new(
+                        id,
+                        StmtKind::Call {
+                            callee: "PWM_WRITE_U16".to_owned(),
+                            args: vec![
+                                pin_arg,
+                                CallArg {
+                                    name: None,
+                                    span: v.span,
+                                    value: v,
+                                },
+                            ],
+                        },
+                        span,
+                    ));
+                }
+
                 let code_to_analog = Expr::new(
                     ExprKind::Call {
                         callee: "CODE_TO_ANALOG".to_owned(),
@@ -5828,7 +6005,7 @@ impl<'a> MpyParser<'a> {
         }
 
         let mut lhs = self.parse_prefix(depth);
-        let mut last_was_cmp = false;
+        let mut comparison_end: Option<Expr> = None;
 
         loop {
             // Postfix: `.field`, `.method(...)`, `[index]`, `(args...)`
@@ -5878,7 +6055,7 @@ impl<'a> MpyParser<'a> {
                         );
                     }
                 }
-                last_was_cmp = false;
+                comparison_end = None;
                 continue;
             }
             if matches!(self.peek().kind, TokenKind::LBracket) {
@@ -5893,7 +6070,7 @@ impl<'a> MpyParser<'a> {
                     },
                     sp,
                 );
-                last_was_cmp = false;
+                comparison_end = None;
                 continue;
             }
             if matches!(self.peek().kind, TokenKind::LParen) {
@@ -5922,7 +6099,7 @@ impl<'a> MpyParser<'a> {
                             },
                             sp,
                         );
-                        last_was_cmp = false;
+                        comparison_end = None;
                         continue;
                     }
                     self.pos = saved;
@@ -5932,7 +6109,7 @@ impl<'a> MpyParser<'a> {
                 let end_sp = self.expect(&TokenKind::RParen, "`)`");
                 let sp = lhs.span.merge(end_sp);
                 lhs = self.lower_call_expr(lhs, args, sp);
-                last_was_cmp = false;
+                comparison_end = None;
                 continue;
             }
 
@@ -5942,35 +6119,205 @@ impl<'a> MpyParser<'a> {
             if l_bp < min_bp {
                 break;
             }
-            if is_cmp && last_was_cmp {
-                let sp = self.peek().span;
-                self.push_err(
-                    ErrorCode::ErrTomlSyntax,
-                    sp,
-                    "chained comparisons (e.g. `a < b < c`) are not allowed; use explicit `and`",
-                );
-            }
             let op_tok = self.bump();
             let rhs = self.parse_expr_bp(r_bp, depth.saturating_add(1));
             let sp = lhs.span.merge(rhs.span);
-            let (left_e, right_e) = if matches!(op_tok.kind, TokenKind::Slash) {
-                // Python 3 `/` is ALWAYS true floating-point division (unlike `//` floor division).
-                (promote_expr_to_real(lhs), promote_expr_to_real(rhs))
+            let previous_end = comparison_end.take();
+            comparison_end = is_cmp.then(|| rhs.clone());
+            if is_cmp && let Some(middle) = previous_end {
+                if !matches!(middle.kind, ExprKind::Ident(_) | ExprKind::Literal(_)) {
+                    self.push_err(
+                        ErrorCode::ErrUnsupportedCapability,
+                        middle.span,
+                        "MicroPython chained comparison requires a single evaluation of this operand",
+                    );
+                }
+                let cmp_span = middle.span.merge(rhs.span);
+                let next_cmp = binary_expr(op, middle, rhs, cmp_span);
+                lhs = binary_expr(BinaryOp::And, lhs, next_cmp, sp);
+            } else if matches!(op_tok.kind, TokenKind::Slash) {
+                lhs = binary_expr(op, promote_expr_to_real(lhs), promote_expr_to_real(rhs), sp);
             } else {
-                (lhs, rhs)
-            };
-            lhs = Expr::new(
-                ExprKind::Binary {
-                    op,
-                    left: Box::new(left_e),
-                    right: Box::new(right_e),
-                },
-                sp,
-            );
-            last_was_cmp = is_cmp;
+                lhs = binary_expr(op, lhs, rhs, sp);
+            }
         }
 
         lhs
+    }
+
+    fn parse_text_literals(&mut self, depth: usize) -> Expr {
+        let start = self.peek().span;
+        let mut parts = Vec::new();
+        loop {
+            let token = self.peek().clone();
+            if let TokenKind::StrLit(value) = token.kind {
+                let _ = self.bump();
+                parts.push(string_expr(value, token.span));
+            } else if let TokenKind::FormattedStr { template, fields } = token.kind {
+                let _ = self.bump();
+                let mut args = Vec::new();
+                for field in fields {
+                    let value = self.parse_format_field(field, depth.saturating_add(1));
+                    args.push(CallArg {
+                        name: None,
+                        span: field,
+                        value,
+                    });
+                }
+                let formatted = lower_python_str_format(&template, &args, token.span);
+                if let Some(value) = formatted {
+                    parts.push(value);
+                } else {
+                    self.push_err(
+                        ErrorCode::ErrUnsupportedCapability,
+                        token.span,
+                        "MicroPython f-string requires a default or right-aligned decimal format",
+                    );
+                    return string_expr(String::new(), token.span);
+                }
+            } else {
+                break;
+            }
+        }
+        if matches!(self.peek().kind, TokenKind::TemplateStr { .. }) {
+            self.push_err(
+                ErrorCode::ErrTomlSyntax,
+                self.peek().span,
+                "cannot concatenate ordinary and template string literals",
+            );
+        }
+        let span = parts.last().map_or(start, |part| start.merge(part.span));
+        join_string_parts(parts, span)
+    }
+
+    fn parse_format_field(&mut self, span: Span, depth: usize) -> Expr {
+        let raw = span.slice(self.src).unwrap_or_default();
+        let expression = raw.trim_start();
+        let start = span
+            .start
+            .saturating_add(u32::try_from(raw.len() - expression.len()).unwrap_or(u32::MAX));
+        let mut lexed = match lex_micropython(expression.trim_end()) {
+            Ok(lexed) => lexed,
+            Err(mut diagnostics) => {
+                for diagnostic in &mut diagnostics {
+                    diagnostic.span = diagnostic.span.map(|span| span.shift(start));
+                    diagnostic.board_id = Some(self.ctx.board_id.clone());
+                }
+                self.diagnostics.extend(diagnostics);
+                return string_expr(String::new(), span);
+            }
+        };
+        for token in &mut lexed.tokens {
+            token.span = token.span.shift(start);
+            match &mut token.kind {
+                TokenKind::FormattedStr { fields, .. } => {
+                    for field in fields {
+                        *field = field.shift(start);
+                    }
+                }
+                TokenKind::TemplateStr { fields, .. } => {
+                    for field in fields {
+                        field.expression = field.expression.shift(start);
+                        for part in &mut field.format_spec {
+                            if let TemplateFormatPart::Field(span) = part {
+                                *span = span.shift(start);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let saved_tokens = std::mem::replace(&mut self.tokens, lexed.tokens);
+        let saved_pos = std::mem::replace(&mut self.pos, 0);
+        let value = self.parse_expr_with_depth(depth);
+        self.skip_newlines();
+        if !self.is_eof() {
+            self.push_err(
+                ErrorCode::ErrTomlSyntax,
+                self.peek().span,
+                "unexpected token in MicroPython interpolated string field",
+            );
+        }
+        self.tokens = saved_tokens;
+        self.pos = saved_pos;
+        value
+    }
+
+    fn parse_template_literals(&mut self, depth: usize) -> Expr {
+        let mut args: Vec<CallArg> = Vec::new();
+        let mut span = self.peek().span;
+        while let TokenKind::TemplateStr { strings, fields } = self.peek().kind.clone() {
+            let token_span = self.bump().span;
+            span = span.merge(token_span);
+            let mut strings = strings.into_iter();
+            if let Some(first) = strings.next() {
+                if let Some(last) = args.last_mut()
+                    && let ExprKind::Literal(Literal::String(text)) = &mut last.value.kind
+                {
+                    text.push_str(&first);
+                } else {
+                    args.push(positional_arg(string_expr(first, token_span)));
+                }
+            }
+            for (field, text) in fields.into_iter().zip(strings) {
+                let source = field
+                    .expression
+                    .slice(self.src)
+                    .unwrap_or_default()
+                    .trim_end()
+                    .to_owned();
+                let value = if source.trim_start() == "None" {
+                    call_expr("TEMPLATE_NONE", [], field.expression)
+                } else {
+                    self.parse_format_field(field.expression, depth.saturating_add(1))
+                };
+                let mut spec = Vec::new();
+                for part in field.format_spec {
+                    spec.push(match part {
+                        TemplateFormatPart::Text(text) => string_expr(text, token_span),
+                        TemplateFormatPart::Field(span) => {
+                            let value = self.parse_format_field(span, depth.saturating_add(1));
+                            format_default(&positional_arg(value), span)
+                        }
+                    });
+                }
+                let interpolation = Expr::new(
+                    ExprKind::Call {
+                        callee: "TEMPLATE_INTERPOLATION".to_owned(),
+                        args: vec![
+                            positional_arg(value),
+                            positional_arg(string_expr(source, field.expression)),
+                            positional_arg(string_expr(
+                                field.conversion.map_or_else(String::new, |c| c.to_string()),
+                                token_span,
+                            )),
+                            positional_arg(join_string_parts(spec, token_span)),
+                        ],
+                    },
+                    token_span,
+                );
+                args.push(positional_arg(interpolation));
+                args.push(positional_arg(string_expr(text, token_span)));
+            }
+        }
+        if matches!(
+            self.peek().kind,
+            TokenKind::StrLit(_) | TokenKind::FormattedStr { .. }
+        ) {
+            self.push_err(
+                ErrorCode::ErrTomlSyntax,
+                self.peek().span,
+                "cannot concatenate template and ordinary string literals",
+            );
+        }
+        Expr::new(
+            ExprKind::Call {
+                callee: "TEMPLATE".to_owned(),
+                args,
+            },
+            span,
+        )
     }
 
     fn parse_prefix(&mut self, depth: usize) -> Expr {
@@ -5981,9 +6328,13 @@ impl<'a> MpyParser<'a> {
         } else if let TokenKind::FloatLit(v) = tok.kind {
             let _ = self.bump();
             Expr::new(ExprKind::Literal(Literal::Float(v)), tok.span)
-        } else if let TokenKind::StrLit(s) = tok.kind {
-            let _ = self.bump();
-            Expr::new(ExprKind::Literal(Literal::String(s)), tok.span)
+        } else if matches!(tok.kind, TokenKind::TemplateStr { .. }) {
+            self.parse_template_literals(depth)
+        } else if matches!(
+            tok.kind,
+            TokenKind::StrLit(_) | TokenKind::FormattedStr { .. }
+        ) {
+            self.parse_text_literals(depth)
         } else if matches!(tok.kind, TokenKind::KwTrue) {
             let _ = self.bump();
             Expr::new(ExprKind::Literal(Literal::Bool(true)), tok.span)
@@ -6178,7 +6529,7 @@ impl<'a> MpyParser<'a> {
         args
     }
 
-    fn lower_call_expr(&mut self, callee_expr: Expr, args: Vec<CallArg>, span: Span) -> Expr {
+    fn lower_call_expr(&mut self, callee_expr: Expr, mut args: Vec<CallArg>, span: Span) -> Expr {
         let ExprKind::Ident(callee) = callee_expr.kind else {
             return Expr::new(
                 ExprKind::Call {
@@ -6188,6 +6539,86 @@ impl<'a> MpyParser<'a> {
                 span,
             );
         };
+        if self.module_aliases.contains_key("string.templatelib") {
+            match callee.as_str() {
+                "Template" => {
+                    if args.is_empty() {
+                        args.push(positional_arg(string_expr(String::new(), span)));
+                    }
+                    return Expr::new(
+                        ExprKind::Call {
+                            callee: "TEMPLATE".to_owned(),
+                            args,
+                        },
+                        span,
+                    );
+                }
+                "Interpolation" if args.len() == 4 => {
+                    if let Some(value) = args.first_mut()
+                        && value.value.span.slice(self.src) == Some("None")
+                    {
+                        value.value = call_expr("TEMPLATE_NONE", [], value.value.span);
+                    }
+                    if let Some(conversion) = args.get_mut(2)
+                        && conversion.value.span.slice(self.src) == Some("None")
+                    {
+                        conversion.value = string_expr(String::new(), conversion.value.span);
+                    }
+                    return Expr::new(
+                        ExprKind::Call {
+                            callee: "TEMPLATE_INTERPOLATION".to_owned(),
+                            args,
+                        },
+                        span,
+                    );
+                }
+                _ => {}
+            }
+        }
+        if self.arithmetic_helpers.contains(&callee)
+            && let [left, right] = args.as_slice()
+            && left.name.is_none()
+            && right.name.is_none()
+        {
+            if callee == crate::arithmetic::TIME_DIFF {
+                self.imports.insert("std.mpy.*".to_owned());
+                let operands = [left.value.clone(), right.value.clone()].map(|value| {
+                    if matches!(&value.kind, ExprKind::Call { callee, .. } if callee == "TO_DINT") {
+                        wrap_to_udint(value)
+                    } else {
+                        value
+                    }
+                });
+                return call_expr("TIME_DIFF", operands, span);
+            }
+            let op = if callee == crate::arithmetic::TRUNC_DIV {
+                BinaryOp::Div
+            } else {
+                BinaryOp::Mod
+            };
+            return Expr::new(
+                ExprKind::Binary {
+                    op,
+                    left: Box::new(left.value.clone()),
+                    right: Box::new(right.value.clone()),
+                },
+                span,
+            );
+        }
+        if let Some(pou) = self.pous.iter().find(|pou| pou.name == callee) {
+            for (index, arg) in args.iter_mut().enumerate() {
+                let param = if let Some(name) = &arg.name {
+                    pou.params.iter().find(|param| param.name == *name)
+                } else {
+                    pou.params.get(index)
+                };
+                if param.is_some_and(|param| param.ty == TypeRef::scalar(ScalarType::Bool))
+                    && let ExprKind::Literal(Literal::Int(value)) = arg.value.kind
+                {
+                    arg.value.kind = ExprKind::Literal(Literal::Bool(value != 0));
+                }
+            }
+        }
         match callee.as_str() {
             "const" if args.len() == 1 => {
                 if let Some(first) = args.into_iter().next() {
@@ -6257,15 +6688,9 @@ impl<'a> MpyParser<'a> {
                     span,
                 )
             }
-            "ticks_diff" if args.len() == 2 => {
+            "ticks_diff" | "ticks_add" if args.len() == 2 => {
                 self.imports.insert("std.mpy.*".to_owned());
-                Expr::new(
-                    ExprKind::Call {
-                        callee: "TIME_DIFF".to_owned(),
-                        args,
-                    },
-                    span,
-                )
+                lower_tick_operation(&callee, args, span)
             }
             "abs" => Expr::new(
                 ExprKind::Call {
@@ -6513,12 +6938,14 @@ impl<'a> MpyParser<'a> {
                     span,
                 );
             }
+            if matches!(method.as_str(), "ticks_diff" | "ticks_add") && args.len() == 2 {
+                return lower_tick_operation(&method, args, span);
+            }
             let mapped = match method.as_str() {
                 "sleep_ms" => Some("WAIT_TIME"),
                 "sleep_us" => Some("WAIT_TIME_US"),
                 "ticks_ms" => Some("MILLIS"),
                 "ticks_us" => Some("MICROS"),
-                "ticks_diff" => Some("TIME_DIFF"),
                 _ => None,
             };
             if let Some(callee) = mapped {
@@ -6590,6 +7017,10 @@ impl<'a> MpyParser<'a> {
                 }
                 (HardwareKind::AnalogIn, "read_u16") if args.is_empty() => {
                     let codec_id = default_mpy_adc_u16_codec_id(self.ctx);
+                    if codec_id != "mpy_adc_u16" {
+                        return call_expr("ADC_READ_U16", [receiver], span);
+                    }
+
                     return Expr::new(
                         ExprKind::Call {
                             callee: "ANALOG_TO_CODE".to_owned(),
@@ -6645,6 +7076,27 @@ impl<'a> MpyParser<'a> {
         // `self._adc.read_u16()`, `self._pin.irq(...)`, `self.i2c.writeto(addr, bytearray([b]))`).
         if let Some((handle_kind, pin_or_bus_expr)) = self.resolve_dynamic_hw_receiver(&receiver) {
             match (handle_kind, method.as_str()) {
+                (MpyHandleKind::Pin, "init")
+                    if (1..=2).contains(&args.len())
+                        && args.iter().all(|arg| arg.name.is_none())
+                        && let Some(mode) = args
+                            .first()
+                            .and_then(|arg| parse_mpy_pin_mode_expr(&arg.value))
+                        && let Some(pull) = args
+                            .get(1)
+                            .map_or(Some(0), |arg| parse_mpy_pin_pull_expr(&arg.value)) =>
+                {
+                    self.imports.insert("std.mpy.*".to_owned());
+                    return call_expr(
+                        "PIN_CONFIG",
+                        [
+                            pin_or_bus_expr,
+                            Expr::new(ExprKind::Literal(Literal::Int(mode)), span),
+                            Expr::new(ExprKind::Literal(Literal::Int(pull)), span),
+                        ],
+                        span,
+                    );
+                }
                 (MpyHandleKind::Pin, "value") if args.is_empty() => {
                     self.imports.insert("std.mpy.*".to_owned());
                     return Expr::new(
@@ -6941,10 +7393,15 @@ impl<'a> MpyParser<'a> {
         if self.eat(&TokenKind::KwNone) {
             return TypeRef::Void;
         }
+        // A string annotation preserves the ASL width without requiring a Python type alias.
+        if matches!(&self.peek().kind, TokenKind::StrLit(name) if name == "int16") {
+            let _ = self.bump();
+            return TypeRef::scalar(ScalarType::Int);
+        }
         let (name, span) = self.expect_ident("type annotation");
         match name.as_str() {
             "bool" => TypeRef::scalar(ScalarType::Bool),
-            "int" => TypeRef::scalar(self.ctx.c_int_asl_type()),
+            "int" => TypeRef::scalar(MPY_INT),
             "int8" => TypeRef::scalar(ScalarType::Sint),
             "int16" => TypeRef::scalar(ScalarType::Int),
             "int32" => TypeRef::scalar(ScalarType::Dint),
@@ -6956,6 +7413,9 @@ impl<'a> MpyParser<'a> {
             "float" => TypeRef::scalar(ScalarType::Real),
             "float64" => TypeRef::scalar(ScalarType::Lreal),
             "str" => TypeRef::scalar(ScalarType::String { max_len: 128 }),
+            "Template" if self.module_aliases.contains_key("string.templatelib") => {
+                TypeRef::scalar(ScalarType::Template)
+            }
             "list" => {
                 if self.eat(&TokenKind::LBracket) {
                     let elem = self.parse_type_annotation();
@@ -6976,14 +7436,14 @@ impl<'a> MpyParser<'a> {
                     }
                 } else {
                     TypeRef::Array {
-                        elem: Box::new(TypeRef::scalar(self.ctx.c_int_asl_type())),
+                        elem: Box::new(TypeRef::scalar(MPY_INT)),
                         len: 0,
                     }
                 }
             }
             "" => {
                 let _ = span;
-                TypeRef::scalar(self.ctx.c_int_asl_type())
+                TypeRef::scalar(MPY_INT)
             }
             other => {
                 if self.fb_names.contains(other) {
@@ -7029,34 +7489,6 @@ impl<'a> MpyParser<'a> {
         (declared_ty, Some(expr))
     }
 
-    fn parse_untyped_decl_initializer(&mut self) -> (TypeRef, Option<Expr>, Span) {
-        if matches!(self.peek().kind, TokenKind::LBracket) && !self.is_list_comprehension_ahead() {
-            let start = self.peek().span;
-            let elems = self.parse_plain_list_elements();
-            let end = self.peek().span;
-            let elem_ty = elems.first().map_or_else(
-                || TypeRef::scalar(self.ctx.c_int_asl_type()),
-                |e| self.infer_expr_type(e, &[]),
-            );
-            return (
-                TypeRef::Array {
-                    elem: Box::new(elem_ty),
-                    len: u32::try_from(elems.len()).unwrap_or(0),
-                },
-                None,
-                start.merge(end),
-            );
-        }
-        let expr = self.parse_expr();
-        let sp = expr.span;
-        let ty = self.infer_expr_type(&expr, &[]);
-        if self.is_zero_arg_type_ctor(&expr) {
-            (ty, None, sp)
-        } else {
-            (ty, Some(expr), sp)
-        }
-    }
-
     fn is_zero_arg_type_ctor(&self, expr: &Expr) -> bool {
         matches!(
             &expr.kind,
@@ -7076,7 +7508,20 @@ impl<'a> MpyParser<'a> {
             ExprKind::Binary { left, right, .. } => {
                 self.expr_is_pure_asl_init(left) && self.expr_is_pure_asl_init(right)
             }
-            ExprKind::Call { .. } => self.is_zero_arg_type_ctor(expr),
+            ExprKind::Call { callee, args } => {
+                self.is_zero_arg_type_ctor(expr)
+                    || (matches!(
+                        callee.as_str(),
+                        "STR_CONCAT"
+                            | "INT_TO_STR_PAD"
+                            | "SEL"
+                            | "TEMPLATE"
+                            | "TEMPLATE_INTERPOLATION"
+                            | "TEMPLATE_NONE"
+                    ) && args
+                        .iter()
+                        .all(|arg| self.expr_is_pure_asl_init(&arg.value)))
+            }
             ExprKind::Index { .. }
             | ExprKind::Field { .. }
             | ExprKind::MethodCall { .. }
@@ -7153,7 +7598,7 @@ impl<'a> MpyParser<'a> {
     fn infer_expr_type(&self, expr: &Expr, locals: &[DataDecl]) -> TypeRef {
         match &expr.kind {
             ExprKind::Literal(Literal::Bool(_)) => TypeRef::scalar(ScalarType::Bool),
-            ExprKind::Literal(Literal::Int(_)) => TypeRef::scalar(self.ctx.c_int_asl_type()),
+            ExprKind::Literal(Literal::Int(_)) => TypeRef::scalar(MPY_INT),
             ExprKind::Literal(Literal::Float(_)) => TypeRef::scalar(ScalarType::Real),
             ExprKind::Literal(Literal::String(_)) => {
                 TypeRef::scalar(ScalarType::String { max_len: 128 })
@@ -7184,7 +7629,7 @@ impl<'a> MpyParser<'a> {
                 if let Some(d) = self.data.iter().find(|d| d.name == *name) {
                     return d.ty.clone();
                 }
-                TypeRef::scalar(self.ctx.c_int_asl_type())
+                TypeRef::scalar(MPY_INT)
             }
             ExprKind::Field { base, field } => {
                 let base_ty = self.infer_expr_type(base, locals);
@@ -7203,7 +7648,7 @@ impl<'a> MpyParser<'a> {
                 {
                     return fty;
                 }
-                TypeRef::scalar(self.ctx.c_int_asl_type())
+                TypeRef::scalar(MPY_INT)
             }
             ExprKind::Unary {
                 op: UnaryOp::Not, ..
@@ -7224,6 +7669,8 @@ impl<'a> MpyParser<'a> {
                 | BinaryOp::Mul
                 | BinaryOp::Div
                 | BinaryOp::Mod
+                | BinaryOp::FloorDiv
+                | BinaryOp::FloorMod
                 | BinaryOp::BitAnd
                 | BinaryOp::BitOr
                 | BinaryOp::BitXor
@@ -7243,6 +7690,15 @@ impl<'a> MpyParser<'a> {
                 }
             },
             ExprKind::Call { callee, args } => {
+                if callee == "TEMPLATE" {
+                    return TypeRef::scalar(ScalarType::Template);
+                }
+                if matches!(
+                    callee.as_str(),
+                    "STR_CONCAT" | "INT_TO_STR_PAD" | DEFAULT_TEXT_FORMAT
+                ) {
+                    return TypeRef::scalar(ScalarType::String { max_len: 128 });
+                }
                 if matches!(
                     callee.as_str(),
                     "MILLIS" | "MICROS" | "TIME_DIFF" | "TO_UDINT"
@@ -7278,7 +7734,7 @@ impl<'a> MpyParser<'a> {
                         name: callee.clone(),
                     };
                 }
-                TypeRef::scalar(self.ctx.c_int_asl_type())
+                TypeRef::scalar(MPY_INT)
             }
             ExprKind::MethodCall {
                 receiver, method, ..
@@ -7299,11 +7755,11 @@ impl<'a> MpyParser<'a> {
                 {
                     return ret;
                 }
-                TypeRef::scalar(self.ctx.c_int_asl_type())
+                TypeRef::scalar(MPY_INT)
             }
             ExprKind::Literal(Literal::TimeUs(_))
             | ExprKind::Index { .. }
-            | ExprKind::Foreign { .. } => TypeRef::scalar(self.ctx.c_int_asl_type()),
+            | ExprKind::Foreign { .. } => TypeRef::scalar(MPY_INT),
         }
     }
 
@@ -7433,7 +7889,7 @@ impl<'a> MpyParser<'a> {
             if !known.insert(vname.clone()) {
                 continue;
             }
-            let ty = infer_expr_type_with_env(&rhs, &env, self.ctx.c_int_asl_type());
+            let ty = infer_expr_type_with_env(&rhs, &env, MPY_INT);
             let initial = default_literal_expr_for_type(&ty, vspan);
             env.insert(vname.clone(), ty.clone());
             let id = self.fresh_id();
@@ -7575,10 +8031,12 @@ const fn infix_binding_power(kind: &TokenKind) -> Option<(u8, u8, BinaryOp, bool
         Some((70, 71, BinaryOp::Sub, false))
     } else if matches!(kind, TokenKind::Star) {
         Some((80, 81, BinaryOp::Mul, false))
-    } else if matches!(kind, TokenKind::Slash | TokenKind::FloorDiv) {
+    } else if matches!(kind, TokenKind::Slash) {
         Some((80, 81, BinaryOp::Div, false))
+    } else if matches!(kind, TokenKind::FloorDiv) {
+        Some((80, 81, BinaryOp::FloorDiv, false))
     } else if matches!(kind, TokenKind::Percent) {
-        Some((80, 81, BinaryOp::Mod, false))
+        Some((80, 81, BinaryOp::FloorMod, false))
     } else {
         None
     }
@@ -7647,6 +8105,8 @@ fn eval_const_int(expr: &Expr) -> Option<i128> {
                 BinaryOp::Mul => l.checked_mul(r),
                 BinaryOp::Div => l.checked_div(r),
                 BinaryOp::Mod => l.checked_rem(r),
+                BinaryOp::FloorDiv => dendri_ast::numeric::floor_div_rem(l, r).map(|(q, _)| q),
+                BinaryOp::FloorMod => dendri_ast::numeric::floor_div_rem(l, r).map(|(_, r)| r),
                 BinaryOp::BitAnd => Some(l & r),
                 BinaryOp::BitOr => Some(l | r),
                 BinaryOp::BitXor => Some(l ^ r),
@@ -7724,6 +8184,9 @@ fn type_from_literal(lit: &Literal, default_int: ScalarType) -> TypeRef {
 
 fn default_literal_expr_for_type(ty: &TypeRef, span: Span) -> Option<Expr> {
     match ty {
+        TypeRef::Scalar {
+            ty: ScalarType::Template,
+        } => None,
         TypeRef::Scalar {
             ty: ScalarType::Bool,
         } => Some(Expr::new(ExprKind::Literal(Literal::Bool(false)), span)),
@@ -8552,6 +9015,8 @@ fn infer_expr_type_with_env(
             | BinaryOp::Mul
             | BinaryOp::Div
             | BinaryOp::Mod
+            | BinaryOp::FloorDiv
+            | BinaryOp::FloorMod
             | BinaryOp::BitAnd
             | BinaryOp::BitOr
             | BinaryOp::BitXor
@@ -8587,6 +9052,9 @@ fn infer_expr_type_with_env(
             }
         },
         ExprKind::Call { callee, args } => {
+            if callee == "TEMPLATE" {
+                return TypeRef::scalar(ScalarType::Template);
+            }
             if matches!(
                 callee.as_str(),
                 "MILLIS" | "MICROS" | "TIME_DIFF" | "TO_UDINT"
@@ -8601,7 +9069,7 @@ fn infer_expr_type_with_env(
             }
             if matches!(
                 callee.as_str(),
-                "STR_CHAR_AT" | "STR_CONCAT" | "INT_TO_STR_PAD"
+                "STR_CHAR_AT" | "STR_CONCAT" | "INT_TO_STR_PAD" | DEFAULT_TEXT_FORMAT
             ) {
                 return TypeRef::scalar(ScalarType::String { max_len: 128 });
             }
@@ -9287,6 +9755,38 @@ fn coerce_mixed_numeric_expr(
             for a in args.iter_mut() {
                 coerce_mixed_numeric_expr(&mut a.value, env, default_int.clone());
             }
+            if callee == DEFAULT_TEXT_FORMAT
+                && let Some(arg) = args.first()
+            {
+                let ty = infer_expr_type_with_env(&arg.value, env, default_int.clone());
+                if matches!(
+                    ty,
+                    TypeRef::Scalar {
+                        ty: ScalarType::String { .. }
+                    }
+                ) {
+                    *expr = arg.value.clone();
+                } else if ty == TypeRef::scalar(ScalarType::Bool) {
+                    let span = expr.span;
+                    *callee = "SEL".to_owned();
+                    for value in ["False", "True"] {
+                        args.push(CallArg {
+                            name: None,
+                            span,
+                            value: string_expr(value.to_owned(), span),
+                        });
+                    }
+                } else {
+                    *callee = "INT_TO_STR_PAD".to_owned();
+                    let span = expr.span;
+                    args.push(CallArg {
+                        name: None,
+                        span,
+                        value: Expr::new(ExprKind::Literal(Literal::Int(0)), span),
+                    });
+                }
+                return;
+            }
             if callee == "TO_REAL"
                 && args.len() == 1
                 && let Some(arg0) = args.first()
@@ -9385,6 +9885,8 @@ fn coerce_mixed_numeric_expr(
                     | BinaryOp::Mul
                     | BinaryOp::Div
                     | BinaryOp::Mod
+                    | BinaryOp::FloorDiv
+                    | BinaryOp::FloorMod
                     | BinaryOp::BitAnd
                     | BinaryOp::BitOr
                     | BinaryOp::BitXor
@@ -9726,34 +10228,27 @@ fn lower_python_str_format(template: &str, args: &[CallArg], span: Span) -> Opti
                 arg_idx_str.parse::<usize>().ok()?
             };
             let arg = args.get(arg_idx)?;
-            let width: i128 = if fmt_spec.is_empty() {
+            let width = if fmt_spec.is_empty() || fmt_spec == "d" {
                 0
             } else {
-                let stripped = fmt_spec
-                    .strip_prefix('>')
-                    .unwrap_or(fmt_spec)
-                    .strip_suffix('d')
-                    .unwrap_or_else(|| fmt_spec.strip_prefix('>').unwrap_or(fmt_spec));
-                if stripped.is_empty() {
-                    0
-                } else {
-                    stripped.parse::<i128>().ok()?
+                let digits = fmt_spec.strip_prefix('>').unwrap_or(fmt_spec);
+                let digits = digits.strip_suffix('d').unwrap_or(digits);
+                if digits.is_empty()
+                    || digits.starts_with('0')
+                    || !digits.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return None;
                 }
+                digits.parse::<u8>().ok().map(i128::from)?
             };
-            let formatted = if fmt_spec.is_empty()
-                && matches!(arg.value.kind, ExprKind::Literal(Literal::String(_)))
-            {
-                arg.value.clone()
+            let formatted = if fmt_spec.is_empty() {
+                format_default(arg, span)
             } else {
                 Expr::new(
                     ExprKind::Call {
                         callee: "INT_TO_STR_PAD".to_owned(),
                         args: vec![
-                            CallArg {
-                                name: None,
-                                span: arg.span,
-                                value: arg.value.clone(),
-                            },
+                            arg.clone(),
                             CallArg {
                                 name: None,
                                 span,
@@ -9780,6 +10275,118 @@ fn lower_python_str_format(template: &str, args: &[CallArg], span: Span) -> Opti
     if !lit_buf.is_empty() {
         parts.push(Expr::new(ExprKind::Literal(Literal::String(lit_buf)), span));
     }
+    Some(join_string_parts(parts, span))
+}
+
+const DEFAULT_TEXT_FORMAT: &str = "<micropython default format>";
+
+fn positional_arg(value: Expr) -> CallArg {
+    CallArg {
+        name: None,
+        span: value.span,
+        value,
+    }
+}
+
+fn call_expr(callee: &str, values: impl IntoIterator<Item = Expr>, span: Span) -> Expr {
+    Expr::new(
+        ExprKind::Call {
+            callee: callee.to_owned(),
+            args: values
+                .into_iter()
+                .map(|value| CallArg {
+                    name: None,
+                    span: value.span,
+                    value,
+                })
+                .collect(),
+        },
+        span,
+    )
+}
+
+// MicroPython's default 30-bit tick ring. Perform signed subtraction only
+// after masking the wrapping unsigned difference into the representable range.
+fn lower_tick_operation(operation: &str, args: Vec<CallArg>, span: Span) -> Expr {
+    const HALF_PERIOD: i128 = 1 << 29;
+    const MASK: i128 = (1 << 30) - 1;
+    let int = |value| Expr::new(ExprKind::Literal(Literal::Int(value)), span);
+    let convert = |kind, value| call_expr(kind, [value], span);
+    let mask_dint = |arg: CallArg| {
+        let value = convert("TO_DINT", arg.value);
+        binary_expr(BinaryOp::BitAnd, value, int(MASK), span)
+    };
+    if operation == "ticks_add" {
+        let mut values = args.into_iter().map(mask_dint);
+        if let (Some(tick), Some(delta)) = (values.next(), values.next()) {
+            let sum = binary_expr(BinaryOp::Add, tick, delta, span);
+            return binary_expr(BinaryOp::BitAnd, sum, int(MASK), span);
+        }
+    } else {
+        let wrapped = call_expr(
+            "TIME_DIFF",
+            args.into_iter().map(|arg| convert("TO_UDINT", arg.value)),
+            span,
+        );
+        let low = binary_expr(BinaryOp::BitAnd, wrapped, int(MASK), span);
+        let signed = binary_expr(
+            BinaryOp::BitXor,
+            convert("TO_DINT", low),
+            int(HALF_PERIOD),
+            span,
+        );
+        return binary_expr(BinaryOp::Sub, signed, int(HALF_PERIOD), span);
+    }
+    int(0)
+}
+
+fn pin_config(pin: Expr, mode: i128, pull: i128, span: Span) -> StmtKind {
+    StmtKind::Call {
+        callee: "PIN_CONFIG".to_owned(),
+        args: [
+            pin,
+            Expr::new(ExprKind::Literal(Literal::Int(mode)), span),
+            Expr::new(ExprKind::Literal(Literal::Int(pull)), span),
+        ]
+        .into_iter()
+        .map(|value| CallArg {
+            name: None,
+            span: value.span,
+            value,
+        })
+        .collect(),
+    }
+}
+
+fn binary_expr(op: BinaryOp, left: Expr, right: Expr, span: Span) -> Expr {
+    Expr::new(
+        ExprKind::Binary {
+            op,
+            left: Box::new(left),
+            right: Box::new(right),
+        },
+        span,
+    )
+}
+
+fn string_expr(text: String, span: Span) -> Expr {
+    Expr::new(ExprKind::Literal(Literal::String(text)), span)
+}
+
+fn format_default(arg: &CallArg, span: Span) -> Expr {
+    if matches!(arg.value.kind, ExprKind::Literal(Literal::String(_))) {
+        return arg.value.clone();
+    }
+    Expr::new(
+        ExprKind::Call {
+            callee: DEFAULT_TEXT_FORMAT.to_owned(),
+            args: vec![arg.clone()],
+        },
+        span,
+    )
+}
+
+fn join_string_parts(parts: Vec<Expr>, span: Span) -> Expr {
     let mut iter = parts.into_iter();
     let mut acc = iter
         .next()
@@ -9804,7 +10411,7 @@ fn lower_python_str_format(template: &str, args: &[CallArg], span: Span) -> Opti
             span,
         );
     }
-    Some(acc)
+    acc
 }
 
 fn collect_bare_var_assigns(stmts: &[Stmt], out: &mut Vec<(String, Span, Expr)>) {

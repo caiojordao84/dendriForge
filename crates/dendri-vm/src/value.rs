@@ -7,6 +7,15 @@ use dendri_ast::{ASL_ANALOG_FULL_SCALE, BinaryOp, FbKind, ScalarType, TypeRef, U
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// One captured interpolation, with formatting metadata left unevaluated.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TemplateInterpolation {
+    pub value: Value,
+    pub expression: String,
+    pub conversion: Option<char>,
+    pub format_spec: String,
+}
+
 /// Strictly-typed ASL v2 runtime value (zero silent cross-sign mismatches).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Value {
@@ -27,10 +36,20 @@ pub enum Value {
     Real(f32),
     Lreal(f64),
     TimeUs(i64),
-    String { text: String, max_len: u32 },
+    String {
+        text: String,
+        max_len: u32,
+    },
+    Template {
+        strings: Vec<String>,
+        interpolations: Vec<TemplateInterpolation>,
+    },
     Analog(i32),
     Duty(u32),
-    Code { value: i64, codec_id: String },
+    Code {
+        value: i64,
+        codec_id: String,
+    },
     Array(Vec<Value>),
     Struct(BTreeMap<String, Value>),
     Fb(FbState),
@@ -66,6 +85,10 @@ impl Value {
                 ScalarType::String { max_len } => Self::String {
                     text: String::new(),
                     max_len: *max_len,
+                },
+                ScalarType::Template => Self::Template {
+                    strings: vec![String::new()],
+                    interpolations: Vec::new(),
                 },
                 ScalarType::Analog => Self::Analog(0),
                 ScalarType::Duty => Self::Duty(0),
@@ -329,6 +352,23 @@ impl Value {
                 text: truncate_utf8_bytes(&text, usize::try_from(*max_len).unwrap_or(255)),
                 max_len: *max_len,
             },
+            (
+                TypeRef::Scalar {
+                    ty: ScalarType::Template,
+                },
+                value @ Self::Template { .. },
+            ) => value,
+            (
+                TypeRef::Scalar {
+                    ty: ScalarType::Template,
+                },
+                _,
+            )
+            | (_, Self::Template { .. }) => {
+                return Err(RuntimeError::TypeError(
+                    "TEMPLATE requires a template value".to_owned(),
+                ));
+            }
             (_, val) => val,
         };
         Ok((out, duty_clamped))
@@ -409,6 +449,7 @@ impl Value {
                     | ScalarType::Lreal
                     | ScalarType::Time
                     | ScalarType::String { .. }
+                    | ScalarType::Template
                     | ScalarType::Analog
                     | ScalarType::Duty
                     | ScalarType::Code { .. } => unreachable!(),
@@ -416,6 +457,7 @@ impl Value {
             }
             ScalarType::Time
             | ScalarType::String { .. }
+            | ScalarType::Template
             | ScalarType::Analog
             | ScalarType::Duty
             | ScalarType::Code { .. } => self
@@ -457,6 +499,7 @@ impl Value {
             | Self::Real(_)
             | Self::Lreal(_)
             | Self::String { .. }
+            | Self::Template { .. }
             | Self::Array(_)
             | Self::Struct(_)
             | Self::Fb(_) => Err(RuntimeError::TypeError("expected integer value".to_owned())),
@@ -513,6 +556,7 @@ impl Value {
             | Self::Lreal(_)
             | Self::TimeUs(_)
             | Self::String { .. }
+            | Self::Template { .. }
             | Self::Analog(_)
             | Self::Duty(_)
             | Self::Code { .. }
@@ -565,6 +609,7 @@ pub fn eval_unary(
             | Value::Dword(_)
             | Value::Lword(_)
             | Value::String { .. }
+            | Value::Template { .. }
             | Value::Duty(_)
             | Value::Code { .. }
             | Value::Array(_)
@@ -592,6 +637,7 @@ pub fn eval_unary(
             | Value::Lreal(_)
             | Value::TimeUs(_)
             | Value::String { .. }
+            | Value::Template { .. }
             | Value::Analog(_)
             | Value::Duty(_)
             | Value::Code { .. }
@@ -665,6 +711,24 @@ macro_rules! int_arith_op {
                         .ok_or(RuntimeError::IntegerOverflow),
                 }
             }
+            BinaryOp::FloorDiv | BinaryOp::FloorMod => {
+                if $b == 0 {
+                    return Err(RuntimeError::DivisionByZero);
+                }
+                let (quotient, remainder) =
+                    dendri_ast::numeric::floor_div_rem(i128::from($a), i128::from($b))
+                        .ok_or(RuntimeError::IntegerOverflow)?;
+                let result = if $op == BinaryOp::FloorDiv {
+                    quotient
+                } else {
+                    remainder
+                };
+                let wrapped = $variant(result as _);
+                if $policy == OverflowPolicy::Trap && wrapped.as_i128()? != result {
+                    return Err(RuntimeError::IntegerOverflow);
+                }
+                Ok(wrapped)
+            }
             BinaryOp::Shl => Ok($variant($a.wrapping_shl($b as u32))),
             BinaryOp::Shr => Ok($variant($a.wrapping_shr($b as u32))),
             BinaryOp::BitAnd => Ok($variant($a & $b)),
@@ -707,7 +771,9 @@ macro_rules! float_op {
             BinaryOp::Ge => Ok(Value::Bool($a >= $b)),
             BinaryOp::Eq => Ok(Value::Bool($a == $b)),
             BinaryOp::Ne => Ok(Value::Bool($a != $b)),
-            BinaryOp::Shl
+            BinaryOp::FloorDiv
+            | BinaryOp::FloorMod
+            | BinaryOp::Shl
             | BinaryOp::Shr
             | BinaryOp::BitAnd
             | BinaryOp::BitXor
@@ -729,6 +795,31 @@ pub fn eval_binary(
     overflow: OverflowPolicy,
 ) -> Result<Value, RuntimeError> {
     match (lhs, rhs) {
+        (
+            Value::Template {
+                mut strings,
+                mut interpolations,
+            },
+            Value::Template {
+                strings: next_strings,
+                interpolations: next_interpolations,
+            },
+        ) if op == BinaryOp::Add => {
+            let mut next = next_strings.into_iter();
+            if let Some(first) = next.next() {
+                if let Some(last) = strings.last_mut() {
+                    last.push_str(&first);
+                } else {
+                    strings.push(first);
+                }
+            }
+            strings.extend(next);
+            interpolations.extend(next_interpolations);
+            Ok(Value::Template {
+                strings,
+                interpolations,
+            })
+        }
         (Value::Bool(a), Value::Bool(b)) => match op {
             BinaryOp::And => Ok(Value::Bool(a && b)),
             BinaryOp::Xor => Ok(Value::Bool(a ^ b)),
@@ -738,6 +829,8 @@ pub fn eval_binary(
             BinaryOp::Mul
             | BinaryOp::Div
             | BinaryOp::Mod
+            | BinaryOp::FloorDiv
+            | BinaryOp::FloorMod
             | BinaryOp::Add
             | BinaryOp::Sub
             | BinaryOp::Shl
@@ -775,6 +868,8 @@ pub fn eval_binary(
             BinaryOp::Mul
             | BinaryOp::Div
             | BinaryOp::Mod
+            | BinaryOp::FloorDiv
+            | BinaryOp::FloorMod
             | BinaryOp::Add
             | BinaryOp::Sub
             | BinaryOp::Shl
@@ -798,6 +893,8 @@ pub fn eval_binary(
             BinaryOp::Mul
             | BinaryOp::Div
             | BinaryOp::Mod
+            | BinaryOp::FloorDiv
+            | BinaryOp::FloorMod
             | BinaryOp::Add
             | BinaryOp::Sub
             | BinaryOp::Shl
@@ -823,6 +920,8 @@ pub fn eval_binary(
             BinaryOp::Mul
             | BinaryOp::Div
             | BinaryOp::Mod
+            | BinaryOp::FloorDiv
+            | BinaryOp::FloorMod
             | BinaryOp::Add
             | BinaryOp::Sub
             | BinaryOp::Shl
@@ -932,6 +1031,7 @@ pub fn eval_stdlib_math(name: &str, args: &[Value]) -> Result<Option<Value>, Run
                 | Value::Lword(_)
                 | Value::TimeUs(_)
                 | Value::String { .. }
+                | Value::Template { .. }
                 | Value::Analog(_)
                 | Value::Duty(_)
                 | Value::Code { .. }
@@ -1053,5 +1153,70 @@ pub fn eval_stdlib_math(name: &str, args: &[Value]) -> Result<Option<Value>, Run
             }
         }
         _ => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signed_division_distinguishes_truncation_floor_and_error_policy() {
+        let ops = [
+            BinaryOp::Div,
+            BinaryOp::Mod,
+            BinaryOp::FloorDiv,
+            BinaryOp::FloorMod,
+        ];
+        for (a, b, expected) in [
+            (7, 3, [2, 1, 2, 1]),
+            (-7, 3, [-2, -1, -3, 2]),
+            (7, -3, [-2, 1, -3, -2]),
+            (-7, -3, [2, -1, 2, -1]),
+            (
+                i64::MIN,
+                3,
+                [
+                    -3_074_457_345_618_258_602,
+                    -2,
+                    -3_074_457_345_618_258_603,
+                    1,
+                ],
+            ),
+        ] {
+            for (op, value) in ops.into_iter().zip(expected) {
+                assert_eq!(
+                    eval_binary(op, Value::Lint(a), Value::Lint(b), OverflowPolicy::Trap).unwrap(),
+                    Value::Lint(value),
+                );
+            }
+        }
+        for op in ops {
+            assert!(matches!(
+                eval_binary(op, Value::Lint(-7), Value::Lint(0), OverflowPolicy::Wrap),
+                Err(RuntimeError::DivisionByZero)
+            ));
+        }
+        for op in [BinaryOp::Div, BinaryOp::FloorDiv] {
+            assert!(matches!(
+                eval_binary(
+                    op,
+                    Value::Lint(i64::MIN),
+                    Value::Lint(-1),
+                    OverflowPolicy::Trap
+                ),
+                Err(RuntimeError::IntegerOverflow)
+            ));
+            assert_eq!(
+                eval_binary(
+                    op,
+                    Value::Lint(i64::MIN),
+                    Value::Lint(-1),
+                    OverflowPolicy::Wrap
+                )
+                .unwrap(),
+                Value::Lint(i64::MIN)
+            );
+        }
     }
 }

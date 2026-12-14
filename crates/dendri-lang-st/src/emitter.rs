@@ -15,7 +15,7 @@ use dendri_ast::{
     ExprKind, FbKind, ForeignFidelity, HardwareBinding, HardwareKind, LValue, LadderBoxKind,
     LadderCell, LadderCellKind, LadderCoilKind, LadderCompareOp, LadderContactKind, LadderNetwork,
     Literal, ModuleDecl, NodeId, ParamDecl, ParamDirection, Pou, PouBody, PouKind, ScalarType,
-    SfcChart, Stmt, StmtKind, StorageScope, TypeDecl, TypeRef, UnaryOp,
+    Stmt, StmtKind, StorageScope, TypeDecl, TypeRef, UnaryOp,
 };
 use dendri_frontend_core::{
     BoardContext, BoardProgramBundle, CommentPlacement, ForeignExportDecision, ForeignLevel,
@@ -46,7 +46,11 @@ pub(crate) fn emit_st(
     force_reduced_rationals: bool,
 ) -> FrontendResult<String> {
     // 1. Cross-language Foreign export guard (same-language ST is NEVER blocked)
+    dendri_frontend_core::check_template_export(&bundle.program, LanguageId::St, ctx)?;
     check_program_foreign_export(&bundle.program, LanguageId::St, ctx)?;
+
+    let projected = dendri_lang_sfc::lower_charts_for_text_export(bundle, ctx, LanguageId::St)?;
+    let bundle = projected.as_ref();
 
     // 2. Validate comment field invariants (`C5`) before projection
     let mut field_errors = Vec::new();
@@ -104,6 +108,12 @@ pub(crate) fn emit_st(
     emitter.emit_program(&bundle.program);
     diagnostics.append(&mut emitter.diagnostics);
 
+    if diagnostics
+        .iter()
+        .any(|d| d.severity == dendri_span::Severity::Error)
+    {
+        return Err(diagnostics);
+    }
     let final_text = restore_eol(&emitter.out, bundle.presentation.eol_style);
     Ok(FrontendOutput::with_diagnostics(final_text, diagnostics))
 }
@@ -1178,8 +1188,14 @@ impl<'a> Emitter<'a> {
                 self.out.push_str(&ladder_body);
                 self.last_line_was_line_comment = body_last;
             }
-            PouBody::Chart(chart) => {
-                self.emit_derived_chart(chart, inner_indent);
+            PouBody::Chart(_) => {
+                self.diagnostics.push(
+                    Diagnostic::new(
+                        ErrorCode::ErrUnsupportedCapability,
+                        format!("cannot emit unlowered SFC POU {}", pou.name),
+                    )
+                    .with_board_id(&self.ctx.board_id),
+                );
             }
         }
 
@@ -1921,6 +1937,8 @@ impl<'a> Emitter<'a> {
                 | BinaryOp::Mul
                 | BinaryOp::Div
                 | BinaryOp::Mod
+                | BinaryOp::FloorDiv
+                | BinaryOp::FloorMod
                 | BinaryOp::BitAnd
                 | BinaryOp::BitXor
                 | BinaryOp::BitOr => self
@@ -2324,6 +2342,22 @@ impl<'a> Emitter<'a> {
                     self.write_expr_to(operand, 100, op_expected, buf);
                 }
             }
+            ExprKind::Binary {
+                op: op @ (BinaryOp::FloorDiv | BinaryOp::FloorMod),
+                left,
+                right,
+            } => {
+                if let Some(lowered) =
+                    dendri_frontend_core::numeric_emit::lower_floor_operator(*op, left, right)
+                {
+                    self.write_expr_to(&lowered, parent_prec, expected, buf);
+                } else {
+                    self.diagnostics.push(Diagnostic::new(
+                        ErrorCode::ErrUnsupportedCapability,
+                        "cannot lower floor arithmetic with operands that may have side effects".to_owned(),
+                    ).with_board_id(&self.ctx.board_id));
+                }
+            }
             ExprKind::Binary { op, left, right } => {
                 let prec = binary_prec(*op);
                 let bool_ty = TypeRef::scalar(ScalarType::Bool);
@@ -2348,6 +2382,8 @@ impl<'a> Emitter<'a> {
                     | BinaryOp::Mul
                     | BinaryOp::Div
                     | BinaryOp::Mod
+                    | BinaryOp::FloorDiv
+                    | BinaryOp::FloorMod
                     | BinaryOp::BitAnd
                     | BinaryOp::BitXor
                     | BinaryOp::BitOr => {
@@ -2766,38 +2802,6 @@ impl<'a> Emitter<'a> {
             }
         }
     }
-
-    fn emit_derived_chart(&mut self, chart: &SfcChart, indent: usize) {
-        for step in &chart.steps {
-            self.emit_leading_comments(&step.id, indent);
-            for action in &step.actions {
-                self.emit_leading_comments(&action.id, indent);
-                self.push_indent(indent);
-                self.out.push_str(&format!("IF {}.X THEN\n", step.name));
-                self.last_line_was_line_comment = false;
-                if let Some(target) = &action.target {
-                    let mut lv = String::new();
-                    self.write_lvalue_to(target, &mut lv);
-                    self.push_indent(indent.saturating_add(1));
-                    let val = match action.qualifier {
-                        dendri_ast::ActionQualifier::R => "FALSE",
-                        dendri_ast::ActionQualifier::N
-                        | dendri_ast::ActionQualifier::S
-                        | dendri_ast::ActionQualifier::L
-                        | dendri_ast::ActionQualifier::D
-                        | dendri_ast::ActionQualifier::P
-                        | dendri_ast::ActionQualifier::P1
-                        | dendri_ast::ActionQualifier::P0 => "TRUE",
-                    };
-                    self.out.push_str(&format!("{lv} := {val};\n"));
-                }
-                self.emit_stmts(&action.body, indent.saturating_add(1), None, false);
-                self.push_indent(indent);
-                self.out.push_str("END_IF;\n");
-                self.last_line_was_line_comment = false;
-            }
-        }
-    }
 }
 
 /// Escapes IEC 61131-3 ST reserved keywords and elementary data type keywords deterministically
@@ -3042,6 +3046,7 @@ fn write_scalar_type(ty: &ScalarType, buf: &mut String) {
         ScalarType::Real => buf.push_str("REAL"),
         ScalarType::Lreal => buf.push_str("LREAL"),
         ScalarType::Time => buf.push_str("TIME"),
+        ScalarType::Template => buf.push_str("TEMPLATE"),
         ScalarType::String { max_len } => {
             if *max_len == 255 {
                 buf.push_str("STRING");
@@ -3195,7 +3200,9 @@ const fn binary_prec(op: BinaryOp) -> u8 {
         BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => 60,
         BinaryOp::Shl | BinaryOp::Shr => 70,
         BinaryOp::Add | BinaryOp::Sub => 80,
-        BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => 90,
+        BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod | BinaryOp::FloorDiv | BinaryOp::FloorMod => {
+            90
+        }
     }
 }
 
@@ -3204,6 +3211,8 @@ const fn binary_op_st(op: BinaryOp) -> &'static str {
         BinaryOp::Mul => "*",
         BinaryOp::Div => "/",
         BinaryOp::Mod => "MOD",
+        BinaryOp::FloorDiv => "DIV_FLOOR",
+        BinaryOp::FloorMod => "MOD_FLOOR",
         BinaryOp::Add => "+",
         BinaryOp::Sub => "-",
         BinaryOp::Shl => "SHL",

@@ -188,6 +188,9 @@ pub struct ComponentProfileMeta {
     pub id: String,
     pub ports: BTreeMap<String, PortMeta>,
     pub display_charset: Option<DisplayCharset>,
+    /// Primitive model declared by the component asset, when present.
+    pub primitive_model: Option<String>,
+    pub parameters: Option<BTreeMap<String, crate::ParamSpec>>,
 }
 
 /// Read-only hardware profile lookup trait consumed by `dendri-validate`.
@@ -711,6 +714,8 @@ fn passive_2pin(
         id: id.to_owned(),
         ports,
         display_charset: None,
+        primitive_model: None,
+        parameters: None,
     }
 }
 
@@ -735,6 +740,8 @@ fn potentiometer_meta() -> ComponentProfileMeta {
         id: "potentiometer".to_owned(),
         ports,
         display_charset: None,
+        primitive_model: None,
+        parameters: None,
     }
 }
 
@@ -761,5 +768,7 @@ fn lcd_16x2_meta() -> ComponentProfileMeta {
         id: "lcd-16x2".to_owned(),
         ports,
         display_charset: Some(DisplayCharset::Hd44780A00),
+        primitive_model: None,
+        parameters: None,
     }
 }

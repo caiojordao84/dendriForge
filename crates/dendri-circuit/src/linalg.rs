@@ -1,9 +1,9 @@
 //! Pure-Rust Modified Nodal Analysis linear solver (`Ax = z`) with zero unchecked indexing
 //! (`02-simulation-and-electrical-engine.md` §3.2).
 //!
-//! Uses Gaussian elimination with scaled partial pivoting (dense fast-path for typical circuit
-//! islands `n <= 32`, and banded/threshold-pruned sparse-aware elimination skipping zero pivot
-//! column entries for larger islands `n > 32`). Zero `unsafe`, zero panics.
+//! Dense and sparse Gaussian elimination both use partial pivoting.
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use thiserror::Error;
 
@@ -21,11 +21,17 @@ pub enum LinearSolveError {
 /// Threshold below which a pivot is treated as singular.
 const PIVOT_EPS: f64 = 1e-18;
 
-/// Row-major dense matrix backing small/medium MNA islands with bounds-safe accessors.
+#[derive(Debug, Clone)]
+enum Coefficients {
+    Dense(Vec<f64>),
+    Sparse(Vec<BTreeMap<usize, f64>>),
+}
+
+/// Stamped MNA system with bounds-safe accessors.
 #[derive(Debug, Clone)]
 pub struct MnaMatrix {
     n: usize,
-    data: Vec<f64>,
+    data: Coefficients,
     rhs: Vec<f64>,
 }
 
@@ -35,7 +41,15 @@ impl MnaMatrix {
     pub fn new(n: usize) -> Self {
         Self {
             n,
-            data: vec![0.0; n.saturating_mul(n)],
+            data: Coefficients::Dense(vec![0.0; n.saturating_mul(n)]),
+            rhs: vec![0.0; n],
+        }
+    }
+
+    pub(crate) fn sparse(n: usize) -> Self {
+        Self {
+            n,
+            data: Coefficients::Sparse(vec![BTreeMap::new(); n]),
             rhs: vec![0.0; n],
         }
     }
@@ -48,11 +62,20 @@ impl MnaMatrix {
 
     /// Adds `val` into matrix entry `(row, col)` if in bounds (ignoring ground `None`).
     pub fn add(&mut self, row: usize, col: usize, val: f64) {
-        if row < self.n
-            && col < self.n
-            && let Some(slot) = self.data.get_mut(row * self.n + col)
-        {
-            *slot += val;
+        if row >= self.n || col >= self.n || val == 0.0 {
+            return;
+        }
+        match &mut self.data {
+            Coefficients::Dense(data) => {
+                if let Some(slot) = data.get_mut(row * self.n + col) {
+                    *slot += val;
+                }
+            }
+            Coefficients::Sparse(rows) => {
+                if let Some(row) = rows.get_mut(row) {
+                    *row.entry(col).or_default() += val;
+                }
+            }
         }
     }
 
@@ -135,7 +158,14 @@ impl MnaMatrix {
 
     /// Solves `A x = z` via partial-pivoting Gaussian/LU elimination with zero unchecked indexing.
     pub fn solve(&self) -> Result<Vec<f64>, LinearSolveError> {
-        solve_linear_system(self.n, &self.data, &self.rhs)
+        self.clone().solve_owned()
+    }
+
+    pub(crate) fn solve_owned(self) -> Result<Vec<f64>, LinearSolveError> {
+        match self.data {
+            Coefficients::Dense(data) => solve_dense(self.n, data, self.rhs),
+            Coefficients::Sparse(rows) => solve_sparse(rows, self.rhs),
+        }
     }
 }
 
@@ -158,9 +188,10 @@ pub fn solve_linear_system(
         });
     }
 
-    let mut a = a_flat.to_vec();
-    let mut b = rhs.to_vec();
+    solve_dense(n, a_flat.to_vec(), rhs.to_vec())
+}
 
+fn solve_dense(n: usize, mut a: Vec<f64>, mut b: Vec<f64>) -> Result<Vec<f64>, LinearSolveError> {
     // Forward elimination with partial pivoting
     for col in 0..n {
         let mut pivot_row = col;
@@ -265,6 +296,121 @@ pub fn solve_linear_system(
     }
 
     Ok(x)
+}
+
+/// Keep lists of active rows for each column. Pivot row swaps update the row
+/// order only. Column lists follow the nonzero pattern as elimination adds fill.
+fn solve_sparse(
+    mut rows: Vec<BTreeMap<usize, f64>>,
+    mut rhs: Vec<f64>,
+) -> Result<Vec<f64>, LinearSolveError> {
+    let n = rows.len();
+    let mut columns = vec![BTreeSet::new(); n];
+    for (row_id, row) in rows.iter_mut().enumerate() {
+        row.retain(|_, value| *value != 0.0);
+        for &col in row.keys() {
+            if let Some(active) = columns.get_mut(col) {
+                active.insert(row_id);
+            }
+        }
+    }
+    let mut order: Vec<_> = (0..n).collect();
+    let mut position = order.clone();
+    for col in 0..n {
+        let active = columns.get_mut(col).map(std::mem::take).unwrap_or_default();
+        let mut max_pivot = 0.0;
+        let mut pivot_pos = col;
+        for &id in &active {
+            let value = rows
+                .get(id)
+                .and_then(|row| row.get(&col))
+                .copied()
+                .unwrap_or_default();
+            if !value.is_finite() {
+                return Err(LinearSolveError::NonFinite);
+            }
+            let pos = position.get(id).copied().unwrap_or(n);
+            if value.abs() > max_pivot || (value.abs() == max_pivot && pos < pivot_pos) {
+                max_pivot = value.abs();
+                pivot_pos = pos;
+            }
+        }
+        if max_pivot < PIVOT_EPS {
+            return Err(LinearSolveError::SingularMatrix { col, max_pivot });
+        }
+
+        let (&leading, &pivot_id) = order
+            .get(col)
+            .zip(order.get(pivot_pos))
+            .ok_or(LinearSolveError::NonFinite)?;
+        order.swap(col, pivot_pos);
+        if let Some(slot) = position.get_mut(leading) {
+            *slot = pivot_pos;
+        }
+        if let Some(slot) = position.get_mut(pivot_id) {
+            *slot = col;
+        }
+        let pivot_row = rows.get(pivot_id).ok_or(LinearSolveError::NonFinite)?;
+        let pivot = pivot_row
+            .get(&col)
+            .copied()
+            .ok_or(LinearSolveError::NonFinite)?;
+        let pivot_rhs = rhs
+            .get(pivot_id)
+            .copied()
+            .ok_or(LinearSolveError::NonFinite)?;
+        let tail: Vec<_> = pivot_row
+            .range((std::ops::Bound::Excluded(col), std::ops::Bound::Unbounded))
+            .map(|(&key, &value)| (key, value))
+            .collect();
+        for &(key, _) in &tail {
+            if let Some(active) = columns.get_mut(key) {
+                active.remove(&pivot_id);
+            }
+        }
+
+        for id in active.into_iter().filter(|&id| id != pivot_id) {
+            let row = rows.get_mut(id).ok_or(LinearSolveError::NonFinite)?;
+            let factor = row.remove(&col).ok_or(LinearSolveError::NonFinite)? / pivot;
+            if let Some(value) = rhs.get_mut(id) {
+                *value -= factor * pivot_rhs;
+            }
+            for &(key, value) in &tail {
+                let updated = row.get(&key).copied().unwrap_or_default() - factor * value;
+                let active = columns.get_mut(key).ok_or(LinearSolveError::NonFinite)?;
+                if updated == 0.0 {
+                    row.remove(&key);
+                    active.remove(&id);
+                } else {
+                    row.insert(key, updated);
+                    active.insert(id);
+                }
+            }
+        }
+    }
+
+    let mut result = vec![0.0; n];
+    for (col, id) in order.into_iter().enumerate().rev() {
+        let row = rows.get(id).ok_or(LinearSolveError::NonFinite)?;
+        let mut sum = rhs.get(id).copied().ok_or(LinearSolveError::NonFinite)?;
+        for (&key, &value) in
+            row.range((std::ops::Bound::Excluded(col), std::ops::Bound::Unbounded))
+        {
+            sum -= value
+                * result
+                    .get(key)
+                    .copied()
+                    .ok_or(LinearSolveError::NonFinite)?;
+        }
+        let value = sum / row.get(&col).copied().ok_or(LinearSolveError::NonFinite)?;
+        if !value.is_finite() {
+            return Err(LinearSolveError::NonFinite);
+        }
+        if let Some(slot) = result.get_mut(col) {
+            *slot = value;
+        }
+    }
+    Ok(result)
 }
 
 #[cfg(test)]

@@ -419,6 +419,7 @@ fn chord_token(chord: Chord) -> String {
         crate::keymap::Key::E => "e",
         crate::keymap::Key::F => "f",
         crate::keymap::Key::M => "m",
+        crate::keymap::Key::N => "n",
         crate::keymap::Key::O => "o",
         crate::keymap::Key::Q => "q",
         crate::keymap::Key::S => "s",

@@ -12,15 +12,20 @@
 
 1. **Zero `unsafe` & Edition 2024 Clean:** Board hardware handles and mutable globals live inside a single `pub struct Program` initialized by `Program::new() -> Self`, with organization blocks implemented as `&mut self` methods (`setup`, `loop_tick`, `#[dendri_irq(...)]`). Zero `static mut`, zero `unsafe` blocks.
 2. **Zero Banned Machine Magic Comments (`ADR-020`):** Hardware bindings, types, traits, Function Blocks, and OBs reconcile strictly from idiomatic Rust syntax (`use dendri_hal::prelude::*;`, `PinOut::new(PinId::Gpio2)`, `trait`, `impl Trait for Fb`, `#[repr(i32)]`).
-3. **Lossless ASL Round-Trip (`LOSSLESS_ASL`):** `parse(emit(M)) == M` structurally for every valid ASL v2 module in the Wave 3 Rust HAL subset.
+3. **Lossless ASL Round-Trip (`LOSSLESS_ASL`):** `parse(emit(M)) == M` structurally for every valid ASL module in the Wave 3 Rust HAL subset.
 4. **Never Emits `M = 10^9` (`01` §3.3):** All cross-board ADC/PWM scaling emits exact reduced-rational integer arithmetic via `ReducedRationalPlan::emit_rust` (exact `u32`/`u64`/`i32`/`i64` intermediate widths proven overflow-free).
 5. **First-Class Verbatim Comments (`ADR-027`, `C1–C5`):** Supports `//`, `///`, `//!`, and **nested** `/* ... */` / `/** ... */` / `/*! ... */` comments verbatim, passes the full `C3` hostile corpus across all `CommentEncoding` modes, and escapes Trojan-Source bidi controls with `WARN_COMMENT_BIDI`.
 
 ---
 
+The lexer decodes ordinary strings and raw strings with up to 255 delimiter
+hashes. It accepts Rust ASCII, Unicode and continuation escapes in ordinary
+strings and reports invalid escapes at their source span. String slice types
+`&str` and `&'static str` map to ASL string values. [Rust token reference](https://doc.rust-lang.org/reference/tokens.html)
+
 ## 2. POUs, Organization Blocks & Hardware Bindings
 
-| Rust Dendri HAL Construct | Canonical ASL v2 IR |
+| Rust Dendri HAL Construct | Canonical ASL IR |
 |---|---|
 | `led: PinOut::new(PinId::Gpio2)` | `HardwareBinding { label: "led", pin: "GPIO2", kind: DigitalOut }` |
 | `btn: PinIn::new(PinId::Gpio4, Pull::Up)` | `HardwareBinding { label: "btn", pin: "GPIO4", kind: DigitalIn, pull: PullUp }` |
@@ -35,7 +40,7 @@
 
 ## 3. Hardware I/O & Numeric Contract
 
-| Rust HAL Expression / Statement | Canonical ASL v2 Lowering |
+| Rust HAL Expression / Statement | Canonical ASL Lowering |
 |---|---|
 | `self.led.write(true)` / `.set_high()` / `.set_low()` | `DIGITAL_WRITE(led, ...)` |
 | `self.btn.read()` | `DIGITAL_READ(btn)` |
@@ -49,7 +54,7 @@
 
 ## 4. Types, Control Flow & `asl-oop@1`
 
-| Rust Construct | Canonical ASL v2 IR |
+| Rust Construct | Canonical ASL IR |
 |---|---|
 | `bool`, `i8`/`i16`/`i32`/`i64`, `u8`/`u16`/`u32`/`u64`, `f32`/`f64`, `String` | `BOOL`, `SINT`..`LINT`, `USINT`..`ULINT`, `REAL`/`LREAL`, `STRING[128]` |
 | `pub const LIMIT: i32 = 10;` | `DataDecl { scope: StorageScope::Const, ... }` |

@@ -27,11 +27,12 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Gate 1 — Single usvg version guard
+        shell: bash
         run: |
-          count=$(cargo tree --workspace --duplicates 2>/dev/null | grep -c '^usvg ' || true)
-          if [ "$count" -gt 0 ]; then
+          duplicates=$(cargo tree --locked --workspace --duplicates --color never)
+          if grep -q '^usvg ' <<< "$duplicates"; then
             echo "ERROR: Multiple usvg versions detected in workspace dependency graph!"
-            cargo tree --workspace --duplicates
+            printf '%s\n' "$duplicates"
             exit 1
           fi
 

@@ -12,7 +12,81 @@
 //! - The clamp is mandatory whenever `floor(n_max1 * D2_red / D1_red) > n_max2` (always true for
 //!   `span -> binned`) and omitted when range analysis proves the output stays within `n_max2`.
 
-use dendri_ast::{ASL_ANALOG_FULL_SCALE, Codec, CodecError, CodecKind, gcd_u64, lcm_u128};
+use dendri_ast::{
+    ASL_ANALOG_FULL_SCALE, BinaryOp, CallArg, Codec, CodecError, CodecKind, Expr, ExprKind,
+    Literal, gcd_u64, lcm_u128,
+};
+
+/// Lowers floor division or modulo to truncating primitives and a sign correction. The
+/// operands must be safe to repeat because the target may have no expression-local variables.
+#[must_use]
+pub fn lower_floor_operator(op: BinaryOp, left: &Expr, right: &Expr) -> Option<Expr> {
+    if !repeatable_operand(left) || !repeatable_operand(right) {
+        return None;
+    }
+    let span = left.span.merge(right.span);
+    let binary = |op, left: Expr, right: Expr| {
+        Expr::new(
+            ExprKind::Binary {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+            },
+            span,
+        )
+    };
+    let integer = |n| Expr::new(ExprKind::Literal(Literal::Int(n)), span);
+    let remainder = binary(BinaryOp::Mod, left.clone(), right.clone());
+    let needs_correction = binary(
+        BinaryOp::And,
+        binary(BinaryOp::Ne, remainder.clone(), integer(0)),
+        binary(
+            BinaryOp::Ne,
+            binary(BinaryOp::Lt, left.clone(), integer(0)),
+            binary(BinaryOp::Lt, right.clone(), integer(0)),
+        ),
+    );
+    let (result_op, base, correction) = if op == BinaryOp::FloorDiv {
+        (
+            BinaryOp::Sub,
+            binary(BinaryOp::Div, left.clone(), right.clone()),
+            integer(1),
+        )
+    } else {
+        (BinaryOp::Add, remainder, right.clone())
+    };
+    let adjustment = Expr::new(
+        ExprKind::Call {
+            callee: "SEL".to_owned(),
+            args: [needs_correction, integer(0), correction]
+                .into_iter()
+                .map(|value| CallArg {
+                    name: None,
+                    value,
+                    span,
+                })
+                .collect(),
+        },
+        span,
+    );
+    Some(binary(result_op, base, adjustment))
+}
+
+fn repeatable_operand(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Literal(_) | ExprKind::Ident(_) => true,
+        ExprKind::Field { base, .. } => repeatable_operand(base),
+        ExprKind::Index { base, index } => repeatable_operand(base) && repeatable_operand(index),
+        ExprKind::Unary { operand, .. } => repeatable_operand(operand),
+        ExprKind::Binary { left, right, .. } => {
+            repeatable_operand(left) && repeatable_operand(right)
+        }
+        ExprKind::Call { callee, args } => {
+            callee == "SEL" && args.iter().all(|arg| repeatable_operand(&arg.value))
+        }
+        ExprKind::MethodCall { .. } | ExprKind::Foreign { .. } => false,
+    }
+}
 
 /// Selected intermediate integer width for emitted reduced-rational conversion code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

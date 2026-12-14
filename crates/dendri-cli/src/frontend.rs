@@ -1,4 +1,4 @@
-//! Rosetta Stone Wave 1 CLI helpers (`dendri translate` and `dendri roundtrip`).
+//! CLI helpers for the six language frontends (`dendri translate` and `dendri roundtrip`).
 
 use crate::packs::load_verified_packs;
 use clap::ValueEnum;

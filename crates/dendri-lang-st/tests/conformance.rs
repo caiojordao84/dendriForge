@@ -1765,7 +1765,9 @@ fn st_visual_pou_derived_projection() {
     assert!(emitted.contains("_rail := _rail AND StartBtn;"));
     assert!(emitted.contains("_rail := _rail AND (10 >= 5);"));
     assert!(emitted.contains("MotorOut := _rail;"));
-    assert!(emitted.contains("IF S0.X THEN"));
+    assert!(emitted.contains("sfc_step_S0_x : BOOL := FALSE;"));
+    assert!(emitted.contains("IF sfc_tr_0_fired THEN"));
+    assert!(emitted.contains("IF sfc_n_curr_MotorOut THEN"));
     // Derived ST parses back cleanly as valid IEC 61131-3 ST!
     assert!(frontend.parse(&emitted, &ctx).is_ok());
 }
@@ -2471,9 +2473,10 @@ END_PROGRAM
 
     // Wrap into a full v2 Project and run dendri-validate!
     let project = Project {
+        hmi: None,
+        source: None,
         meta: ProjectMeta {
-            schema_version: "2.0".to_owned(),
-            asl_version: "2.0".to_owned(),
+            asl_version: dendri_ast::ASL_VERSION.to_owned(),
             requires: vec!["asl-core@1".to_owned()],
             name: "st-validate-check".to_owned(),
             author: String::new(),
@@ -3495,9 +3498,10 @@ END_PROGRAM
         span: Span::default(),
     };
     let project = Project {
+        hmi: None,
+        source: None,
         meta: ProjectMeta {
-            schema_version: "2.0".to_owned(),
-            asl_version: "0.1.0".to_owned(),
+            asl_version: dendri_ast::ASL_VERSION.to_owned(),
             requires: vec!["asl-core@1".to_owned(), "asl-oop@1".to_owned()],
             name: "StOopTest".to_owned(),
             author: String::new(),
@@ -3615,9 +3619,10 @@ END_PROGRAM
         span: Span::default(),
     };
     let project = Project {
+        hmi: None,
+        source: None,
         meta: ProjectMeta {
-            schema_version: "2.0".to_owned(),
-            asl_version: "0.1.0".to_owned(),
+            asl_version: dendri_ast::ASL_VERSION.to_owned(),
             requires: vec!["asl-core@1".to_owned(), "asl-oop@1".to_owned()],
             name: "StExtendsSuper".to_owned(),
             author: "Test".to_owned(),
@@ -3747,9 +3752,10 @@ END_PROGRAM
         span: Span::default(),
     };
     let project = Project {
+        hmi: None,
+        source: None,
         meta: ProjectMeta {
-            schema_version: "2.0".to_owned(),
-            asl_version: "0.1.0".to_owned(),
+            asl_version: dendri_ast::ASL_VERSION.to_owned(),
             requires: vec!["asl-core@1".to_owned(), "asl-oop@1".to_owned()],
             name: "StPhase3Hal".to_owned(),
             author: "Test".to_owned(),
@@ -3906,9 +3912,10 @@ END_PROGRAM
         span: Span::default(),
     };
     let project = Project {
+        hmi: None,
+        source: None,
         meta: ProjectMeta {
-            schema_version: "2.0".to_owned(),
-            asl_version: "0.1.0".to_owned(),
+            asl_version: dendri_ast::ASL_VERSION.to_owned(),
             requires: vec!["asl-core@1".to_owned(), "asl-oop@1".to_owned()],
             name: "StPhase4Strings".to_owned(),
             author: "Test".to_owned(),

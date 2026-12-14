@@ -17,6 +17,7 @@ pub(crate) enum TokenKind {
     IntLit(i128),
     FloatLit(f64),
     StrLit(String),
+    Lifetime(String),
 
     // Keywords
     KwUse,
@@ -155,20 +156,49 @@ pub(crate) fn lex_rust(src: &str) -> Result<LexOutput, Vec<Diagnostic>> {
             break;
         };
 
-        // String literal `"..."`
-        if ch == '"' {
-            match lex_string(&mut cur, start) {
+        // A raw identifier starts with r# without an opening quote.
+        let raw_string = cur
+            .remaining()
+            .strip_prefix('r')
+            .is_some_and(|tail| tail.trim_start_matches('#').starts_with('"'));
+        if ch == '"' || raw_string {
+            let result = if raw_string {
+                lex_raw_string(&mut cur, start)
+            } else {
+                lex_string(&mut cur, start)
+            };
+            match result {
                 Ok(s) => {
-                    last_code_line = line;
+                    let span = cur.span_from(start);
+                    last_code_line = line_index.line_of(span.end.saturating_sub(1));
                     tokens.push(Token {
                         kind: TokenKind::StrLit(s),
-                        span: cur.span_from(start),
+                        span,
                         line,
                     });
                 }
-                Err(d) => diagnostics.push(d),
+                Err(d) => {
+                    diagnostics.push(d);
+                    return Err(diagnostics);
+                }
             }
             continue;
+        }
+
+        if ch == '\'' && cur.peek_second().is_some_and(is_ident_start) {
+            let checkpoint = cur.checkpoint();
+            let _ = cur.bump();
+            let name = cur.eat_while(is_ident_continue);
+            if cur.peek() != Some('\'') {
+                last_code_line = line;
+                tokens.push(Token {
+                    kind: TokenKind::Lifetime(name.to_owned()),
+                    span: cur.span_from(start),
+                    line,
+                });
+                continue;
+            }
+            cur.restore(checkpoint);
         }
 
         // Numeric literal (decimal / hex / bin / oct / float with optional Rust type suffix `i32`/`u32`/`f32`...)
@@ -341,34 +371,111 @@ pub(crate) fn lex_rust(src: &str) -> Result<LexOutput, Vec<Diagnostic>> {
     Ok(LexOutput { tokens, comments })
 }
 
+fn string_error(cur: &Cursor<'_>, start: usize, message: &'static str) -> Diagnostic {
+    let mut diagnostic = Diagnostic::new(ErrorCode::ErrTomlSyntax, message);
+    diagnostic.span = Some(cur.span_from(start));
+    diagnostic
+}
+
+fn lex_raw_string(cur: &mut Cursor<'_>, start: usize) -> Result<String, Diagnostic> {
+    let _ = cur.bump(); // r
+    let hashes = cur.eat_while(|ch| ch == '#');
+    let _ = cur.eat_char('"');
+    if hashes.len() > 255 {
+        return Err(string_error(
+            cur,
+            start,
+            "Rust raw string delimiter exceeds 255 hashes",
+        ));
+    }
+
+    let terminator = format!("\"{hashes}");
+    let remaining = cur.remaining();
+    let Some(end) = remaining.find(&terminator) else {
+        let _ = cur.eat_str(remaining);
+        return Err(string_error(
+            cur,
+            start,
+            "unterminated Rust raw string literal",
+        ));
+    };
+    let body = remaining.get(..end).unwrap_or_default();
+    let _ = cur.eat_str(remaining.get(..end + terminator.len()).unwrap_or_default());
+    let normalized = body.replace("\r\n", "\n");
+    if normalized.contains('\r') {
+        return Err(string_error(
+            cur,
+            start,
+            "bare carriage return in Rust raw string",
+        ));
+    }
+    Ok(normalized)
+}
+
 fn lex_string(cur: &mut Cursor<'_>, start: usize) -> Result<String, Diagnostic> {
-    let _ = cur.bump(); // opening `"`
+    let _ = cur.bump(); // opening "
     let mut out = String::new();
-    while let Some(c) = cur.bump() {
-        if c == '"' {
-            return Ok(out);
+    while !cur.is_eof() {
+        let char_start = cur.pos();
+        if cur.eat_str("\r\n") {
+            out.push('\n');
+            continue;
         }
-        if c == '\\' {
-            match cur.bump() {
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                Some('t') => out.push('\t'),
-                Some('\\') => out.push('\\'),
-                Some('"') => out.push('"'),
-                Some('0') => out.push('\0'),
-                Some(other) => {
-                    out.push('\\');
-                    out.push(other);
-                }
-                None => break,
+        let Some(ch) = cur.bump() else { break };
+        match ch {
+            '"' => return Ok(out),
+            '\r' => {
+                return Err(string_error(
+                    cur,
+                    char_start,
+                    "bare carriage return in Rust string",
+                ));
             }
-        } else {
-            out.push(c);
+            '\\' => {
+                if cur.eat_str("\r\n") || cur.eat_char('\n') {
+                    let _ = cur.eat_while(|c| matches!(c, ' ' | '\t' | '\n' | '\r'));
+                    continue;
+                }
+                let Some(decoded) = lex_string_escape(cur) else {
+                    return Err(string_error(cur, char_start, "invalid Rust string escape"));
+                };
+                out.push(decoded);
+            }
+            other => out.push(other),
         }
     }
-    let mut d = Diagnostic::new(ErrorCode::ErrTomlSyntax, "unterminated Rust string literal");
-    d.span = Some(cur.span_from(start));
-    Err(d)
+    Err(string_error(cur, start, "unterminated Rust string literal"))
+}
+
+fn lex_string_escape(cur: &mut Cursor<'_>) -> Option<char> {
+    Some(match cur.bump()? {
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        '0' => '\0',
+        quote @ ('\\' | '"' | '\'') => quote,
+        'x' => {
+            let high = cur.peek()?.to_digit(8)?;
+            let _ = cur.bump();
+            let low = cur.peek()?.to_digit(16)?;
+            let _ = cur.bump();
+            char::from_u32(high * 16 + low)?
+        }
+        'u' if cur.eat_char('{') => {
+            let mut value = 0u32;
+            for _ in 0..6 {
+                let digit = cur.peek()?.to_digit(16)?;
+                let _ = cur.bump();
+                value = value * 16 + digit;
+                let _ = cur.eat_while(|c| c == '_');
+                if cur.eat_char('}') {
+                    return char::from_u32(value);
+                }
+            }
+            return None;
+        }
+        _ => return None,
+    })
 }
 
 fn lex_number(cur: &mut Cursor<'_>, start: usize) -> Result<TokenKind, Diagnostic> {

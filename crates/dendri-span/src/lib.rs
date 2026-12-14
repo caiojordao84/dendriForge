@@ -73,6 +73,15 @@ impl Span {
         Self { start, end }
     }
 
+    /// Moves a span from a subslice to offsets in its enclosing source.
+    #[must_use]
+    pub const fn shift(self, offset: u32) -> Self {
+        Self::new(
+            self.start.saturating_add(offset),
+            self.end.saturating_add(offset),
+        )
+    }
+
     /// Returns `true` if byte offset `offset` lies within `[start, end)`.
     #[must_use]
     pub const fn contains(self, offset: u32) -> bool {

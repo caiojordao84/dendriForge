@@ -20,8 +20,7 @@ fn load_board(toml_src: &str, cfg: VmConfig) -> Result<BoardVm, String> {
 fn polymorphic_interface_dispatch_and_this_writeback() -> Result<(), String> {
     let toml = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1", "asl-oop@1"]
 name = "OopPolymorphic"
 
@@ -241,8 +240,7 @@ value = "ma.GetSpeed() + mb.GetSpeed()"
 fn cooperative_wait_inside_method_preserves_this_writeback_on_resume() -> Result<(), String> {
     let toml = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1", "asl-oop@1"]
 name = "CoopMethodWait"
 
@@ -352,8 +350,7 @@ value = "counter.Read()"
 fn fb_extends_super_virtual_dispatch_and_default_params() -> Result<(), String> {
     let toml = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1", "asl-oop@1"]
 name = "ExtendsSuperRuntime"
 
@@ -535,8 +532,7 @@ fn portable_hal_primitives_and_dynamic_method_irq_execution()
 -> Result<(), Box<dyn std::error::Error>> {
     let toml = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1", "asl-oop@1"]
 name = "PortableHalVmTest"
 
@@ -759,8 +755,7 @@ value = "dev.get_hits()"
 fn phase4_string_primitives_recursive_subfb_init_and_sync_wait_clock() -> Result<(), String> {
     let toml = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1", "asl-oop@1"]
 name = "phase4_string_subfb_vm"
 

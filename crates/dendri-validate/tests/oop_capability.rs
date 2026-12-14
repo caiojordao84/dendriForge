@@ -10,8 +10,7 @@ use dendri_validate::{MemoryProfileCatalog, ValidateOptions, validate_project};
 
 const VALID_OOP_PROJECT: &str = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1", "asl-oop@1"]
 name = "OopValid"
 
@@ -252,8 +251,7 @@ kind = { pou_kind = "method", owner_fb = "DcMotor", access = "public", return_ty
 fn cyclic_interface_inheritance_emits_err_import_cycle() -> Result<(), String> {
     let cyclic = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1", "asl-oop@1"]
 name = "CyclicIfaces"
 
@@ -291,8 +289,7 @@ extends = ["IA"]
 fn fb_extends_super_public_fields_and_default_params_validate_cleanly() -> Result<(), String> {
     let valid_extends = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1", "asl-oop@1"]
 name = "FbExtends"
 
@@ -452,8 +449,7 @@ value = "valve.angle + valve.DEFAULT_STEP"
 
     let cyclic = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1", "asl-oop@1"]
 name = "CyclicExtends"
 
@@ -503,8 +499,7 @@ body_kind = "statements"
 fn portable_hal_primitives_and_irq_attach_validation() -> Result<(), Box<dyn std::error::Error>> {
     let valid = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1", "asl-oop@1"]
 name = "PortableHalValid"
 
@@ -657,8 +652,7 @@ fn phase4_string_primitives_subfb_composition_and_protected_methods_validate() -
 {
     let toml = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1", "asl-oop@1"]
 name = "phase4_string_subfb"
 

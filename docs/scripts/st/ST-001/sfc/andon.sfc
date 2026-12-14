@@ -1,0 +1,47 @@
+// Logical I/O and timing presets.
+VAR_GLOBAL
+    AlarmRequest : BOOL := FALSE;
+    ActiveHigh : BOOL := TRUE;
+    Now : TIME := T#0ms;
+    OnTime : TIME := T#500ms;
+    OffTime : TIME := T#500ms;
+    LampOn : BOOL := FALSE;
+    LampLevel : BOOL := FALSE;
+    PhaseStart : TIME := T#0ms;
+END_VAR
+
+SFC_CHART OB_MAIN (STABILITY := FALSE)
+    INITIAL_STEP Idle:
+        N: { LampOn := FALSE; LampLevel := NOT ActiveHigh; }
+    END_STEP
+
+    STEP Dark:
+        P1: { PhaseStart := Now; }
+        N: { LampOn := FALSE; LampLevel := NOT ActiveHigh; }
+    END_STEP
+
+    STEP Lit:
+        P1: { PhaseStart := Now; }
+        N: { LampOn := TRUE; LampLevel := ActiveHigh; }
+    END_STEP
+
+    TRANSITION Arm FROM Idle TO Dark :=
+        AlarmRequest AND (OnTime > T#0ms) AND (OffTime > T#0ms);
+    END_TRANSITION
+
+    TRANSITION TurnOn FROM Dark TO Lit :=
+        AlarmRequest AND (OnTime > T#0ms) AND (OffTime > T#0ms) AND ((Now - PhaseStart) >= OffTime);
+    END_TRANSITION
+
+    TRANSITION TurnOff FROM Lit TO Dark :=
+        AlarmRequest AND (OnTime > T#0ms) AND (OffTime > T#0ms) AND ((Now - PhaseStart) >= OnTime);
+    END_TRANSITION
+
+    TRANSITION DisarmDark FROM Dark TO Idle :=
+        NOT AlarmRequest OR (OnTime <= T#0ms) OR (OffTime <= T#0ms);
+    END_TRANSITION
+
+    TRANSITION DisarmLit FROM Lit TO Idle :=
+        NOT AlarmRequest OR (OnTime <= T#0ms) OR (OffTime <= T#0ms);
+    END_TRANSITION
+END_SFC_CHART

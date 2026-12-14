@@ -11,6 +11,19 @@ use thiserror::Error;
 /// Frozen ASL analog full-scale constant `M = 10⁹` (parts per billion of channel range).
 pub const ASL_ANALOG_FULL_SCALE: u64 = 1_000_000_000;
 
+/// Quotient rounded toward negative infinity, with a remainder of the divisor's sign.
+/// Returns `None` for zero divisors and unrepresentable quotients.
+#[must_use]
+pub fn floor_div_rem(a: i128, b: i128) -> Option<(i128, i128)> {
+    let quotient = a.checked_div(b)?;
+    let remainder = a.checked_rem(b)?;
+    if remainder != 0 && (remainder < 0) != (b < 0) {
+        Some((quotient - 1, remainder + b))
+    } else {
+        Some((quotient, remainder))
+    }
+}
+
 /// Maximum valid signed `i32` analog quantity magnitude bound (`i32::MIN ..= i32::MAX`).
 pub const ANALOG_I32_MIN: i128 = i32::MIN as i128;
 pub const ANALOG_I32_MAX: i128 = i32::MAX as i128;

@@ -1,0 +1,176 @@
+<?xml version='1.0' encoding='utf-8'?>
+<mxfile host="app.diagrams.net">
+  <diagram id="st001" name="Andon GRAFCET">
+    <mxGraphModel grid="1" gridSize="10" page="1" pageWidth="950" pageHeight="690">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="title" value="ST-001 · Andon sequence" vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;text;align=left;fontSize=21;fontStyle=1;">
+          <mxGeometry as="geometry" x="30" y="20" width="500" height="35" />
+        </mxCell>
+        <mxCell id="ready_legend" value="Ready ≡ AlarmRequest and OnTime &gt; 0 and OffTime &gt; 0" vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;text;align=left;fontColor=#32515d;">
+          <mxGeometry as="geometry" x="30" y="64" width="600" height="26" />
+        </mxCell>
+        <object id="Idle" label="Idle" kind="step" initial="1">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;fillColor=#e5eff7;strokeColor=#284e64;fontStyle=1;shape=doubleRectangle;margin=4;">
+            <mxGeometry as="geometry" x="365" y="116" width="88" height="58" />
+          </mxCell>
+        </object>
+        <object id="Idle_action" label="LampOn := FALSE&#10;LampLevel := NOT ActiveHigh" kind="action" lamp="0" stamp="0">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;fillColor=#e8f5f0;strokeColor=#518772;align=left;spacingLeft=8;">
+            <mxGeometry as="geometry" x="495" y="116" width="258" height="58" />
+          </mxCell>
+        </object>
+        <object id="Idle_link" label="" kind="actionLink">
+          <mxCell edge="1" parent="1" source="Idle" target="Idle_action" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;endArrow=none;exitX=1;exitY=0.5;entryX=0;entryY=0.5;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="Dark" label="Dark" kind="step" initial="0">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;fillColor=#e5eff7;strokeColor=#284e64;fontStyle=1;">
+            <mxGeometry as="geometry" x="365" y="315" width="88" height="58" />
+          </mxCell>
+        </object>
+        <object id="Dark_action" label="LampOn := FALSE&#10;LampLevel := NOT ActiveHigh&#10;On activation: PhaseStart := Now" kind="action" lamp="0" stamp="1">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;fillColor=#e8f5f0;strokeColor=#518772;align=left;spacingLeft=8;">
+            <mxGeometry as="geometry" x="495" y="315" width="258" height="58" />
+          </mxCell>
+        </object>
+        <object id="Dark_link" label="" kind="actionLink">
+          <mxCell edge="1" parent="1" source="Dark" target="Dark_action" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;endArrow=none;exitX=1;exitY=0.5;entryX=0;entryY=0.5;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="Lit" label="Lit" kind="step" initial="0">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;fillColor=#e5eff7;strokeColor=#284e64;fontStyle=1;">
+            <mxGeometry as="geometry" x="365" y="525" width="88" height="58" />
+          </mxCell>
+        </object>
+        <object id="Lit_action" label="LampOn := TRUE&#10;LampLevel := ActiveHigh&#10;On activation: PhaseStart := Now" kind="action" lamp="1" stamp="1">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;fillColor=#e8f5f0;strokeColor=#518772;align=left;spacingLeft=8;">
+            <mxGeometry as="geometry" x="495" y="525" width="258" height="58" />
+          </mxCell>
+        </object>
+        <object id="Lit_link" label="" kind="actionLink">
+          <mxCell edge="1" parent="1" source="Lit" target="Lit_action" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;endArrow=none;exitX=1;exitY=0.5;entryX=0;entryY=0.5;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="Arm" label="" kind="transition" request="ready" elapsed="">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;fillColor=#284e64;strokeColor=#284e64;">
+            <mxGeometry as="geometry" x="385" y="230" width="48" height="7" />
+          </mxCell>
+        </object>
+        <mxCell id="Arm_caption" value="Ready" vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;text;align=center;fontSize=12;">
+          <mxGeometry as="geometry" x="349" y="247" width="160" height="40" />
+        </mxCell>
+        <object id="Arm_in" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="Idle" target="Arm" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;endArrow=none;strokeColor=#284e64;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="Arm_out" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="Arm" target="Dark" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;endArrow=none;strokeColor=#284e64;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="TurnOn" label="" kind="transition" request="ready" elapsed="OffTime">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;fillColor=#284e64;strokeColor=#284e64;">
+            <mxGeometry as="geometry" x="385" y="455" width="48" height="7" />
+          </mxCell>
+        </object>
+        <mxCell id="TurnOn_caption" value="Ready ∧ elapsed ≥ OffTime" vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;text;align=center;fontSize=12;">
+          <mxGeometry as="geometry" x="349" y="472" width="160" height="40" />
+        </mxCell>
+        <object id="TurnOn_in" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="Dark" target="TurnOn" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;endArrow=none;strokeColor=#284e64;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="TurnOn_out" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="TurnOn" target="Lit" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;endArrow=none;strokeColor=#284e64;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="TurnOff" label="" kind="transition" request="ready" elapsed="OnTime">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;fillColor=#284e64;strokeColor=#284e64;">
+            <mxGeometry as="geometry" x="229" y="420" width="48" height="7" />
+          </mxCell>
+        </object>
+        <mxCell id="TurnOff_caption" value="Ready ∧ elapsed ≥ OnTime" vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;text;align=center;fontSize=12;">
+          <mxGeometry as="geometry" x="193" y="437" width="160" height="40" />
+        </mxCell>
+        <object id="TurnOff_in" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="Lit" target="TurnOff" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;endArrow=none;strokeColor=#284e64;">
+            <mxGeometry as="geometry" relative="1">
+              <Array as="points">
+                <mxPoint x="253" y="555" />
+              </Array>
+            </mxGeometry>
+          </mxCell>
+        </object>
+        <object id="TurnOff_out" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="TurnOff" target="Dark" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;endArrow=none;strokeColor=#284e64;">
+            <mxGeometry as="geometry" relative="1">
+              <Array as="points">
+                <mxPoint x="253" y="354" />
+              </Array>
+            </mxGeometry>
+          </mxCell>
+        </object>
+        <object id="DisarmDark" label="" kind="transition" request="stopped" elapsed="">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;fillColor=#284e64;strokeColor=#284e64;">
+            <mxGeometry as="geometry" x="138" y="235" width="48" height="7" />
+          </mxCell>
+        </object>
+        <mxCell id="DisarmDark_caption" value="¬Ready" vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;text;align=center;fontSize=12;">
+          <mxGeometry as="geometry" x="102" y="252" width="160" height="40" />
+        </mxCell>
+        <object id="DisarmDark_in" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="Dark" target="DisarmDark" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;endArrow=none;strokeColor=#284e64;">
+            <mxGeometry as="geometry" relative="1">
+              <Array as="points">
+                <mxPoint x="162" y="343" />
+              </Array>
+            </mxGeometry>
+          </mxCell>
+        </object>
+        <object id="DisarmDark_out" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="DisarmDark" target="Idle" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;endArrow=none;strokeColor=#284e64;">
+            <mxGeometry as="geometry" relative="1">
+              <Array as="points">
+                <mxPoint x="162" y="145" />
+              </Array>
+            </mxGeometry>
+          </mxCell>
+        </object>
+        <object id="DisarmLit" label="" kind="transition" request="stopped" elapsed="">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;fillColor=#284e64;strokeColor=#284e64;">
+            <mxGeometry as="geometry" x="55" y="403" width="48" height="7" />
+          </mxCell>
+        </object>
+        <mxCell id="DisarmLit_caption" value="¬Ready" vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;text;align=center;fontSize=12;">
+          <mxGeometry as="geometry" x="19" y="420" width="160" height="40" />
+        </mxCell>
+        <object id="DisarmLit_in" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="Lit" target="DisarmLit" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;endArrow=none;strokeColor=#284e64;">
+            <mxGeometry as="geometry" relative="1">
+              <Array as="points">
+                <mxPoint x="79" y="574" />
+              </Array>
+            </mxGeometry>
+          </mxCell>
+        </object>
+        <object id="DisarmLit_out" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="DisarmLit" target="Idle" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;endArrow=none;strokeColor=#284e64;">
+            <mxGeometry as="geometry" relative="1">
+              <Array as="points">
+                <mxPoint x="79" y="129" />
+              </Array>
+            </mxGeometry>
+          </mxCell>
+        </object>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

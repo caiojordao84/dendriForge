@@ -49,7 +49,7 @@ pub fn feature_matrix_entries() -> Vec<FeatureMatrixEntry> {
         ),
         row(
             "OOP (asl-oop@1)",
-            "FB METHOD (PUBLIC/PRIVATE/PROTECTED), THIS, INTERFACE/EXTENDS, IMPLEMENTS",
+            "Function blocks or classes, methods, and interfaces",
             FeatureSupport::Full,
             "rust_asl_oop_v1_traits_impls_and_vm_execution",
             "trait <-> INTERFACE, struct + impl Trait for Fb <-> FB + IMPLEMENTS + METHOD (&mut self <-> THIS)",
@@ -84,7 +84,7 @@ pub fn feature_matrix_entries() -> Vec<FeatureMatrixEntry> {
         ),
         row(
             "Conformance",
-            "Negative fixtures for every frozen ErrorCode",
+            "Negative fixtures for frontend diagnostics",
             FeatureSupport::Full,
             "rust_negative_fixtures_cover_all_error_codes",
             "Genuine negative fixture with exact byte span for every produced Rust ErrorCode",

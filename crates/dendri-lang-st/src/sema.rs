@@ -2227,7 +2227,13 @@ impl<'a> StChecker<'a> {
                 }
                 Some(bool_ty)
             }
-            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
+            BinaryOp::Add
+            | BinaryOp::Sub
+            | BinaryOp::Mul
+            | BinaryOp::Div
+            | BinaryOp::Mod
+            | BinaryOp::FloorDiv
+            | BinaryOp::FloorMod => {
                 let (lt, rt) = self.infer_symmetric_pair(left, right, expected, locals, sctx)?;
                 let plain_ok = matches!(&lt, TypeRef::Scalar { ty } if ty.is_plain_numeric())
                     || matches!(
@@ -2392,8 +2398,10 @@ impl<'a> StChecker<'a> {
             effective_imports.push(imp.as_str());
         }
 
-        if let Some(StdSymbol::Function(sig)) =
-            self.std_catalog.resolve_symbol(&effective_imports, &upper)
+        if let Some(StdSymbol::Function(sig)) = self
+            .std_catalog
+            .resolve_symbol(&effective_imports, callee)
+            .or_else(|| self.std_catalog.resolve_symbol(&effective_imports, &upper))
         {
             if args.len() != sig.params.len() {
                 self.push_diag(
@@ -2982,6 +2990,8 @@ fn eval_const_int(expr: &Expr) -> Option<i128> {
                 BinaryOp::Mul => l.checked_mul(r),
                 BinaryOp::Div => l.checked_div(r),
                 BinaryOp::Mod => l.checked_rem(r),
+                BinaryOp::FloorDiv => dendri_ast::numeric::floor_div_rem(l, r).map(|(q, _)| q),
+                BinaryOp::FloorMod => dendri_ast::numeric::floor_div_rem(l, r).map(|(_, r)| r),
                 BinaryOp::Shl
                 | BinaryOp::Shr
                 | BinaryOp::Lt

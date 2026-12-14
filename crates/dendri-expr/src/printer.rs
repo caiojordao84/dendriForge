@@ -126,6 +126,13 @@ fn write_expr(expr: &Expr, parent_prec: u8, out: &mut String) {
                 || matches!(
                     (op, &operand.kind),
                     (
+                        UnaryOp::Neg,
+                        ExprKind::Literal(Literal::Int(_) | Literal::Float(_))
+                    )
+                )
+                || matches!(
+                    (op, &operand.kind),
+                    (
                         UnaryOp::Neg | UnaryOp::Pos,
                         ExprKind::Unary {
                             op: UnaryOp::Neg | UnaryOp::Pos,
@@ -249,6 +256,8 @@ fn write_escaped_string(s: &str, out: &mut String) {
 
 const fn expr_prec(kind: &ExprKind) -> u8 {
     match kind {
+        ExprKind::Literal(Literal::Int(value)) if *value < 0 => 100,
+        ExprKind::Literal(Literal::Float(value)) if value.is_sign_negative() => 100,
         ExprKind::Literal(_)
         | ExprKind::Ident(_)
         | ExprKind::Call { .. }
@@ -269,7 +278,9 @@ const fn binary_prec(op: BinaryOp) -> u8 {
         BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => 60,
         BinaryOp::Shl | BinaryOp::Shr => 70,
         BinaryOp::Add | BinaryOp::Sub => 80,
-        BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => 90,
+        BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod | BinaryOp::FloorDiv | BinaryOp::FloorMod => {
+            90
+        }
     }
 }
 
@@ -278,6 +289,8 @@ const fn binary_op_str(op: BinaryOp) -> &'static str {
         BinaryOp::Mul => "*",
         BinaryOp::Div => "/",
         BinaryOp::Mod => "MOD",
+        BinaryOp::FloorDiv => "DIV_FLOOR",
+        BinaryOp::FloorMod => "MOD_FLOOR",
         BinaryOp::Add => "+",
         BinaryOp::Sub => "-",
         BinaryOp::Shl => "SHL",

@@ -1137,7 +1137,9 @@ impl<'a> Lowerer<'a> {
                     else {
                         continue;
                     };
-                    let scope = if *is_const || *is_constexpr {
+                    let scope = if *is_constexpr
+                        || (*is_const && !(ty.is_pointer && array_len.is_some()))
+                    {
                         StorageScope::Const
                     } else {
                         StorageScope::Var
@@ -2210,7 +2212,8 @@ impl<'a> Lowerer<'a> {
         }
         let len = u32::try_from(len_i128).unwrap_or(1);
         // `char buf[N]` -> `STRING[N]` (except bare parameter array if desired; keep `STRING[N]` consistent!)
-        let is_plain_char = spec.words.len() == 1
+        let is_plain_char = !spec.is_pointer
+            && spec.words.len() == 1
             && spec.words.first().map(String::as_str) == Some("char")
             && !is_param;
         if is_plain_char {
@@ -5111,7 +5114,13 @@ impl<'a> Lowerer<'a> {
                     Some(bool_ty),
                 )
             }
-            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
+            BinaryOp::Add
+            | BinaryOp::Sub
+            | BinaryOp::Mul
+            | BinaryOp::Div
+            | BinaryOp::Mod
+            | BinaryOp::FloorDiv
+            | BinaryOp::FloorMod => {
                 let (l_asl, l_ty) = self.lower_expr(left, expected, scopes);
                 let (r_asl, r_ty) = self.lower_expr(right, l_ty.as_ref().or(expected), scopes);
                 if let (Some(lt), Some(rt)) = (&l_ty, &r_ty) {
@@ -6983,6 +6992,8 @@ fn eval_const_cpp_int(
                 BinaryOp::Mul => l.checked_mul(r),
                 BinaryOp::Div => l.checked_div(r),
                 BinaryOp::Mod => l.checked_rem(r),
+                BinaryOp::FloorDiv => dendri_ast::numeric::floor_div_rem(l, r).map(|(q, _)| q),
+                BinaryOp::FloorMod => dendri_ast::numeric::floor_div_rem(l, r).map(|(_, r)| r),
                 BinaryOp::Shl => u32::try_from(r).ok().and_then(|s| l.checked_shl(s)),
                 BinaryOp::Shr => u32::try_from(r).ok().and_then(|s| l.checked_shr(s)),
                 BinaryOp::BitAnd => Some(l & r),
@@ -7038,6 +7049,8 @@ fn eval_const_asl_int(expr: &Expr) -> Option<i128> {
                 BinaryOp::Mul => l.checked_mul(r),
                 BinaryOp::Div => l.checked_div(r),
                 BinaryOp::Mod => l.checked_rem(r),
+                BinaryOp::FloorDiv => dendri_ast::numeric::floor_div_rem(l, r).map(|(q, _)| q),
+                BinaryOp::FloorMod => dendri_ast::numeric::floor_div_rem(l, r).map(|(_, r)| r),
                 BinaryOp::Shl
                 | BinaryOp::Shr
                 | BinaryOp::Lt

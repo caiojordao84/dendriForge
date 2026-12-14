@@ -9,7 +9,7 @@ use dendri_ast::CommentStyle;
 use dendri_frontend_core::comments::{
     RawComment, lex_nested_paren_comment, merge_contiguous_leading_comments,
 };
-use dendri_frontend_core::cursor::{Cursor, LineIndex, is_ident_continue, is_ident_start};
+use dendri_frontend_core::cursor::{Cursor, LineIndex, is_ident_start};
 use dendri_span::{Diagnostic, ErrorCode, Span};
 
 /// Lexical token kinds in the canonical IEC 60848 / IEC 61131-3 SFC grammar.
@@ -469,12 +469,11 @@ fn lex_time_literal(
     for _ in 0..prefix_len {
         let _ = cur.bump();
     }
-    let body_start = cur.pos();
-    let _ = cur.eat_while(is_ident_continue);
+    let (body, value) = dendri_expr::duration::scan_duration(cur.remaining());
+    let _ = cur.eat_str(body);
     let full = cur.slice_from(start);
-    let body = cur.source().get(body_start..cur.pos()).unwrap_or("");
     let span = cur.span_from(start);
-    let total_us = parse_iec_duration_us(body).ok_or_else(|| {
+    let total_us = value.ok_or_else(|| {
         syntax_err(
             board_id,
             span,
@@ -484,136 +483,20 @@ fn lex_time_literal(
     Ok(TokenKind::TimeUs(total_us))
 }
 
-fn parse_iec_duration_us(body: &str) -> Option<i64> {
-    if body.is_empty() {
-        return None;
-    }
-    let bytes = body.as_bytes();
-    let mut i = 0usize;
-    let mut total: i64 = 0;
-    let mut parsed_any = false;
-
-    while i < bytes.len() {
-        let num_start = i;
-        while bytes
-            .get(i)
-            .is_some_and(|b| b.is_ascii_digit() || *b == b'_')
-        {
-            i = i.saturating_add(1);
-        }
-        if i == num_start {
-            return None;
-        }
-        let cleaned: String = body
-            .get(num_start..i)?
-            .chars()
-            .filter(|&c| c != '_')
-            .collect();
-        let amount: i64 = cleaned.parse().ok()?;
-
-        let unit_start = i;
-        while bytes.get(i).is_some_and(u8::is_ascii_alphabetic) {
-            i = i.saturating_add(1);
-        }
-        let unit = body.get(unit_start..i)?;
-        let mult: i64 = match unit {
-            "us" | "US" => 1,
-            "ms" | "MS" => 1_000,
-            "s" | "S" => 1_000_000,
-            "m" | "M" => 60_000_000,
-            "h" | "H" => 3_600_000_000,
-            "d" | "D" => 86_400_000_000,
-            _ => return None,
-        };
-        let term = amount.checked_mul(mult)?;
-        total = total.checked_add(term)?;
-        parsed_any = true;
-    }
-
-    parsed_any.then_some(total)
-}
-
 fn lex_double_string(cur: &mut Cursor<'_>, board_id: &str) -> Result<TokenKind, Diagnostic> {
-    let start = cur.pos();
-    let _ = cur.bump(); // opening '"'
-    let mut out = String::new();
-    while let Some(ch) = cur.bump() {
-        match ch {
-            '"' => return Ok(TokenKind::String(out)),
-            '\\' => {
-                let esc_start = cur.pos().saturating_sub(1);
-                let Some(esc) = cur.bump() else {
-                    return Err(syntax_err(
-                        board_id,
-                        cur.span_from(start),
-                        "unterminated string literal",
-                    ));
-                };
-                match esc {
-                    '"' => out.push('"'),
-                    '\\' => out.push('\\'),
-                    'n' => out.push('\n'),
-                    'r' => out.push('\r'),
-                    't' => out.push('\t'),
-                    '0' => out.push('\0'),
-                    'u' => {
-                        if cur.bump() != Some('{') {
-                            return Err(syntax_err(
-                                board_id,
-                                cur.span_from(esc_start),
-                                "invalid unicode escape in string literal",
-                            ));
-                        }
-                        let hex_start = cur.pos();
-                        let _ = cur.eat_while(|c| c != '}' && c != '\n' && c != '\r');
-                        let hex_str = cur.source().get(hex_start..cur.pos()).unwrap_or("");
-                        if cur.bump() != Some('}') || hex_str.is_empty() || hex_str.len() > 6 {
-                            return Err(syntax_err(
-                                board_id,
-                                cur.span_from(esc_start),
-                                "invalid unicode escape in string literal",
-                            ));
-                        }
-                        let code = u32::from_str_radix(hex_str, 16).map_err(|_| {
-                            syntax_err(
-                                board_id,
-                                cur.span_from(esc_start),
-                                "invalid hex digits in unicode escape",
-                            )
-                        })?;
-                        let decoded = char::from_u32(code).ok_or_else(|| {
-                            syntax_err(
-                                board_id,
-                                cur.span_from(esc_start),
-                                "invalid unicode scalar in escape sequence",
-                            )
-                        })?;
-                        out.push(decoded);
-                    }
-                    _ => {
-                        return Err(syntax_err(
-                            board_id,
-                            cur.span_from(esc_start),
-                            format!("unknown escape sequence `\\{esc}` in string literal"),
-                        ));
-                    }
-                }
-            }
-            '\n' | '\r' => {
-                return Err(syntax_err(
-                    board_id,
-                    cur.span_from(start),
-                    "unterminated string literal before newline",
-                ));
-            }
-            other => out.push(other),
+    let source = cur.remaining();
+    let (value, consumed) = match dendri_expr::lexer::scan_quoted_string(source) {
+        Ok(string) => string,
+        Err(error) => {
+            let span = error.span().shift(cur.pos_u32());
+            // Continue after the offending token prefix without crossing UTF-8 boundaries.
+            let prefix = source.get(..error.span().end as usize).unwrap_or_default();
+            let _ = cur.eat_str(prefix);
+            return Err(syntax_err(board_id, span, error.to_string()));
         }
-    }
-    Err(syntax_err(
-        board_id,
-        cur.span_from(start),
-        "unterminated string literal at EOF",
-    ))
+    };
+    let _ = cur.eat_str(source.get(..consumed).unwrap_or_default());
+    Ok(TokenKind::String(value))
 }
 
 fn lex_single_string(cur: &mut Cursor<'_>, board_id: &str) -> Result<TokenKind, Diagnostic> {

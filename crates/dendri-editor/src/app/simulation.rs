@@ -1,10 +1,13 @@
 //! Simulation window: registry parts, orthogonal canvas, interactive wiring,
 //! SPICE-backed actuators, live voltage oscilloscope, and scene outline.
 
-use super::DendriEditorApp;
 use super::live::ElectricalTelemetry;
+use super::{BoardPicker, DendriEditorApp, SimulationStart};
 use crate::theme::{self, MIN_TARGET_PX, RADIUS_SM};
-use dendri_ast::{BoardLayout, ComponentInstance, Project, Wire, WireSignal};
+use dendri_ast::{
+    AuthoringLanguage, BoardLayout, CommentAnchor, ComponentInstance, ExecutionKind, Project,
+    SourceProgram, Wire, WireSignal,
+};
 use dendri_canvas::{
     Camera, Hit, Ink, LogicLevel, PaintOp, PartTemplate, Scene, Selection, TemplatePin, ViewMode,
 };
@@ -18,6 +21,28 @@ use std::sync::Arc;
 
 const MAX_TRACE_SAMPLES: usize = 64;
 const TIMEBASES: [&str; 3] = ["1 ms/div", "10 ms/div", "50 ms/div"];
+const BOARD_CHOICES: [(&str, &str, ExecutionKind); 4] = [
+    (
+        "arduino-uno-r3",
+        "Arduino Uno R3",
+        ExecutionKind::Cooperative,
+    ),
+    (
+        "esp32-devkitc-v4",
+        "ESP32 DevKitC v4",
+        ExecutionKind::Cooperative,
+    ),
+    (
+        "raspberry-pi-pico",
+        "Raspberry Pi Pico",
+        ExecutionKind::Cooperative,
+    ),
+    (
+        "plc-1200-open-1214",
+        "PLC 1200 Open 1214",
+        ExecutionKind::PlcScan,
+    ),
+];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ProbeTab {
@@ -28,6 +53,7 @@ enum ProbeTab {
 pub(super) struct Simulation {
     templates: BTreeMap<String, PartTemplate>,
     scene: Scene,
+    routes: dendri_canvas::RouteCache,
     camera: Camera,
     snapshot: Option<Arc<SimSnapshot>>,
     telemetry: Option<Arc<ElectricalTelemetry>>,
@@ -54,6 +80,7 @@ impl Simulation {
         Self {
             templates: BTreeMap::new(),
             scene: Scene::new(),
+            routes: dendri_canvas::RouteCache::default(),
             camera: Camera::default(),
             snapshot: None,
             telemetry: None,
@@ -74,6 +101,11 @@ impl Simulation {
             trace_history: VecDeque::new(),
             voltage_history: VecDeque::new(),
         }
+    }
+
+    fn hit_test(&mut self, x: i32, y: i32) -> Hit {
+        let routes = self.routes.resolve(&self.scene);
+        self.scene.hit_test_routed(routes, x, y)
     }
 
     pub(super) fn clear_snapshot(&mut self) {
@@ -339,6 +371,162 @@ impl Simulation {
 }
 
 impl DendriEditorApp {
+    pub(super) fn open_board_picker(&mut self, start: Option<SimulationStart>) {
+        if self.session.project().is_some() {
+            self.board_picker = Some(BoardPicker {
+                start,
+                use_project_code: true,
+                error: None,
+            });
+        }
+    }
+
+    pub(super) fn pick_simulation_board(&mut self, ctx: &egui::Context) {
+        let Some(mut picker) = self.board_picker.take() else {
+            return;
+        };
+        let Some(project) = self.session.project() else {
+            return;
+        };
+        let has_code = project.source.is_some();
+        let can_run_circuit = picker.start.is_some()
+            && (!project.components.is_empty() || !project.boards.is_empty());
+        let response = egui::Modal::new(egui::Id::unique("choose_project_board")).show(ctx, |ui| {
+            ui.heading("Choose a board");
+            if has_code {
+                ui.checkbox(
+                    &mut picker.use_project_code,
+                    "Use project code on this board",
+                );
+            }
+            let mut selected = None;
+            for (profile, name, _) in BOARD_CHOICES {
+                if ui.button(name).clicked() {
+                    selected = Some(profile);
+                }
+            }
+            if let Some(error) = &picker.error {
+                ui.label(error);
+            }
+            let circuit_only = can_run_circuit && ui.button("Simulate circuit only").clicked();
+            (selected, circuit_only, ui.button("Cancel").clicked())
+        });
+        let (selected, circuit_only, cancel) = response.inner;
+        if cancel || response.should_close() {
+            return;
+        }
+        if circuit_only {
+            if let Some(start) = picker.start {
+                self.start_simulation(start);
+            }
+            return;
+        }
+        if let Some(profile) = selected {
+            match self.place_project_board(profile, picker.use_project_code) {
+                Ok(_) => {
+                    if let Some(start) = picker.start {
+                        self.start_simulation(start);
+                    }
+                    return;
+                }
+                Err(error) => picker.error = Some(error),
+            }
+        }
+        self.board_picker = Some(picker);
+    }
+
+    fn place_project_board(
+        &mut self,
+        profile: &str,
+        use_project_code: bool,
+    ) -> Result<String, String> {
+        let (_, _, execution) = BOARD_CHOICES
+            .into_iter()
+            .find(|(id, _, _)| *id == profile)
+            .ok_or_else(|| format!("Unknown board profile `{profile}`"))?;
+        let mut project = self
+            .session
+            .project()
+            .cloned()
+            .ok_or("Open a project first")?;
+        let source = if use_project_code {
+            project.source.take()
+        } else {
+            None
+        };
+        let moved_source = source.is_some();
+        let mut board = source.as_deref().map_or_else(
+            || SourceProgram::default().to_document_board(),
+            SourceProgram::to_document_board,
+        );
+        let used_ids: BTreeSet<_> = project
+            .boards
+            .iter()
+            .map(|board| board.id.as_str())
+            .chain(
+                project
+                    .components
+                    .iter()
+                    .map(|component| component.id.as_str()),
+            )
+            .collect();
+        let stem = profile.replace('-', "_");
+        let id = (1_u32..)
+            .map(|index| format!("{stem}_{index}"))
+            .find(|id| !used_ids.contains(id.as_str()))
+            .ok_or("Could not allocate a board ID")?;
+        board.id = id.clone();
+        board.profile = profile.to_owned();
+        board.execution = execution;
+        board.scan_period_us = (execution == ExecutionKind::PlcScan).then_some(10_000);
+        if !moved_source {
+            board.authoring_language = if execution == ExecutionKind::PlcScan {
+                AuthoringLanguage::St
+            } else {
+                AuthoringLanguage::Cpp
+            };
+        }
+        board.layout.x = project
+            .boards
+            .iter()
+            .map(|board| board.layout.x + 332.0)
+            .fold(48.0, f64::max);
+        board.layout.y = 48.0;
+        for comment in &mut board.comments {
+            if let CommentAnchor::Board { id: anchor } = &mut comment.anchor
+                && anchor == SourceProgram::DOCUMENT_ID
+            {
+                anchor.clone_from(&id);
+            }
+        }
+        project.boards.push(board);
+        let (diagnostics, validated) = dendri_validate::validate_for_execution(
+            &project,
+            super::files::execution_catalog(),
+            &dendri_validate::ValidateOptions::default(),
+        );
+        if validated.is_none() {
+            return Err(diagnostics
+                .all()
+                .iter()
+                .filter(|diagnostic| diagnostic.severity == dendri_span::Severity::Error)
+                .map(|diagnostic| diagnostic.message.as_str())
+                .collect::<Vec<_>>()
+                .join("\n"));
+        }
+        if moved_source {
+            self.code.project_code_moved_to(&id);
+        }
+        self.session.install_project(project);
+        self.session
+            .focus_board(&id)
+            .map_err(|error| error.to_string())?;
+        self.simulation
+            .sync_project(self.session.project(), self.session.simulation_generation());
+        self.simulation.scene.select(Selection::Part(id.clone()));
+        Ok(id)
+    }
+
     pub(super) fn paint_simulation(&mut self, ui: &mut egui::Ui) {
         self.prepare_simulation();
         let (x, y, zoom) = self.simulation.readout();
@@ -397,10 +585,11 @@ impl DendriEditorApp {
                 }
             }
         }
-        let generation = self.session.project_generation();
+        let generation = self.session.simulation_generation();
+        let rebuild = self.simulation.bound_generation != generation;
         self.simulation
             .sync_project(self.session.project(), generation);
-        if let Some(snapshot) = self.simulation.snapshot.clone() {
+        if rebuild && let Some(snapshot) = self.simulation.snapshot.clone() {
             let time_us = snapshot.time_us;
             let mut levels = BTreeMap::new();
             for (id, board) in &snapshot.boards {
@@ -534,7 +723,7 @@ impl DendriEditorApp {
             egui::ScrollArea::vertical()
                 .id_salt("sim_outline_scroll")
                 .max_height(ui.available_height().max(40.0))
-                .show(ui, |ui| {
+                .show_viewport(ui, |ui, viewport| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     let entries = self.simulation.scene.outline();
                     if entries.is_empty() {
@@ -544,20 +733,30 @@ impl DendriEditorApp {
                                 .color(theme::to_color32(colors.text_muted)),
                         );
                     }
-                    for entry in &entries {
-                        if theme::selectable_row(
-                            ui,
-                            &entry.name,
-                            entry.selected,
-                            false,
-                            colors.bg_surface,
-                            colors,
-                        )
-                        .clicked()
-                        {
-                            self.simulation.scene.select(entry.target.clone());
-                        }
+                    let row_height = theme::MIN_TARGET_PX.max(ui.spacing().interact_size.y);
+                    let stride = row_height + ui.spacing().item_spacing.y;
+                    let first = ((viewport.min.y / stride).floor() as usize).min(entries.len());
+                    let end = ((viewport.max.y / stride).ceil() as usize)
+                        .saturating_add(1)
+                        .clamp(first, entries.len());
+                    ui.add_space(first as f32 * stride);
+                    for (index, entry) in entries.iter().enumerate().take(end).skip(first) {
+                        ui.push_id(("simulation_outline_row", index), |ui| {
+                            if theme::selectable_row(
+                                ui,
+                                &entry.name,
+                                entry.selected,
+                                false,
+                                colors.bg_surface,
+                                colors,
+                            )
+                            .clicked()
+                            {
+                                self.simulation.scene.select(entry.target.clone());
+                            }
+                        });
                     }
+                    ui.add_space((entries.len() - end) as f32 * stride);
                     ui.add_space(6.0);
                     ui.separator();
                     ui.add_space(4.0);
@@ -636,10 +835,10 @@ impl DendriEditorApp {
             self.simulation.scene.place_next(&template);
             return;
         };
-        let is_board_profile = profile_id.starts_with("arduino-") || profile_id.starts_with("plc-");
-        if is_board_profile {
-            // Board profiles stay canvas-only unless authored via Hardware menu.
-            self.simulation.scene.place_next(&template);
+        if BOARD_CHOICES.iter().any(|(id, _, _)| *id == profile_id) {
+            if let Err(error) = self.place_project_board(profile_id, true) {
+                self.notice = Some(error);
+            }
             return;
         }
         let stem: String = profile_id
@@ -679,7 +878,7 @@ impl DendriEditorApp {
         });
         self.session.install_project(project);
         self.simulation
-            .sync_project(self.session.project(), self.session.project_generation());
+            .sync_project(self.session.project(), self.session.simulation_generation());
         self.simulation.scene.select(Selection::Part(id));
     }
 
@@ -752,7 +951,7 @@ impl DendriEditorApp {
         });
         self.session.install_project(project);
         self.simulation
-            .sync_project(self.session.project(), self.session.project_generation());
+            .sync_project(self.session.project(), self.session.simulation_generation());
         self.simulation.scene.select(Selection::Wire(wire_id));
         self.push_toast(&format!("Wired {from} -> {to}"));
         true
@@ -765,7 +964,7 @@ impl DendriEditorApp {
         let saved_selection = self.simulation.scene.selection().clone();
         self.simulation.view_mode = mode;
         self.simulation.bound_generation = u64::MAX;
-        let generation = self.session.project_generation();
+        let generation = self.session.simulation_generation();
         self.simulation
             .sync_project(self.session.project(), generation);
         self.simulation.scene.select(saved_selection);
@@ -859,7 +1058,7 @@ impl DendriEditorApp {
                 if project.wires.len() < before {
                     self.session.install_project(project);
                     self.simulation
-                        .sync_project(self.session.project(), self.session.project_generation());
+                        .sync_project(self.session.project(), self.session.simulation_generation());
                     self.push_toast(&format!("Deleted wire {wire_id}"));
                 }
             }
@@ -878,7 +1077,7 @@ impl DendriEditorApp {
                         .retain(|w| !w.from.starts_with(&prefix) && !w.to.starts_with(&prefix));
                     self.session.install_project(project);
                     self.simulation
-                        .sync_project(self.session.project(), self.session.project_generation());
+                        .sync_project(self.session.project(), self.session.simulation_generation());
                     self.push_toast(&format!("Deleted component {part_id}"));
                 }
             }
@@ -911,7 +1110,7 @@ impl DendriEditorApp {
                 .camera
                 .screen_to_world(f64::from(local.x), f64::from(local.y));
             if let (Some(x), Some(y)) = (round_i32(world_x), round_i32(world_y))
-                && let Hit::Part { id } = self.simulation.scene.hit_test(x, y)
+                && let Hit::Part { id } = self.simulation.hit_test(x, y)
                 && let Some(part) = self.simulation.scene.part(&id)
             {
                 let offset = (
@@ -978,7 +1177,7 @@ impl DendriEditorApp {
                 .camera
                 .screen_to_world(f64::from(local.x), f64::from(local.y));
             if let (Some(x), Some(y)) = (round_i32(world_x), round_i32(world_y)) {
-                let hit = self.simulation.scene.hit_test(x, y);
+                let hit = self.simulation.hit_test(x, y);
                 match hit.clone() {
                     Hit::Terminal { part, port } => {
                         if let Some((a_part, a_port)) = self.simulation.wiring_from.take() {
@@ -999,7 +1198,7 @@ impl DendriEditorApp {
                             .project()
                             .is_some_and(|proj| proj.boards.iter().any(|b| b.id == id))
                         {
-                            let _ = self.session.focus_board(&id);
+                            let _ = self.session.inspect_board(&id);
                         }
                         self.toggle_actuator_if_applicable(&id);
                         self.simulation.scene.select(Selection::Part(id));
@@ -1018,11 +1217,13 @@ impl DendriEditorApp {
 
         let view_w = round_i32(f64::from(rect.width())).unwrap_or(1).max(1);
         let view_h = round_i32(f64::from(rect.height())).unwrap_or(1).max(1);
-        let ops = dendri_canvas::paint_ops(
+        let routes = self.simulation.routes.resolve(&self.simulation.scene);
+        let ops = dendri_canvas::paint_ops_routed(
             &self.simulation.scene,
             &self.simulation.camera,
             view_w,
             view_h,
+            routes,
         );
         let canvas = theme::canvas_palette_of(ui.ctx(), self.prefs.canvas_follows_theme);
         paint_ops(ui, rect, &self.simulation.camera, &ops, &canvas);
@@ -1883,6 +2084,7 @@ fn paint_step_trace(
 
 fn paint_ops(ui: &egui::Ui, rect: Rect, camera: &Camera, ops: &[PaintOp], canvas: &ThemePalette) {
     let painter = ui.painter_at(rect);
+    let clip = painter.clip_rect();
     for op in ops {
         match op {
             PaintOp::Backdrop => {
@@ -1905,7 +2107,9 @@ fn paint_ops(ui: &egui::Ui, rect: Rect, camera: &Camera, ops: &[PaintOp], canvas
                 selected,
                 artwork,
             } => {
-                if let Some(body) = bounds(rect.min, camera, corners) {
+                if let Some(body) = bounds(rect.min, camera, corners)
+                    && clip.intersects(body)
+                {
                     if let Some(art) = artwork
                         && let Some(handle) = part_texture(ui.ctx(), art)
                     {
@@ -1956,11 +2160,11 @@ fn paint_ops(ui: &egui::Ui, rect: Rect, camera: &Camera, ops: &[PaintOp], canvas
                 );
             }
             PaintOp::Jump { at, class } => {
-                painter.circle_stroke(
-                    screen(rect.min, camera, *at),
-                    4.0,
-                    Stroke::new(1.5, ink(Ink::Pin(*class), canvas)),
-                );
+                let pos = screen(rect.min, camera, *at);
+                if !clip.expand(8.0).contains(pos) {
+                    continue;
+                }
+                painter.circle_stroke(pos, 4.0, Stroke::new(1.5, ink(Ink::Pin(*class), canvas)));
             }
             PaintOp::Junction { at, class }
             | PaintOp::PinMark {
@@ -1968,27 +2172,23 @@ fn paint_ops(ui: &egui::Ui, rect: Rect, camera: &Camera, ops: &[PaintOp], canvas
                 class,
                 selected: false,
             } => {
-                painter.circle_filled(
-                    screen(rect.min, camera, *at),
-                    4.0,
-                    ink(Ink::Pin(*class), canvas),
-                );
+                let pos = screen(rect.min, camera, *at);
+                if !clip.expand(8.0).contains(pos) {
+                    continue;
+                }
+                painter.circle_filled(pos, 4.0, ink(Ink::Pin(*class), canvas));
             }
             PaintOp::PinMark {
                 at,
                 class,
                 selected: true,
             } => {
-                painter.circle_filled(
-                    screen(rect.min, camera, *at),
-                    4.0,
-                    ink(Ink::Pin(*class), canvas),
-                );
-                painter.circle_stroke(
-                    screen(rect.min, camera, *at),
-                    6.0,
-                    Stroke::new(2.0, ink(Ink::Selection, canvas)),
-                );
+                let pos = screen(rect.min, camera, *at);
+                if !clip.expand(8.0).contains(pos) {
+                    continue;
+                }
+                painter.circle_filled(pos, 4.0, ink(Ink::Pin(*class), canvas));
+                painter.circle_stroke(pos, 6.0, Stroke::new(2.0, ink(Ink::Selection, canvas)));
             }
         }
     }
@@ -2004,9 +2204,17 @@ fn draw_wire(
 ) {
     let mut previous = None;
     for point in points {
-        if let Some(prev) = previous {
+        let start = previous.replace(*point);
+        if let Some(prev) = start {
             let a = screen(origin, camera, prev);
             let b = screen(origin, camera, *point);
+            if !painter
+                .clip_rect()
+                .expand(2.0)
+                .intersects(Rect::from_two_pos(a, b))
+            {
+                continue;
+            }
             match level {
                 LogicLevel::High => {
                     painter.line_segment([a, b], Stroke::new(2.0, color));
@@ -2015,7 +2223,6 @@ fn draw_wire(
                 LogicLevel::Idle => dashed(painter, a, b, color, 3.0),
             }
         }
-        previous = Some(*point);
     }
 }
 
@@ -2204,6 +2411,187 @@ mod tests {
         );
     }
 
+    fn wait_for_live(app: &mut DendriEditorApp, ready: impl Fn(&DendriEditorApp) -> bool) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        while std::time::Instant::now() < deadline {
+            app.poll_live(None);
+            if ready(app) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        false
+    }
+
+    #[test]
+    #[cfg(feature = "performance-benchmarks")]
+    fn desktop_project_scaling() {
+        use std::fmt::Write as _;
+        use std::time::Instant;
+
+        fn measure(
+            label: &str,
+            size: usize,
+            harness: &mut egui_kittest::Harness<'_, DendriEditorApp>,
+            mut change: impl FnMut(&mut DendriEditorApp, usize),
+        ) -> u128 {
+            let mut timings = Vec::new();
+            for index in 0..55 {
+                let started = Instant::now();
+                change(harness.state_mut(), index);
+                harness.run_steps(1);
+                if index >= 4 {
+                    timings.push(started.elapsed().as_micros());
+                }
+            }
+            timings.sort_unstable();
+            let [p50, p95, p99] =
+                [25, 48, 50].map(|index| timings.get(index).copied().unwrap_or(0));
+            println!("desktop {label} size={size} p50_us={p50} p95_us={p95} p99_us={p99}");
+            p50
+        }
+
+        for size in [32, 256] {
+            let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+            let mut fixture = String::from(include_str!(
+                "../../../../assets/templates/uno-button-led.toml"
+            ));
+            for index in 0..=size {
+                writeln!(
+                    fixture,
+                    r#"
+[[components]]
+id = "scale_{index}"
+profile = "resistor"
+
+[components.layout]
+x = {}
+y = {}
+"#,
+                    96 + (index % 16) * 144,
+                    192 + (index / 16) * 96
+                )
+                .unwrap();
+                if index > 0 {
+                    writeln!(
+                        fixture,
+                        r#"
+[[wires]]
+id = "link_{index}"
+from = "scale_{}.2"
+to = "scale_{index}.1"
+signal = "analog"
+"#,
+                        index - 1
+                    )
+                    .unwrap();
+                }
+            }
+            let project = dendri_project::load_project_str(&fixture, None).unwrap();
+            let mut harness = egui_kittest::Harness::builder()
+                .with_size(egui::vec2(1280.0, 800.0))
+                .build_eframe(|_| {
+                    let mut app = app();
+                    app.session.install_project(project);
+                    app.load_registry(&assets);
+                    app.perform(Action::OpenSimulation);
+                    app
+                });
+            let _ = harness.run_ok();
+            assert!(harness.state().simulation.scene.part("scale_0").is_some());
+
+            let cached = measure("idle_cached", size, &mut harness, |_, _| {});
+            let rerouted = measure("idle_rerouted", size, &mut harness, |app, _| {
+                app.simulation.routes = dendri_canvas::RouteCache::default();
+            });
+            if size == 256 {
+                println!(
+                    "desktop route_cache_speedup={:.2}x",
+                    rerouted as f64 / cached.max(1) as f64
+                );
+            }
+            measure("drag", size, &mut harness, |app, index| {
+                let offset = if index % 2 == 0 { 0 } else { 48 };
+                app.simulation
+                    .scene
+                    .move_part("scale_0", 96 + offset, 192)
+                    .unwrap();
+            });
+            measure("zoom", size, &mut harness, |app, index| {
+                let scale = if index % 2 == 0 { 1.1 } else { 1.0 / 1.1 };
+                app.simulation.camera.zoom_at(300.0, 200.0, scale);
+            });
+            measure("maximize", size, &mut harness, |app, _| {
+                app.perform(Action::Maximize);
+            });
+
+            harness.state_mut().perform(Action::OpenCodeStudio);
+            let _ = harness.run_ok();
+            let mut code = "#include <Arduino.h>\n".to_owned();
+            for index in 0..size {
+                writeln!(code, "int counter_{index} = {index};").unwrap();
+            }
+            let sketches = [0, 1].map(|value| {
+                format!(
+                    "{code}void setup() {{}}\nvoid loop() {{ counter_0 = {value}; delay(1); }}\n"
+                )
+            });
+            measure("edit", size, &mut harness, |app, index| {
+                app.code.apply_cpp(&sketches[index % 2]).unwrap();
+                app.publish_code();
+            });
+            measure("reapply", size, &mut harness, |app, _| {
+                app.code.apply_cpp(&sketches[0]).unwrap();
+                app.publish_code();
+            });
+        }
+    }
+
+    #[test]
+    fn desktop_default_starter_pushbutton_drives_d13_and_the_led() {
+        let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let mut app = app();
+        app.finish_startup(Some(assets.clone()));
+        app.load_registry(&assets);
+        app.prepare_simulation();
+        for part in ["uno", "pb_btn", "r_led", "led_status"] {
+            assert!(app.simulation.scene.part(part).is_some(), "{part}");
+        }
+
+        app.perform(Action::Play);
+        for pressed in [false, true, false] {
+            if pressed || app.simulation.pressed_actuators.contains("pb_btn") {
+                app.toggle_actuator_if_applicable("pb_btn");
+            }
+            assert!(
+                wait_for_live(&mut app, |app| {
+                    let Some(tel) = app.simulation.telemetry() else {
+                        return false;
+                    };
+                    let (Some(d2), Some(d13), Some(led)) = (
+                        tel.pin_voltages.get("uno.D2"),
+                        tel.pin_voltages.get("uno.D13"),
+                        tel.components.get("led_status"),
+                    ) else {
+                        return false;
+                    };
+                    if pressed {
+                        *d2 < 0.1
+                            && *d13 > 4.5
+                            && (7.0..11.0).contains(&led.current_ma)
+                            && led.luminosity > 0.3
+                            && !led.burned
+                    } else {
+                        *d2 > 4.5 && *d13 < 0.1 && led.luminosity < 1e-3
+                    }
+                }),
+                "D2, D13 and LED telemetry when pressed={pressed}: {:?}",
+                app.simulation.telemetry(),
+            );
+        }
+        app.perform(Action::Pause);
+    }
+
     #[test]
     fn uno_plc_cell_spice_end_to_end_actuation_and_voltage_telemetry() {
         let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets");
@@ -2219,22 +2607,9 @@ mod tests {
         assert!(app.simulation.scene.part("lamp_pilot").is_some());
 
         app.perform(Action::Play);
-        let wait_for =
-            |app: &mut DendriEditorApp, pred: &dyn Fn(&DendriEditorApp) -> bool| -> bool {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
-                while std::time::Instant::now() < deadline {
-                    app.poll_live(None);
-                    if pred(app) {
-                        return true;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(15));
-                }
-                false
-            };
-
         // 1. Wait for live SPICE voltage telemetry to arrive.
         assert!(
-            wait_for(&mut app, &|a| a
+            wait_for_live(&mut app, |a| a
                 .simulation
                 .telemetry()
                 .is_some_and(|t| t.pin_voltages.contains_key("plc.Ia.0"))),
@@ -2254,7 +2629,7 @@ mod tests {
         // 2. First physical press of pb_start (24V switch closes -> plc.Ia.0 ~ 24V, CV = 1).
         app.toggle_actuator_if_applicable("pb_start");
         assert!(
-            wait_for(&mut app, &|a| a
+            wait_for_live(&mut app, |a| a
                 .simulation
                 .telemetry()
                 .and_then(|t| t.pin_voltages.get("plc.Ia.0"))
@@ -2262,7 +2637,7 @@ mod tests {
             "closing pb_start should drive plc.Ia.0 to ~24V"
         );
         assert!(
-            wait_for(&mut app, &|a| a
+            wait_for_live(&mut app, |a| a
                 .simulation
                 .fb_overlays("plc")
                 .get("start_cnt")
@@ -2274,7 +2649,7 @@ mod tests {
         // 3. Release pb_start -> plc.Ia.0 drops back near 0V.
         app.toggle_actuator_if_applicable("pb_start");
         assert!(
-            wait_for(&mut app, &|a| a
+            wait_for_live(&mut app, |a| a
                 .simulation
                 .telemetry()
                 .and_then(|t| t.pin_voltages.get("plc.Ia.0"))
@@ -2285,7 +2660,7 @@ mod tests {
         // 4. Second press -> CTU reaches PV=2, Q=true, plc.Qa.0 ~ 24V, lamp_pilot lights up!
         app.toggle_actuator_if_applicable("pb_start");
         assert!(
-            wait_for(&mut app, &|a| a
+            wait_for_live(&mut app, |a| a
                 .simulation
                 .telemetry()
                 .and_then(|t| t.pin_voltages.get("plc.Qa.0"))
@@ -2345,6 +2720,7 @@ mod tests {
             .expect("proj")
             .components
             .iter()
+            .rev()
             .find(|c| c.profile == "resistor")
             .expect("resistor")
             .id

@@ -123,7 +123,7 @@ pub fn feature_matrix_entries() -> Vec<FeatureMatrixEntry> {
         ),
         entry(
             "Conformance",
-            "Negative fixtures for every frozen ErrorCode",
+            "Negative fixtures for frontend diagnostics",
             FeatureSupport::Full,
             "negative_fixtures_cover_every_sfc_error_code",
             "Verified 1:1 coverage of docs/lbc/sfc.md §1.5 ErrorCodes",

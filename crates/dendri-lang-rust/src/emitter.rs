@@ -24,7 +24,7 @@ use dendri_frontend_core::{
     check_program_foreign_export, relocate_inner_comments, render_comment_for_language,
     restore_eol,
 };
-use dendri_span::{Diagnostic, Span};
+use dendri_span::{Diagnostic, ErrorCode, Span};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Emits canonical zero-`unsafe` Edition 2024 Rust source text + non-fatal diagnostics.
@@ -32,6 +32,7 @@ pub(crate) fn emit_rust(
     bundle: &BoardProgramBundle,
     ctx: &BoardContext,
 ) -> Result<(String, Vec<Diagnostic>), Vec<Diagnostic>> {
+    dendri_frontend_core::check_template_export(&bundle.program, LanguageId::Rust, ctx)?;
     check_program_foreign_export(&bundle.program, LanguageId::Rust, ctx)?;
 
     let (projected_comments, mut diags) =
@@ -380,9 +381,21 @@ impl<'a> RustEmitter<'a> {
         for decl in &prog.data {
             if decl.scope == StorageScope::Const {
                 self.emit_leading(&decl.id, "", &mut out);
-                let ty = format_type_ref(&decl.ty);
+                let string_const = matches!(
+                    &decl.ty,
+                    TypeRef::Scalar {
+                        ty: ScalarType::String { .. }
+                    }
+                );
+                let ty = if string_const {
+                    "&'static str".to_owned()
+                } else {
+                    format_type_ref(&decl.ty)
+                };
                 let val = if let Some(init) = &decl.initial {
                     self.format_expr(init)?
+                } else if string_const {
+                    "\"\"".to_owned()
                 } else {
                     default_value_for_type(&decl.ty)
                 };
@@ -476,7 +489,18 @@ impl<'a> RustEmitter<'a> {
             }
             for decl in &non_const_data {
                 let val = if let Some(init) = &decl.initial {
-                    self.format_expr(init)?
+                    let value = self.format_expr(init)?;
+                    if matches!(
+                        &decl.ty,
+                        TypeRef::Scalar {
+                            ty: ScalarType::String { .. }
+                        }
+                    ) && matches!(&init.kind, ExprKind::Literal(Literal::String(_)))
+                    {
+                        format!("String::from({value})")
+                    } else {
+                        value
+                    }
                 } else {
                     default_value_for_type(&decl.ty)
                 };
@@ -1572,6 +1596,14 @@ impl<'a> RustEmitter<'a> {
                     BinaryOp::Mul => "*",
                     BinaryOp::Div => "/",
                     BinaryOp::Mod => "%",
+                    BinaryOp::FloorDiv | BinaryOp::FloorMod => {
+                        let lowered = dendri_frontend_core::numeric_emit::lower_floor_operator(*op, left, right)
+                            .ok_or_else(|| vec![Diagnostic::new(
+                                ErrorCode::ErrUnsupportedCapability,
+                                "cannot lower floor arithmetic with operands that may have side effects".to_owned(),
+                            ).with_board_id(&self.ctx.board_id)])?;
+                        return self.format_expr(&lowered);
+                    }
                     BinaryOp::Eq => "==",
                     BinaryOp::Ne => "!=",
                     BinaryOp::Lt => "<",
@@ -2133,6 +2165,7 @@ fn format_scalar_type(s: &ScalarType) -> &'static str {
         ScalarType::Real => "f32",
         ScalarType::Lreal => "f64",
         ScalarType::String { .. } => "String",
+        ScalarType::Template => "Template",
     }
 }
 
@@ -2166,6 +2199,7 @@ fn format_type_ref(ty: &TypeRef) -> String {
 
 fn default_value_for_type(ty: &TypeRef) -> String {
     match ty {
+        TypeRef::Scalar { ty: ScalarType::Template } => "Template::default()".to_owned(),
         TypeRef::Scalar {
             ty: ScalarType::Bool,
         } => "false".to_owned(),
@@ -2249,6 +2283,8 @@ fn escape_rust_string(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", u32::from(c))),
             other => out.push(other),
         }
     }

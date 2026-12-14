@@ -3,11 +3,12 @@
 
 use dendri_files::list_locked_templates;
 use dendri_project::load_project_str;
-use dendri_sim_kernel::{InputTimeline, KernelConfig, SimKernel};
+use dendri_sim_kernel::{ElectricalBackend, InputTimeline, KernelConfig, SimKernel};
 use dendri_span::Severity;
 use dendri_validate::{MemoryProfileCatalog, ValidateOptions, validate_project};
-use dendri_vm::{ElectricalDigitalLevel, Value};
+use dendri_vm::{AnalogReading, ElectricalDigitalLevel, Value};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 fn assets_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets")
@@ -114,4 +115,75 @@ fn uno_plc_cell_template_matches_independent_timing_oracle() {
         SimKernel::new(&project, KernelConfig::default(), build_timeline()).expect("kernel b");
     kernel_b.run_until(250_000).expect("replay 250ms");
     assert_eq!(kernel_b.snapshot(), snap_a);
+}
+
+#[derive(Default)]
+struct ShortPulse {
+    time_us: u64,
+    solves: Arc<Mutex<Vec<u64>>>,
+}
+
+impl ElectricalBackend for ShortPulse {
+    fn set_board_digital_out(&mut self, _: &str, _: &str, _: bool) {}
+    fn set_board_analog_out(&mut self, _: &str, _: &str, _: i32) {}
+    fn set_board_pwm_out(&mut self, _: &str, _: &str, _: u32) {}
+    fn set_external_digital(&mut self, _: &str, _: &str, _: ElectricalDigitalLevel) {}
+    fn clear_external_digital(&mut self, _: &str, _: &str) {}
+    fn set_external_analog(&mut self, _: &str, _: &str, _: AnalogReading) {}
+
+    fn solve_at(&mut self, time_us: u64) {
+        assert!(time_us >= self.time_us, "electrical time moved backwards");
+        self.time_us = time_us;
+        self.solves
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(time_us);
+    }
+
+    fn next_electrical_event_us(&self) -> Option<u64> {
+        [100, 110].into_iter().find(|time| *time > self.time_us)
+    }
+
+    fn read_board_digital_in(&self, board: &str, pin: &str) -> ElectricalDigitalLevel {
+        if board == "uno" && pin == "D2" && (100..110).contains(&self.time_us) {
+            ElectricalDigitalLevel::High
+        } else {
+            ElectricalDigitalLevel::Low
+        }
+    }
+
+    fn read_board_analog_in(&self, _: &str, _: &str) -> AnalogReading {
+        AnalogReading {
+            analog: 0,
+            status: dendri_ast::AnalogStatus::Ok,
+        }
+    }
+}
+
+#[test]
+fn backend_pulse_dispatches_one_irq_independent_of_observation_limits() {
+    let text = std::fs::read_to_string(assets_dir().join("templates/uno-plc-cell.toml")).unwrap();
+    let project = load_project_str(&text, None).unwrap();
+    let run = |limits: &[u64]| {
+        let pulse = ShortPulse::default();
+        let solves = Arc::clone(&pulse.solves);
+        let mut kernel = SimKernel::with_backend(
+            &project,
+            KernelConfig::default(),
+            InputTimeline::new(),
+            Box::new(pulse),
+        )
+        .unwrap();
+        for &limit in limits {
+            kernel.run_until(limit).unwrap();
+        }
+        assert_eq!(
+            kernel.board_global("uno", "btn_presses"),
+            Some(&Value::Dint(1))
+        );
+        let times = solves.lock().unwrap().clone();
+        assert!(times.contains(&100) && times.contains(&110));
+        (kernel.snapshot(), kernel.trace().clone(), times)
+    };
+    assert_eq!(run(&[1000]), run(&[25, 99, 100, 105, 110, 550, 1000]));
 }

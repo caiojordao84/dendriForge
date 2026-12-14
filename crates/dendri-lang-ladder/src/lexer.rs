@@ -417,71 +417,16 @@ impl<'a> LadderScanner<'a> {
     pub(crate) fn expect_string_lit(&mut self) -> Result<(String, Span), Diagnostic> {
         self.skip_trivia()?;
         let start = self.pos();
-        if !self.cursor.eat_char('"') {
-            return Err(self.syntax_error("expected string literal"));
-        }
-        let mut out = String::new();
-        while let Some(ch) = self.cursor.bump() {
-            match ch {
-                '"' => {
-                    let span = self.span_from(start);
-                    self.mark_code_end();
-                    return Ok((out, span));
-                }
-                '\\' => {
-                    let Some(esc) = self.cursor.bump() else {
-                        return Err(self.syntax_error_at(
-                            self.span_from(start),
-                            "unterminated escape sequence in string literal",
-                        ));
-                    };
-                    match esc {
-                        '"' => out.push('"'),
-                        '\\' => out.push('\\'),
-                        'n' => out.push('\n'),
-                        'r' => out.push('\r'),
-                        't' => out.push('\t'),
-                        '0' => out.push('\0'),
-                        'u' => {
-                            if !self.cursor.eat_char('{') {
-                                return Err(self.syntax_error_at(
-                                    self.span_from(start),
-                                    "expected `{` after `\\u` escape",
-                                ));
-                            }
-                            let hex = self.cursor.eat_while(|c| c.is_ascii_hexdigit());
-                            if !self.cursor.eat_char('}') || hex.is_empty() {
-                                return Err(self.syntax_error_at(
-                                    self.span_from(start),
-                                    "malformed `\\u{...}` escape in string literal",
-                                ));
-                            }
-                            let cp = u32::from_str_radix(hex, 16).map_err(|_| {
-                                self.syntax_error_at(
-                                    self.span_from(start),
-                                    "invalid hex codepoint in `\\u{...}` escape",
-                                )
-                            })?;
-                            let decoded = char::from_u32(cp).ok_or_else(|| {
-                                self.syntax_error_at(
-                                    self.span_from(start),
-                                    "invalid Unicode scalar value in `\\u{...}` escape",
-                                )
-                            })?;
-                            out.push(decoded);
-                        }
-                        other => {
-                            return Err(self.syntax_error_at(
-                                self.span_from(start),
-                                format!("unknown escape sequence `\\{other}` in string literal"),
-                            ));
-                        }
-                    }
-                }
-                c => out.push(c),
-            }
-        }
-        Err(self.syntax_error_at(self.span_from(start), "unterminated string literal"))
+        let source = self.cursor.remaining();
+        let (value, consumed) =
+            dendri_expr::lexer::scan_quoted_string(source).map_err(|error| {
+                self.syntax_error_at(error.span().shift(self.pos_u32()), error.to_string())
+            })?;
+        let _ = self
+            .cursor
+            .eat_str(source.get(..consumed).unwrap_or_default());
+        self.mark_code_end();
+        Ok((value, self.span_from(start)))
     }
 
     /// Attempts to consume a Ladder contact glyph (`| |`, `|/|`, `|P|`, `|N|`).
@@ -495,8 +440,8 @@ impl<'a> LadderScanner<'a> {
         let start = self.pos();
         let _ = self.cursor.bump(); // '|'
         let kind = match self.peek() {
-            Some(' ') => {
-                let _ = self.cursor.eat_while(|c| c == ' ');
+            Some(' ' | '\t') => {
+                self.cursor.skip_horizontal_whitespace();
                 if !self.cursor.eat_char('|') {
                     self.cursor.restore(cp);
                     return None;
@@ -546,8 +491,8 @@ impl<'a> LadderScanner<'a> {
         let start = self.pos();
         let _ = self.cursor.bump(); // '('
         let kind = match self.peek() {
-            Some(' ') => {
-                let _ = self.cursor.eat_while(|c| c == ' ');
+            Some(' ' | '\t') => {
+                self.cursor.skip_horizontal_whitespace();
                 if !self.cursor.eat_char(')') {
                     self.cursor.restore(cp);
                     return None;

@@ -5,22 +5,45 @@
 **Language ID:** `micropython` (`AuthoringLanguage::Micropython`, `LanguageId::Micropython`)
 **Capabilities:** `["asl-core@1", "asl-oop@1"]`
 **Primary Targets:** `esp32-devkitc-v4` (ESP32), `raspberry-pi-pico` (RP2040); portable across `arduino-uno-r3` and `plc-1200-open-1214`.
+**Runtime Reference:** MicroPython 1.29.0. [Conformance scripts](../scripts/micropython/README.md)
 
 ---
 
 ## 1. Architecture & Non-Negotiable Invariants
 
 1. **Zero Banned Machine Magic Comments (`ADR-020`):** Hardware pins, types, POUs, and `asl-oop@1` classes reconcile purely from idiomatic MicroPython syntax (`from machine import Pin, ADC, PWM`, PEP-484 type annotations, `Protocol`, `@dataclass`, `IntEnum`).
-2. **Lossless ASL Round-Trip (`LOSSLESS_ASL`):** `parse(emit(M)) == M` structurally for every valid ASL v2 module in the Wave 2 MicroPython subset.
+2. **Lossless ASL Round-Trip (`LOSSLESS_ASL`):** `parse(emit(M)) == M` structurally for every valid ASL module in the Wave 2 MicroPython subset.
 3. **Never Emits `M = 10^9` (`01` §3.3):** All cross-board ADC/PWM scaling emits exact reduced-rational integer arithmetic via `ReducedRationalPlan::emit_micropython` (`min(n_max2, (val * D2_red) // D1_red)` or bit-shift when `D1_red` is a power of two).
 4. **First-Class Verbatim Comments (`ADR-027`, `C1–C5`):** Every `# ...` comment is preserved verbatim in `[[boards.comments]]` (zero trimming, zero Unicode normalization, LF line endings), passes the full `C3` hostile corpus across all `CommentEncoding` policies, and escapes Trojan-Source bidi controls with `WARN_COMMENT_BIDI`.
 5. **Directly Executable Output:** Emitted MicroPython automatically injects `global ...` declarations for mutated module-level variables so the output executes identically on MicroPython firmware and host `python3` differential harnesses (`dendri-diff`).
 
 ---
 
+The lexer decodes ordinary, raw, Unicode-prefixed and triple-quoted text.
+F-strings accept expression fields, doubled braces, adjacent literals and
+default or right-aligned decimal formatting. The binding uses ASL string values,
+concatenation and integer formatting. Bytes and unsupported f-string format
+specifiers produce capability diagnostics.
+[MicroPython lexer](https://github.com/micropython/micropython/blob/v1.29.0/py/lexer.c) ·
+[f-string differences](https://docs.micropython.org/en/v1.29.0/genrst/core_language.html#f-strings)
+
+### Template strings
+
+The `t`, `tr` and `rt` literals produce ASL `TEMPLATE` values. Each
+interpolation captures its value once, in source order, and stores its
+expression text, conversion flag and format specification. Literal segments
+include decoded escapes, raw text where requested and expanded debug labels.
+`+` concatenates two templates while preserving their interpolations.
+The MicroPython emitter uses `string.templatelib.Template` and
+`Interpolation` constructors to preserve both the current ASL expression and
+its original expression text. The runtime must enable `MICROPY_PY_TSTRINGS`.
+The ASL VM retains the captured fields for inspection. Python's template
+property and iteration APIs require additional ASL lowering.
+[MicroPython template strings](https://docs.micropython.org/en/v1.29.0/library/string.templatelib.html)
+
 ## 2. POUs, Organization Blocks & Hardware Bindings
 
-| MicroPython Construct | Canonical ASL v2 IR |
+| MicroPython Construct | Canonical ASL IR |
 |---|---|
 | `led = Pin(2, Pin.OUT)` | `HardwareBinding { label: "led", pin: "GPIO2" \| "GP2", kind: DigitalOut }` |
 | `btn = Pin(4, Pin.IN, Pin.PULL_UP)` | `HardwareBinding { label: "btn", kind: DigitalIn, pull: PullUp }` |
@@ -30,6 +53,8 @@
 | `def loop() -> None:` | `Pou { name: "OB_MAIN", kind: PouKind::Ob { ob: ObKind::Main } }` |
 | `btn.irq(trigger=Pin.IRQ_FALLING, handler=on_btn)` | `Pou { name: "on_btn", kind: PouKind::Ob { ob: ObKind::HwInt { pin_label: "btn", edge: Falling, priority: 1 } } }` |
 | `def compute(x: int) -> int:` | `Pou { name: "compute", kind: PouKind::Fc { return_type: Dint } }` |
+
+For integer operands, native `//` and `%` map to `DIV_FLOOR` and `MOD_FLOOR`. ASL's truncating integer division and remainder use generated integer helpers and preserve their result across all operand signs within the ASL type's range. Python raises `ZeroDivisionError` on a zero divisor. The Python runtime uses arbitrary-precision integers where supported by the port. Fixed-width overflow remains governed by the VM when executing ASL.
 
 ### Pin & Capability Validation
 - Unknown pin numbers or port names emit `ERR_UNKNOWN_PORT` with exact byte span.
@@ -42,7 +67,7 @@
 
 ## 3. Hardware I/O & Numeric Contract
 
-| MicroPython Expression / Statement | Canonical ASL v2 Lowering |
+| MicroPython Expression / Statement | Canonical ASL Lowering |
 |---|---|
 | `led.value(True)` / `led.on()` / `led.off()` | `DIGITAL_WRITE(led, TRUE \| FALSE)` |
 | `btn.value()` | `DIGITAL_READ(btn)` |
@@ -51,18 +76,28 @@
 | `pwm.duty_u16(val)` | `PWM_WRITE(pwm, ANALOG_TO_DUTY(CODE_TO_ANALOG(val, "mpy_pwm_u16")))` (warns `WARN_DUTY_CLAMPED` if constant outside `0..=65535`) |
 | `time.sleep_ms(d)` / `time.sleep_us(d)` | `WAIT_TIME(d)` / `WAIT_TIME_US(d)` |
 | `time.ticks_ms()` / `time.ticks_us()` | `MILLIS()` / `MICROS()` |
-| `time.ticks_diff(a, b)` | `TIME_DIFF(a, b)` |
+| `time.ticks_diff(a, b)` | Signed difference on the default 30-bit MicroPython tick ring, lowered through ASL `TIME_DIFF` and a mask |
+| `time.ticks_add(a, delta)` | Addition modulo the same tick period |
 | `print(x)` | `Serial.println(x)` |
 
 ---
 
+The normalized input and output operations retain the source API range of
+0 to 65,535 when a board uses a different native ADC or PWM codec.
+The hardware binding describes the selected pin and its codec.
+
 ## 4. Types, Control Flow & `asl-oop@1`
 
-| MicroPython Construct | Canonical ASL v2 IR |
+MicroPython integer inference uses `DINT` across board profiles. An explicit
+`int16` annotation maps to `INT`. The generator emits the string annotation
+`"int16"` to preserve that width on re-import.
+
+| MicroPython Construct | Canonical ASL IR |
 |---|---|
-| `bool`, `int`, `int8/16/32/64`, `uint8/16/32/64`, `float`, `float64`, `str` | `BOOL`, `DINT`/`INT`, `SINT`..`LINT`, `USINT`..`ULINT`, `REAL`, `LREAL`, `STRING[128]` |
+| `bool`, `int`, `int8/16/32/64`, `uint8/16/32/64`, `float`, `float64`, `str` | `BOOL`, `DINT`, `SINT`..`LINT`, `USINT`..`ULINT`, `REAL`, `LREAL`, `STRING[128]` |
 | `LIMIT: Final[int] = 10` | `DataDecl { scope: StorageScope::Const, ... }` |
 | `samples: list[int] = [0, 0, 0, 0]` | `TypeRef::Array { elem: DINT, len: 4 }` |
+
 | `@dataclass class Telemetry:` | `TypeDecl::Struct` |
 | `class Mode(IntEnum):` | `TypeDecl::Enum` |
 | `class IActuator(Protocol):` | `TypeDecl::Interface` (`asl-oop@1`) |
@@ -87,3 +122,7 @@
 ## 6. Differential Verification (`dendri-diff`)
 
 `dendri diff-check --suite micropython` emits canonical MicroPython from ASL scenarios (ESP32 digital/button I/O, Pico `read_u16`/`duty_u16`, `asl-oop@1` class/method dispatch, and `C3` hostile comments), executes the emitted program on `micropython` (or host `python3` with a deterministic `machine` + `time` shim), and asserts bit-identical I/O and state traces against `dendri-vm`.
+
+The emitter represents the `Protocol` base with the builtin `object`.
+ASL validates interface conformance before execution, and the same-language
+importer restores the interface contract from the emitted class declaration.

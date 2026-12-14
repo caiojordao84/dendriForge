@@ -17,8 +17,7 @@ use std::time::Duration;
 
 const TWO_BOARD_PROJECT_TOML: &str = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "UnoPlcCoSim"
 
@@ -269,8 +268,7 @@ fn two_board_heterogeneous_cosim_wait_yields_only_uno_while_plc_and_interrupts_s
 fn cooperative_polling_loop_advances_virtual_clock_and_observes_input_timeline_edge() {
     let toml = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "PollWaitEdge"
 
@@ -406,8 +404,7 @@ fn deterministic_replay_is_bit_identical_given_same_project_seed_and_timeline() 
 fn conflicting_wire_drivers_produce_indeterminate_warning() {
     let toml = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "BusContention"
 
@@ -574,8 +571,7 @@ fn background_sim_worker_publishes_immutable_snapshots_and_honors_pause() {
 fn isr_cascade_overflow_halts_oscillating_interrupt_loop() {
     let toml = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "IsrCascade"
 
@@ -717,8 +713,7 @@ signal = "digital"
 fn comm_event_ob50_propagates_output_across_wires() {
     let toml = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "Ob50Wire"
 

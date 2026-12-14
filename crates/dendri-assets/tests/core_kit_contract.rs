@@ -142,8 +142,7 @@ fn live_asset_catalog_validates_dual_board_core_kit_project() {
 
     let project_toml = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "CoreKitDualBoardValidation"
 
@@ -429,8 +428,7 @@ fn live_asset_catalog_validates_wave2_esp32_and_pico_and_enforces_3v3_safety() {
     // 1. Clean 3.3 V ESP32 + Pico project validates with zero errors
     let valid_wave2 = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "Wave2DualMcu3v3"
 
@@ -551,8 +549,7 @@ signal = "ground"
     // 3. Direct 5 V Uno -> 3.3 V Pico wire MUST trigger `ERR_UNSAFE_VOLTAGE_DOMAIN`
     let unsafe_5v_to_3v3 = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "Unsafe5vTo3v3"
 

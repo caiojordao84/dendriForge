@@ -1009,6 +1009,8 @@ impl<'a> LadderValidator<'a> {
                     BinaryOp::Mul
                     | BinaryOp::Div
                     | BinaryOp::Mod
+                    | BinaryOp::FloorDiv
+                    | BinaryOp::FloorMod
                     | BinaryOp::Add
                     | BinaryOp::Sub
                     | BinaryOp::Shl

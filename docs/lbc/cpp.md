@@ -31,7 +31,7 @@
   - **Integer:** decimal (`42`), hex (`0xFF`), binary (`0b1010`), octal (`077`) with optional `u`/`U`/`l`/`L`/`ul`/`UL`/`ll`/`LL` suffixes
   - **Floating-point:** `[0-9]+\.[0-9]+([eE][+-]?[0-9]+)?[fF]?`
   - **Character:** single ASCII/escaped char (`'A'`, `'\n'`, `'\0'`)
-  - **String:** double-quoted UTF-8 string (`"..."`) with standard C++ escapes (`\"`, `\\`, `\n`, `\r`, `\t`, `\0`, `\xHH`)
+  - **String.** Ordinary narrow strings support simple, octal, hexadecimal and Unicode escapes. Numeric escapes represent bytes and the decoded sequence must be UTF-8 for ASL. Raw narrow strings support custom delimiters up to 16 characters, with their contents interpreted literally. [C++ string literal grammar](https://eel.is/c++draft/lex.string)
 
 ### 1.2 EBNF Grammar (`asl-core@1`)
 
@@ -134,11 +134,13 @@ Primary         ::= Literal | Ident | "(" Expr ")" ;
 - **Cooperative Time Yields:** `delay(ms)` lowers to `StmtKind::Wait` / `WAIT_TIME(ms)`; `delayMicroseconds(us)` lowers to `StmtKind::Wait` / `WAIT_TIME_US(us)`. Calling either inside an `OB_HW_INT` ISR raises `ERR_ISR_FORBIDDEN_OP`.
 - **`switch` Fallthrough:** Non-empty `case` arms MUST terminate with `break;` or `return;`; implicit fallthrough between non-empty cases is rejected (or lifted as `Stmt::Foreign(F0)` if untyped) to preserve exact equivalence with ASL `StmtKind::Switch`.
 
+The `asl-oop@1` subset covers the classes and interfaces exercised by `cpp_asl_oop_v1_classes_inheritance_super_defaults_and_roundtrip`. The fixture validates and reparses a class hierarchy with a pure virtual interface, virtual methods and overrides, a base method call, constructor member initialization, and default arguments. It verifies those constructs through the C++ frontend. Cross-language translation depends on the target frontend's representation.
+
 ### 1.4 Rejected & `Foreign (F0)` Constructs with Exact `ErrorCode` Mapping
 
 | Construct / Violation | Handling | Frozen `ErrorCode` |
 |---|---|---|
-| C++ `class` or `struct` containing methods / constructors / inheritance (deferred to `DEF-004` `asl-oop`) | Preserved verbatim as `Decl::Foreign(F0)` (lossless same-language round-trip; `F1` pack supplies method signatures when installed) | `ERR_FOREIGN_EXPORT_BLOCKED` on cross-language export without `--allow-foreign` |
+| Class declarations outside the `asl-oop@1` subset | Preserved as `Decl::Foreign(F0)` where the frontend can retain the declaration | `ERR_FOREIGN_EXPORT_BLOCKED` on cross-language export when a construct has insufficient fidelity |
 | Direct MCU register manipulation (`PORTB |= (1 << 5);`, `TCCR0A = ...;`, `DDRB`) | Preserved verbatim as `Stmt::Foreign(F0)` in Wave 1 | `ERR_FOREIGN_EXPORT_BLOCKED` on cross-language export without `--allow-foreign` |
 | Raw pointers (`*p`, `&x` address-of, `->`), `new`/`delete`, templates, lambdas, exceptions, inline `asm`, `goto` | Preserved as `Decl`/`Stmt`/`Expr::Foreign(F0)` (or rejected if syntactically malformed) | `ERR_FOREIGN_UNTYPED` if `Expr::Foreign` lacks context type and no `F1` pack matches |
 | Unterminated string/comment, invalid literal, chained comparison (`a < b < c`) | Hard parse error | `ERR_TOML_SYNTAX` (lex/syntax diagnostic) |
@@ -164,7 +166,7 @@ Primary         ::= Literal | Ident | "(" Expr ")" ;
 
 `dendri-lang-cpp` MUST read `BoardContext.int_bits` from the active board profile's `[cpu] int_bits` field. On `arduino-uno-r3` (AVR `ATmega328P`), `int_bits = 16`; on 32-bit targets (e.g., `plc-1200-open-1214` or future 32-bit MCUs), `int_bits = 32`.
 
-| Arduino C++ Type | ASL v2 Type (`int_bits = 16`, AVR) | ASL v2 Type (`int_bits = 32`, 32-bit) | Notes |
+| Arduino C++ Type | ASL Type (`int_bits = 16`, AVR) | ASL Type (`int_bits = 32`, 32-bit) | Notes |
 |---|---|---|---|
 | `bool` | `BOOL` | `BOOL` | 1-bit boolean |
 | `int8_t` / `signed char` | `SINT` (8-bit) | `SINT` (8-bit) | Exact signed 8-bit |
@@ -181,7 +183,7 @@ Primary         ::= Literal | Ident | "(" Expr ")" ;
 | `double` | `REAL` (`f32` on AVR-GCC) | `LREAL` (`f64`) | Matches AVR-GCC 32-bit `double` vs 64-bit IEEE-754 |
 | `const char*` / `char[N]` | `STRING[N]` (default `255`) | `STRING[N]` (default `255`) | Fixed-capacity UTF-8; Arduino heap `String` class -> `Foreign(F0)` |
 | `T arr[N]` | `ARRAY[N] OF T` | `ARRAY[N] OF T` | 0-indexed fixed-size array |
-| Flat `struct S { ... };` | `TypeDecl::Struct` | `TypeDecl::Struct` | Data fields only; structs/classes with methods -> `Decl::Foreign(F0)` (`DEF-004`) |
+| Flat `struct S { ... };` | `TypeDecl::Struct` | `TypeDecl::Struct` | Data fields use core ASL. Supported classes with methods use `asl-oop@1`. |
 | `enum` / `enum class` | `TypeDecl::Enum` | `TypeDecl::Enum` | Explicit integer backing type (default `INT` on 16-bit / `DINT` on 32-bit) |
 | `void` (function return) | `TypeRef::Void` | `TypeRef::Void` | Stateless `FC` with no return value |
 
@@ -198,7 +200,7 @@ Primary         ::= Literal | Ident | "(" Expr ")" ;
 
 ### 3.1 Normative Wave 1 Arduino Intrinsics (`01` §3.5, `04` §2 #3)
 
-| Arduino C++ Call | ASL v2 Representation | Board Profile Binding (`arduino-uno-r3`) |
+| Arduino C++ Call | ASL Representation | Board Profile Binding (`arduino-uno-r3`) |
 |---|---|---|
 | `analogRead(A0)` | `ADC_CODE(A0)` -> `CODE<uno_10bit>` | `uno_10bit`: `kind = "binned"`, `D = 1024`, `n_max = 1023`, `0.0..5.0 V` (`A0..A5`) |
 | `analogWrite(D5, val)` | `PWM_WRITE(D5, ANALOG_TO_DUTY(CODE_TO_ANALOG(val, "pwm_8bit")))` | `pwm_8bit`: `kind = "binned"`, `D = 256`, `n_max = 255` (`D3, D5, D6, D9, D10, D11`) |
@@ -301,7 +303,7 @@ Hardware bindings live exclusively in `[[boards.program.hardware]]` (`04` §4.1)
    - `proptest` verifying `LOSSLESS_ASL` for both `int_bits = 16` (AVR) and `int_bits = 32` contexts.
    - Comment conservation suite (`C1–C5`) including hostile trailing `\`, `*/`, nested ST `(* (* *) *)`, CRLF, bidi controls, and emoji.
    - Numeric codec & reduced-rational emitter tests verifying `M = 10⁹` never appears in emitted C++ and mandatory `span -> binned` clamping holds.
-   - Three-level `Foreign` preservation tests (`class` with methods -> `Decl::Foreign(F0)`, `PORTB |= (1<<5);` -> `Stmt::Foreign(F0)`, `servo.read()` -> `Expr::Foreign(F0)`), plus `F1` pack resolution for `Wire`, `SPI`, and `Servo`.
+   - Three-level `Foreign` preservation tests (unsupported declarations as `Decl::Foreign(F0)`, `PORTB |= (1<<5);` as `Stmt::Foreign(F0)`, `servo.read()` as `Expr::Foreign(F0)`), plus `F1` pack resolution for `Wire`, `SPI`, and `Servo`.
    - At least one genuine negative source fixture per produced `ErrorCode`.
    - **Phase 6b Differential Gate:** Emitted C++ (including hostile comments `C3`) compiles and executes under host `g++` + deterministic Arduino shim, compiles under nightly `arduino-cli`, and matches `avr-gcc` + `simavr` on AVR-specific 16-bit/ADC/PWM scenarios.
 

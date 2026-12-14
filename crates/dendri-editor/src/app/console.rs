@@ -1,24 +1,18 @@
-//! Console: serial monitor and diagnostics log.
-//!
-//! The run is `dendri sim --duration-ms 20` without `--spice`: `KernelConfig::default`
-//! (seed 0), `InputTimeline::new`, and `SimKernel::run_until`. Validation diagnostics use
-//! `Diagnostic::render`. Runtime diagnostics are `TraceEventKind::Diagnostic` events with
-//! the timestamp omitted. UART payloads are recorded from `board_uart_send` because the
-//! default electrical backend drops them.
+//! Console views for serial output and simulation diagnostics.
+//! Idle previews run a 20 ms slice with the same backend as the live worker.
 
 use super::DendriEditorApp;
 use crate::theme::{self, MIN_TARGET_PX, RADIUS_SM};
 use dendri_ast::Project;
-use dendri_sim_kernel::{
-    DigitalWireFabric, ElectricalBackend, InputTimeline, KernelConfig, SimKernel,
-};
+use dendri_physics::runtime::RuntimeBackend;
+use dendri_sim_kernel::{InputTimeline, KernelConfig};
 use dendri_span::{FileId, SourceMap};
 use dendri_theme::{Color, ThemePalette};
-use dendri_validate::{MemoryProfileCatalog, ValidateOptions, validate_project};
-use dendri_vm::{AnalogReading, ElectricalDigitalLevel, TraceEventKind};
+use dendri_validate::{ValidateOptions, ValidatedProject, validate_for_execution};
+use dendri_vm::TraceEventKind;
 use egui::{CornerRadius, Rect, Sense, Stroke, Vec2};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex};
+
 use std::thread;
 
 /// `dendri sim --duration-ms 20`, in microseconds.
@@ -172,79 +166,6 @@ impl Console {
     }
 }
 
-struct RecordingBackend {
-    inner: DigitalWireFabric,
-    serial: Arc<Mutex<Vec<String>>>,
-}
-
-impl ElectricalBackend for RecordingBackend {
-    fn set_board_digital_out(&mut self, board_id: &str, pin: &str, high: bool) {
-        self.inner.set_board_digital_out(board_id, pin, high);
-    }
-
-    fn set_board_analog_out(&mut self, board_id: &str, pin: &str, analog: i32) {
-        self.inner.set_board_analog_out(board_id, pin, analog);
-    }
-
-    fn set_board_pwm_out(&mut self, board_id: &str, pin: &str, duty: u32) {
-        self.inner.set_board_pwm_out(board_id, pin, duty);
-    }
-
-    fn set_external_digital(&mut self, instance: &str, port: &str, level: ElectricalDigitalLevel) {
-        self.inner.set_external_digital(instance, port, level);
-    }
-
-    fn clear_external_digital(&mut self, instance: &str, port: &str) {
-        self.inner.clear_external_digital(instance, port);
-    }
-
-    fn set_external_analog(&mut self, instance: &str, port: &str, reading: AnalogReading) {
-        self.inner.set_external_analog(instance, port, reading);
-    }
-
-    fn solve_at(&mut self, time_us: u64) {
-        self.inner.solve_at(time_us);
-    }
-
-    fn read_board_digital_in(&self, board_id: &str, pin: &str) -> ElectricalDigitalLevel {
-        self.inner.read_board_digital_in(board_id, pin)
-    }
-
-    fn read_board_analog_in(&self, board_id: &str, pin: &str) -> AnalogReading {
-        self.inner.read_board_analog_in(board_id, pin)
-    }
-
-    fn next_electrical_event_us(&self) -> Option<u64> {
-        self.inner.next_electrical_event_us()
-    }
-
-    fn board_uart_send(
-        &mut self,
-        board_id: &str,
-        channel: &str,
-        payload: &str,
-        time_us: u64,
-    ) -> bool {
-        if let Ok(mut log) = self.serial.lock() {
-            log.push(payload.to_owned());
-        }
-        self.inner
-            .board_uart_send(board_id, channel, payload, time_us)
-    }
-
-    fn board_uart_recv(&mut self, board_id: &str, channel: &str) -> Option<String> {
-        self.inner.board_uart_recv(board_id, channel)
-    }
-
-    fn board_display_print(&mut self, board_id: &str, target: &str, text: &str) {
-        self.inner.board_display_print(board_id, target, text);
-    }
-
-    fn drain_comm_events(&mut self) -> Vec<(String, String)> {
-        self.inner.drain_comm_events()
-    }
-}
-
 impl DendriEditorApp {
     pub(super) fn sync_console(&mut self, ctx: Option<&egui::Context>) {
         // Non-blocking drain of any completed background headless run.
@@ -254,7 +175,7 @@ impl DendriEditorApp {
             .as_ref()
             .and_then(|rx| rx.try_recv().ok());
         if let Some((done_gen, run)) = completed {
-            if done_gen == self.session.project_generation() {
+            if done_gen == self.session.simulation_generation() {
                 if let Some(line) = electrical_fault_line(&run.diagnostics) {
                     self.push_toast(&format!("Electrical fault: {line}"));
                 }
@@ -265,7 +186,7 @@ impl DendriEditorApp {
             }
         }
 
-        let generation = self.session.project_generation();
+        let generation = self.session.simulation_generation();
         if self.console.bound_generation != generation
             && self.console.pending_generation != Some(generation)
         {
@@ -283,35 +204,20 @@ impl DendriEditorApp {
                         self.session.set_console_counts(serial, diagnostics);
                         return;
                     };
-                    // Static validation uses SourceMap (fast, non-blocking); kernel execution
-                    // runs on a worker thread so the UI frame never stalls.
-                    let (validation_diags, has_errors) = validate_diagnostics(
-                        &project,
-                        Some(self.session.sources()),
-                        self.session.file_id(),
-                    );
-                    if has_errors {
-                        self.console.store(
-                            generation,
-                            HeadlessRun {
-                                serial: Vec::new(),
-                                diagnostics: validation_diags,
-                            },
-                        );
-                    } else {
-                        let (tx, rx) = mpsc::channel();
-                        let repaint_ctx = egui_ctx.clone();
-                        let spawned = thread::Builder::new()
-                            .name("dendri-console-headless".to_owned())
-                            .spawn(move || {
-                                let run = headless_sim_run(&project, validation_diags);
-                                let _ = tx.send((generation, run));
-                                repaint_ctx.request_repaint();
-                            });
-                        if spawned.is_ok() {
-                            self.console.pending_generation = Some(generation);
-                            self.console.pending_rx = Some(rx);
-                        }
+                    let sources = self.session.sources().clone();
+                    let file_id = self.session.file_id();
+                    let (tx, rx) = mpsc::channel();
+                    let repaint_ctx = egui_ctx.clone();
+                    let spawned = thread::Builder::new()
+                        .name("dendri-console-headless".to_owned())
+                        .spawn(move || {
+                            let run = headless_run(Some(&project), Some(&sources), file_id);
+                            let _ = tx.send((generation, run));
+                            repaint_ctx.request_repaint();
+                        });
+                    if spawned.is_ok() {
+                        self.console.pending_generation = Some(generation);
+                        self.console.pending_rx = Some(rx);
                     }
                 }
                 None => {
@@ -533,21 +439,6 @@ fn console_line_color(line: &str, colors: &ThemePalette) -> Color {
     }
 }
 
-fn validate_diagnostics(
-    project: &Project,
-    sources: Option<&SourceMap>,
-    file_id: Option<FileId>,
-) -> (Vec<String>, bool) {
-    let catalog = MemoryProfileCatalog::builtin_reference();
-    let options = ValidateOptions {
-        file_id,
-        ..ValidateOptions::default()
-    };
-    let bag = validate_project(project, &catalog, &options);
-    let diagnostics: Vec<String> = bag.all().iter().map(|diag| diag.render(sources)).collect();
-    (diagnostics, bag.has_errors())
-}
-
 fn headless_run(
     project: Option<&Project>,
     sources: Option<&SourceMap>,
@@ -559,58 +450,46 @@ fn headless_run(
             diagnostics: Vec::new(),
         };
     };
-    let (diagnostics, has_errors) = validate_diagnostics(project, sources, file_id);
-    if has_errors {
+    let (bag, validated) = validate_for_execution(
+        project,
+        super::files::execution_catalog(),
+        &ValidateOptions {
+            file_id,
+            ..ValidateOptions::default()
+        },
+    );
+    let diagnostics = bag.all().iter().map(|diag| diag.render(sources)).collect();
+    let Some(validated) = validated else {
         return HeadlessRun {
             serial: Vec::new(),
             diagnostics,
         };
-    }
-    headless_sim_run(project, diagnostics)
+    };
+    headless_sim_run(&validated, diagnostics)
 }
 
-fn headless_sim_run(project: &Project, mut diagnostics: Vec<String>) -> HeadlessRun {
-    let fabric = match DigitalWireFabric::from_project(project) {
-        Ok(fabric) => fabric,
-        Err(err) => {
-            diagnostics.push(format!("sim ERROR: {err}"));
-            return HeadlessRun {
-                serial: Vec::new(),
-                diagnostics,
-            };
-        }
-    };
-    let serial_log = Arc::new(Mutex::new(Vec::new()));
-    let backend = RecordingBackend {
-        inner: fabric,
-        serial: Arc::clone(&serial_log),
-    };
-    let mut kernel = match SimKernel::with_backend(
-        project,
-        KernelConfig::default(),
-        InputTimeline::new(),
-        Box::new(backend),
-    ) {
-        Ok(kernel) => kernel,
-        Err(err) => {
-            diagnostics.push(format!("sim ERROR: {err}"));
-            return HeadlessRun {
-                serial: Vec::new(),
-                diagnostics,
-            };
-        }
-    };
-    if let Err(err) = kernel.run_until(HEADLESS_DURATION_US) {
-        diagnostics.extend(runtime_lines(kernel.trace()));
-        diagnostics.push(format!("sim RUNTIME ERROR: {err}"));
-        return HeadlessRun {
-            serial: clone_log(&serial_log),
-            diagnostics,
+fn headless_sim_run(project: &ValidatedProject<'_>, mut diagnostics: Vec<String>) -> HeadlessRun {
+    let (mut kernel, backend) =
+        match RuntimeBackend::install(project, KernelConfig::default(), InputTimeline::new()) {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                diagnostics.push(format!("sim ERROR: {error}"));
+                return HeadlessRun {
+                    serial: Vec::new(),
+                    diagnostics,
+                };
+            }
         };
-    }
+    let run = kernel.run_until(HEADLESS_DURATION_US);
     diagnostics.extend(runtime_lines(kernel.trace()));
+    diagnostics.extend(backend.notices());
+    diagnostics.extend(kernel.electrical_failures().map(ToString::to_string));
+    diagnostics.extend(backend.telemetry().faults);
+    if let Err(error) = run {
+        diagnostics.push(format!("sim RUNTIME ERROR: {error}"));
+    }
     HeadlessRun {
-        serial: clone_log(&serial_log),
+        serial: backend.take_serial(),
         diagnostics,
     }
 }
@@ -649,13 +528,6 @@ fn runtime_lines(trace: &dendri_vm::TraceRing) -> Vec<String> {
     lines
 }
 
-fn clone_log(log: &Mutex<Vec<String>>) -> Vec<String> {
-    match log.lock() {
-        Ok(guard) => guard.clone(),
-        Err(_) => Vec::new(),
-    }
-}
-
 fn as_u32(len: usize) -> u32 {
     u32::try_from(len).unwrap_or(u32::MAX)
 }
@@ -671,10 +543,11 @@ mod tests {
     use dendri_ast::{AuthoringLanguage, Board, BoardLayout, ExecutionKind, Project, ProjectMeta};
     use dendri_frontend_core::{BoardContext, LanguageFrontend};
     use dendri_lang_cpp::CppFrontend;
+    use dendri_physics::runtime::RuntimeBackend;
     use dendri_project::load_project_str;
-    use dendri_sim_kernel::{InputTimeline, KernelConfig, SimKernel};
+    use dendri_sim_kernel::{InputTimeline, KernelConfig};
     use dendri_span::{Severity, Span};
-    use dendri_validate::{MemoryProfileCatalog, ValidateOptions, validate_project};
+    use dendri_validate::{MemoryProfileCatalog, ValidateOptions, validate_for_execution};
     use dendri_vm::{BoardVm, MemoryBoardIo, StepOutcome, TraceEvent, TraceEventKind, VmConfig};
 
     const SKETCH: &str = r#"#include <Arduino.h>
@@ -691,8 +564,7 @@ void loop() {
 
     const CONTENTION: &str = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "BusContention"
 
@@ -823,9 +695,10 @@ signal = "digital"
             span: Span::default(),
         };
         Project {
+            hmi: None,
+            source: None,
             meta: ProjectMeta {
-                schema_version: "2.0".to_owned(),
-                asl_version: "0.1.0".to_owned(),
+                asl_version: dendri_ast::ASL_VERSION.to_owned(),
                 requires: vec!["asl-core@1".to_owned()],
                 name: "console".to_owned(),
                 author: String::new(),
@@ -872,15 +745,20 @@ signal = "digital"
 
     fn runner_diagnostics(project: &Project) -> Vec<String> {
         let catalog = MemoryProfileCatalog::builtin_reference();
-        let bag = validate_project(project, &catalog, &ValidateOptions::default());
+        let (bag, validated) =
+            validate_for_execution(project, &catalog, &ValidateOptions::default());
         let mut lines: Vec<String> = bag.all().iter().map(|diag| diag.render(None)).collect();
-        if bag.has_errors() {
+        let Some(validated) = validated else {
             return lines;
-        }
-        let mut kernel =
-            SimKernel::new(project, KernelConfig::default(), InputTimeline::new()).expect("kernel");
+        };
+        let (mut kernel, backend) =
+            RuntimeBackend::install(&validated, KernelConfig::default(), InputTimeline::new())
+                .unwrap();
         kernel.run_until(HEADLESS_DURATION_US).expect("run");
         lines.extend(kernel.trace().iter().filter_map(oracle_diagnostic));
+        lines.extend(backend.notices());
+        lines.extend(kernel.electrical_failures().map(ToString::to_string));
+        lines.extend(backend.telemetry().faults);
         lines
     }
 
@@ -930,7 +808,8 @@ signal = "digital"
         assert!(
             expected
                 .iter()
-                .any(|line| line.contains("WARN_INDETERMINATE_LEVEL")),
+                .any(|line| line.contains("WARN_INDETERMINATE_LEVEL")
+                    || line.contains("short circuit")),
             "{expected:?}"
         );
         let mut console = Console::new();
@@ -948,7 +827,7 @@ signal = "digital"
     #[test]
     fn validation_errors_match_the_cli_and_skip_the_run() {
         let mut project = serial_project();
-        project.meta.schema_version = "9".to_owned();
+        project.meta.asl_version = "99.0.0".to_owned();
         let expected = runner_diagnostics(&project);
         assert!(
             expected

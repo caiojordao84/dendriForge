@@ -185,7 +185,9 @@ impl Lifter<'_> {
                                     BinaryOp::Mul => "MUL",
                                     BinaryOp::Div => "DIV",
                                     BinaryOp::Mod => "MOD",
-                                    BinaryOp::Shl
+                                    BinaryOp::FloorDiv
+                                    | BinaryOp::FloorMod
+                                    | BinaryOp::Shl
                                     | BinaryOp::Shr
                                     | BinaryOp::Lt
                                     | BinaryOp::Le
@@ -539,6 +541,8 @@ impl Lifter<'_> {
                         BinaryOp::Mul
                         | BinaryOp::Div
                         | BinaryOp::Mod
+                        | BinaryOp::FloorDiv
+                        | BinaryOp::FloorMod
                         | BinaryOp::Add
                         | BinaryOp::Sub
                         | BinaryOp::Shl
@@ -565,6 +569,8 @@ impl Lifter<'_> {
                 BinaryOp::Mul
                 | BinaryOp::Div
                 | BinaryOp::Mod
+                | BinaryOp::FloorDiv
+                | BinaryOp::FloorMod
                 | BinaryOp::Add
                 | BinaryOp::Sub
                 | BinaryOp::Shl

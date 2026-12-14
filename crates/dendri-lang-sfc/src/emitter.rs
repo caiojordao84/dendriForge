@@ -36,6 +36,7 @@ pub(crate) fn emit_sfc(bundle: &BoardProgramBundle, ctx: &BoardContext) -> Front
     validate_bundle_for_emit(&bundle.program, &bundle.comments, ctx)?;
 
     // 2. Enforce cross-language Foreign export guard (`ERR_FOREIGN_EXPORT_BLOCKED` unless `allow_foreign_export`)
+    dendri_frontend_core::check_template_export(&bundle.program, LanguageId::Sfc, ctx)?;
     check_program_foreign_export(&bundle.program, LanguageId::Sfc, ctx)?;
 
     // 3. Relocate any `Inner` comments to `Leading` (`INFO_COMMENT_RELOCATED`)
@@ -1465,6 +1466,7 @@ fn write_type_ref(ty: &TypeRef, out: &mut String) {
             ScalarType::String { max_len } => {
                 out.push_str(&format!("STRING[{max_len}]"));
             }
+            ScalarType::Template => out.push_str("TEMPLATE"),
             ScalarType::Analog => out.push_str("ANALOG"),
             ScalarType::Duty => out.push_str("DUTY"),
             ScalarType::Code { codec_id } => {
@@ -1715,7 +1717,9 @@ const fn binary_prec(op: BinaryOp) -> u8 {
         BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => 60,
         BinaryOp::Shl | BinaryOp::Shr => 70,
         BinaryOp::Add | BinaryOp::Sub => 80,
-        BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => 90,
+        BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod | BinaryOp::FloorDiv | BinaryOp::FloorMod => {
+            90
+        }
     }
 }
 
@@ -1724,6 +1728,8 @@ const fn binary_op_str(op: BinaryOp) -> &'static str {
         BinaryOp::Mul => "*",
         BinaryOp::Div => "/",
         BinaryOp::Mod => "MOD",
+        BinaryOp::FloorDiv => "DIV_FLOOR",
+        BinaryOp::FloorMod => "MOD_FLOOR",
         BinaryOp::Add => "+",
         BinaryOp::Sub => "-",
         BinaryOp::Shl => "SHL",

@@ -8,7 +8,7 @@
 use crate::toolchain::DiffError;
 use dendri_ast::{
     AuthoringLanguage, Board, BoardLayout, Comment, CommentAnchor, CommentOrigin,
-    CommentPlacement as AstCommentPlacement, ExecutionKind, PouBody,
+    CommentPlacement as AstCommentPlacement, ExecutionKind,
 };
 use dendri_frontend_core::{
     BoardContext, BoardProgramBundle, LanguageFrontend, StCommentDialect,
@@ -16,11 +16,37 @@ use dendri_frontend_core::{
 };
 use dendri_lang_cpp::CppFrontend;
 use dendri_lang_ladder::LadderFrontend;
-use dendri_lang_sfc::{SfcFrontend, project_chart_state_decls, project_chart_to_statements};
+use dendri_lang_sfc::SfcFrontend;
 use dendri_lang_st::StFrontend;
 use dendri_span::Span;
 use dendri_vm::{BoardVm, MemoryBoardIo, StepOutcome, Value, VmConfig};
 use std::collections::BTreeMap;
+
+pub(crate) const SIGNED_DIVISION_CASES: usize = 7;
+pub(crate) const SIGNED_DIVISION_CPP: &str = r#"#include <stdint.h>
+int32_t dividend = 7;
+int32_t divisor = 3;
+int32_t quotient = 0;
+int32_t remainder_value = 0;
+int32_t iteration = 0;
+bool invalid = false;
+
+void setup() {}
+void loop() {
+    if (iteration == 1) { dividend = -7; }
+    if (iteration == 2) { dividend = 7; divisor = -3; }
+    if (iteration == 3) { dividend = -7; }
+    if (iteration == 4) { dividend = -2147483647 - 1; divisor = 3; }
+    if (iteration == 5) { divisor = 0; }
+    if (iteration == 6) { divisor = -1; }
+    invalid = divisor == 0 || (dividend == (-2147483647 - 1) && divisor == -1);
+    if (!invalid) {
+        quotient = dividend / divisor;
+        remainder_value = dividend % divisor;
+    }
+    iteration = iteration + 1;
+}
+"#;
 
 /// Stimulus applied before a single C++ `loop()` iteration / `dendri-vm` step.
 #[derive(Debug, Clone)]
@@ -552,6 +578,82 @@ void loop() {
                     analog_in: vec![],
                 },
             ],
+            vm_step_us: 10_000,
+        });
+    }
+
+    // Both transitions fire on scan three. The shared step keeps its N action under Rule 5.
+    {
+        let name = "sfc_to_cpp_timed_rule5";
+        let scan_period_us = 7_000;
+        let mut ctx = BoardContext::arduino_uno_r3(name);
+        ctx.scan_period_us = Some(scan_period_us);
+        let source = r#"VAR_GLOBAL
+    lamp : BOOL := FALSE;
+    pulse_hits : DINT := 0;
+END_VAR
+SFC_CHART OB_MAIN
+    INITIAL_STEP A:
+    END_STEP
+    INITIAL_STEP B:
+        N: lamp;
+    END_STEP
+    STEP C:
+        P1: lamp { pulse_hits := pulse_hits + 1; }
+    END_STEP
+    TRANSITION AB FROM A TO B := A.T >= T#14ms;
+    END_TRANSITION
+    TRANSITION BC FROM B TO C := B.T >= T#14ms;
+    END_TRANSITION
+END_SFC_CHART
+"#;
+        let bundle = SfcFrontend::new()
+            .parse(source, &ctx)
+            .map_err(|diags| DiffError::FrontendFailed {
+                scenario: name.to_owned(),
+                details: format!("SFC parse: {diags:#?}"),
+            })?
+            .value;
+        let emitted_cpp = emit_cpp_checked(&cpp_fe, &bundle, &ctx, name)?;
+        scenarios.push(CppDiffScenario {
+            name,
+            bundle,
+            emitted_cpp,
+            ctx,
+            sample_digital_pins: vec![],
+            sample_pwm_pins: vec![],
+            sample_globals: vec!["lamp", "pulse_hits"],
+            check_serial: false,
+            steps: (0..6)
+                .map(|_| CppStepStimulus {
+                    digital_in: vec![],
+                    analog_in: vec![],
+                })
+                .collect(),
+            vm_step_us: scan_period_us,
+        });
+    }
+
+    {
+        let name = "cpp_signed_division";
+        let ctx = BoardContext::arduino_uno_r3(name);
+        let bundle = parse_cpp(&cpp_fe, SIGNED_DIVISION_CPP, &ctx, name)?;
+        let emitted_cpp = emit_cpp_checked(&cpp_fe, &bundle, &ctx, name)?;
+        scenarios.push(CppDiffScenario {
+            name,
+            bundle,
+            emitted_cpp,
+            ctx,
+            sample_digital_pins: vec![],
+            sample_pwm_pins: vec![],
+            sample_globals: vec!["quotient", "remainder_value", "invalid"],
+            check_serial: false,
+            steps: (0..SIGNED_DIVISION_CASES)
+                .map(|_| CppStepStimulus {
+                    digital_in: vec![],
+                    analog_in: vec![],
+                })
+                .collect(),
             vm_step_us: 10_000,
         });
     }
@@ -1125,19 +1227,7 @@ END_SFC_CHART
             })?
             .value;
 
-        // Project `PouBody::Chart` into derived ASL Statements -> emit clean IEC ST for RuSTy!
-        let mut st_bundle = sfc_bundle.clone();
-        let mut extra_data = Vec::new();
-        for pou in &mut st_bundle.program.pous {
-            if let PouBody::Chart(chart) = &pou.body {
-                let mut state_decls = project_chart_state_decls(chart);
-                extra_data.append(&mut state_decls);
-                let stmts = project_chart_to_statements(chart);
-                pou.body = PouBody::Statements(stmts);
-            }
-        }
-        st_bundle.program.data.extend(extra_data);
-        let emitted_st = emit_st_checked(&st_fe, &st_bundle, &ctx, name)?;
+        let emitted_st = emit_st_checked(&st_fe, &sfc_bundle, &ctx, name)?;
 
         let make_sfc_scan = |go_fast, go_slow, fork_now, done_a, done_b, shift_r5| StScanStimulus {
             bool_inputs: vec![
@@ -1457,7 +1547,11 @@ pub fn format_vm_value(val: &Value) -> String {
         Value::Duty(d) => d.to_string(),
         Value::Code { value, .. } => value.to_string(),
         Value::String { text, .. } => text.clone(),
-        Value::Void | Value::Array(_) | Value::Struct(_) | Value::Fb(_) => format!("{val:?}"),
+        Value::Void
+        | Value::Template { .. }
+        | Value::Array(_)
+        | Value::Struct(_)
+        | Value::Fb(_) => format!("{val:?}"),
     }
 }
 

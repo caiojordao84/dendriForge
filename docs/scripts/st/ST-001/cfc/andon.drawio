@@ -1,0 +1,450 @@
+<?xml version='1.0' encoding='utf-8'?>
+<mxfile host="app.diagrams.net">
+  <diagram id="st001" name="Andon CFC">
+    <mxGraphModel grid="1" gridSize="10" page="1" pageWidth="1580" pageHeight="850">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="title" value="ST-001 · Andon continuous function chart" vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;text;align=left;fontSize=21;fontStyle=1;">
+          <mxGeometry as="geometry" x="28" y="18" width="650" height="32" />
+        </mxCell>
+        <mxCell id="legend" value="Dashed connections carry the stored value into the next PLC scan." vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;text;align=left;fontColor=#32515d;">
+          <mxGeometry as="geometry" x="30" y="704" width="670" height="34" />
+        </mxCell>
+        <object id="req" label="AlarmRequest" kind="source" variable="AlarmRequest" valueType="BOOL" initial="FALSE">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;rounded=1;fillColor=#e8f5f0;strokeColor=#518772;">
+            <mxGeometry as="geometry" x="30" y="65" width="125" height="30" />
+          </mxCell>
+        </object>
+        <object id="on" label="OnTime" kind="source" variable="OnTime" valueType="TIME" initial="T#500ms">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;rounded=1;fillColor=#e8f5f0;strokeColor=#518772;">
+            <mxGeometry as="geometry" x="30" y="145" width="125" height="30" />
+          </mxCell>
+        </object>
+        <object id="off" label="OffTime" kind="source" variable="OffTime" valueType="TIME" initial="T#500ms">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;rounded=1;fillColor=#e8f5f0;strokeColor=#518772;">
+            <mxGeometry as="geometry" x="30" y="205" width="125" height="30" />
+          </mxCell>
+        </object>
+        <object id="zero" label="T#0ms" kind="source" variable="T#0ms" valueType="TIME" initial="T#0ms">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;rounded=1;fillColor=#e8f5f0;strokeColor=#518772;">
+            <mxGeometry as="geometry" x="30" y="265" width="125" height="30" />
+          </mxCell>
+        </object>
+        <object id="clock" label="Now" kind="source" variable="Now" valueType="TIME" initial="T#0ms">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;rounded=1;fillColor=#e8f5f0;strokeColor=#518772;">
+            <mxGeometry as="geometry" x="30" y="355" width="125" height="30" />
+          </mxCell>
+        </object>
+        <object id="phase" label="PhaseStart" kind="source" variable="PhaseStart" valueType="TIME" initial="T#0ms">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;rounded=1;fillColor=#e8f5f0;strokeColor=#518772;">
+            <mxGeometry as="geometry" x="30" y="415" width="125" height="30" />
+          </mxCell>
+        </object>
+        <object id="lamp" label="LampOn" kind="source" variable="LampOn" valueType="BOOL" initial="FALSE">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;rounded=1;fillColor=#e8f5f0;strokeColor=#518772;">
+            <mxGeometry as="geometry" x="30" y="475" width="125" height="30" />
+          </mxCell>
+        </object>
+        <object id="run" label="WasRunning" kind="source" variable="WasRunning" valueType="BOOL" initial="FALSE">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;rounded=1;fillColor=#e8f5f0;strokeColor=#518772;">
+            <mxGeometry as="geometry" x="30" y="545" width="125" height="30" />
+          </mxCell>
+        </object>
+        <object id="pol" label="ActiveHigh" kind="source" variable="ActiveHigh" valueType="BOOL" initial="TRUE">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;rounded=1;fillColor=#e8f5f0;strokeColor=#518772;">
+            <mxGeometry as="geometry" x="30" y="630" width="125" height="30" />
+          </mxCell>
+        </object>
+        <object id="v_on" label="10  GT" kind="block" operator="GT" order="10">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;rounded=0;fillColor=#e5eff7;strokeColor=#517686;fontStyle=1;verticalAlign=top;spacingTop=4;">
+            <mxGeometry as="geometry" x="215" y="132" width="115" height="69" />
+          </mxCell>
+        </object>
+        <mxCell id="v_on_port_IN1" value="IN1" vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;text;align=left;fontSize=10;">
+          <mxGeometry as="geometry" x="220" y="148" width="50" height="16" />
+        </mxCell>
+        <object id="v_on_wire_IN1" label="" kind="wire" port="IN1">
+          <mxCell edge="1" parent="1" source="on" target="v_on" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;exitX=1;exitY=0.5;entryX=0;entryY=0.3333;strokeColor=#46606d;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <mxCell id="v_on_port_IN2" value="IN2" vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;text;align=left;fontSize=10;">
+          <mxGeometry as="geometry" x="220" y="170" width="50" height="16" />
+        </mxCell>
+        <object id="v_on_wire_IN2" label="" kind="wire" port="IN2">
+          <mxCell edge="1" parent="1" source="zero" target="v_on" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;exitX=1;exitY=0.5;entryX=0;entryY=0.6522;strokeColor=#46606d;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="v_off" label="11  GT" kind="block" operator="GT" order="11">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;rounded=0;fillColor=#e5eff7;strokeColor=#517686;fontStyle=1;verticalAlign=top;spacingTop=4;">
+            <mxGeometry as="geometry" x="215" y="222" width="115" height="69" />
+          </mxCell>
+        </object>
+        <mxCell id="v_off_port_IN1" value="IN1" vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;text;align=left;fontSize=10;">
+          <mxGeometry as="geometry" x="220" y="238" width="50" height="16" />
+        </mxCell>
+        <object id="v_off_wire_IN1" label="" kind="wire" port="IN1">
+          <mxCell edge="1" parent="1" source="off" target="v_off" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;exitX=1;exitY=0.5;entryX=0;entryY=0.3333;strokeColor=#46606d;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <mxCell id="v_off_port_IN2" value="IN2" vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;text;align=left;fontSize=10;">
+          <mxGeometry as="geometry" x="220" y="260" width="50" height="16" />
+        </mxCell>
+        <object id="v_off_wire_IN2" label="" kind="wire" port="IN2">
+          <mxCell edge="1" parent="1" source="zero" target="v_off" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;exitX=1;exitY=0.5;entryX=0;entryY=0.6522;strokeColor=#46606d;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="ready" label="12  AND" kind="block" operator="AND" order="12">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;rounded=0;fillColor=#e5eff7;strokeColor=#517686;fontStyle=1;verticalAlign=top;spacingTop=4;">
+            <mxGeometry as="geometry" x="405" y="76" width="115" height="91" />
+          </mxCell>
+        </object>
+        <mxCell id="ready_port_IN1" value="IN1" vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;text;align=left;fontSize=10;">
+          <mxGeometry as="geometry" x="410" y="92" width="50" height="16" />
+        </mxCell>
+        <object id="ready_wire_IN1" label="" kind="wire" port="IN1">
+          <mxCell edge="1" parent="1" source="req" target="ready" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;exitX=1;exitY=0.5;entryX=0;entryY=0.2527;strokeColor=#46606d;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <mxCell id="ready_port_IN2" value="IN2" vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;text;align=left;fontSize=10;">
+          <mxGeometry as="geometry" x="410" y="114" width="50" height="16" />
+        </mxCell>
+        <object id="ready_wire_IN2" label="" kind="wire" port="IN2">
+          <mxCell edge="1" parent="1" source="v_on" target="ready" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;exitX=1;exitY=0.5;entryX=0;entryY=0.4945;strokeColor=#46606d;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <mxCell id="ready_port_IN3" value="IN3" vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;text;align=left;fontSize=10;">
+          <mxGeometry as="geometry" x="410" y="136" width="50" height="16" />
+        </mxCell>
+        <object id="ready_wire_IN3" label="" kind="wire" port="IN3">
+          <mxCell edge="1" parent="1" source="v_off" target="ready" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;exitX=1;exitY=0.5;entryX=0;entryY=0.7363;strokeColor=#46606d;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="elapsed" label="13  SUB_TIME" kind="block" operator="SUB_TIME" order="13">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;rounded=0;fillColor=#e5eff7;strokeColor=#517686;fontStyle=1;verticalAlign=top;spacingTop=4;">
+            <mxGeometry as="geometry" x="220" y="335" width="115" height="69" />
+          </mxCell>
+        </object>
+        <mxCell id="elapsed_port_IN1" value="IN1" vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;text;align=left;fontSize=10;">
+          <mxGeometry as="geometry" x="225" y="351" width="50" height="16" />
+        </mxCell>
+        <object id="elapsed_wire_IN1" label="" kind="wire" port="IN1">
+          <mxCell edge="1" parent="1" source="clock" target="elapsed" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;exitX=1;exitY=0.5;entryX=0;entryY=0.3333;strokeColor=#46606d;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <mxCell id="elapsed_port_IN2" value="IN2" vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;text;align=left;fontSize=10;">
+          <mxGeometry as="geometry" x="225" y="373" width="50" height="16" />
+        </mxCell>
+        <object id="elapsed_wire_IN2" label="" kind="wire" port="IN2">
+          <mxCell edge="1" parent="1" source="phase" target="elapsed" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;exitX=1;exitY=0.5;entryX=0;entryY=0.6522;strokeColor=#46606d;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="preset" label="14  SEL" kind="block" operator="SEL" order="14">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;rounded=0;fillColor=#e5eff7;strokeColor=#517686;fontStyle=1;verticalAlign=top;spacingTop=4;">
+            <mxGeometry as="geometry" x="220" y="445" width="115" height="91" />
+          </mxCell>
+        </object>
+        <mxCell id="preset_port_G" value="G" vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;text;align=left;fontSize=10;">
+          <mxGeometry as="geometry" x="225" y="461" width="50" height="16" />
+        </mxCell>
+        <object id="preset_wire_G" label="" kind="wire" port="G">
+          <mxCell edge="1" parent="1" source="lamp" target="preset" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;exitX=1;exitY=0.5;entryX=0;entryY=0.2527;strokeColor=#46606d;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <mxCell id="preset_port_IN0" value="IN0" vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;text;align=left;fontSize=10;">
+          <mxGeometry as="geometry" x="225" y="483" width="50" height="16" />
+        </mxCell>
+        <object id="preset_wire_IN0" label="" kind="wire" port="IN0">
+          <mxCell edge="1" parent="1" source="off" target="preset" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;exitX=1;exitY=0.5;entryX=0;entryY=0.4945;strokeColor=#46606d;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <mxCell id="preset_port_IN1" value="IN1" vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;text;align=left;fontSize=10;">
+          <mxGeometry as="geometry" x="225" y="505" width="50" height="16" />
+        </mxCell>
+        <object id="preset_wire_IN1" label="" kind="wire" port="IN1">
+          <mxCell edge="1" parent="1" source="on" target="preset" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;exitX=1;exitY=0.5;entryX=0;entryY=0.7363;strokeColor=#46606d;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="due" label="15  GE" kind="block" operator="GE" order="15">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;rounded=0;fillColor=#e5eff7;strokeColor=#517686;fontStyle=1;verticalAlign=top;spacingTop=4;">
+            <mxGeometry as="geometry" x="405" y="380" width="115" height="69" />
+          </mxCell>
+        </object>
+        <mxCell id="due_port_IN1" value="IN1" vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;text;align=left;fontSize=10;">
+          <mxGeometry as="geometry" x="410" y="396" width="50" height="16" />
+        </mxCell>
+        <object id="due_wire_IN1" label="" kind="wire" port="IN1">
+          <mxCell edge="1" parent="1" source="elapsed" target="due" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;exitX=1;exitY=0.5;entryX=0;entryY=0.3333;strokeColor=#46606d;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <mxCell id="due_port_IN2" value="IN2" vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;text;align=left;fontSize=10;">
+          <mxGeometry as="geometry" x="410" y="418" width="50" height="16" />
+        </mxCell>
+        <object id="due_wire_IN2" label="" kind="wire" port="IN2">
+          <mxCell edge="1" parent="1" source="preset" target="due" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;exitX=1;exitY=0.5;entryX=0;entryY=0.6522;strokeColor=#46606d;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="unarmed" label="16  NOT" kind="block" operator="NOT" order="16">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;rounded=0;fillColor=#e5eff7;strokeColor=#517686;fontStyle=1;verticalAlign=top;spacingTop=4;">
+            <mxGeometry as="geometry" x="405" y="525" width="115" height="47" />
+          </mxCell>
+        </object>
+        <mxCell id="unarmed_port_IN" value="IN" vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;text;align=left;fontSize=10;">
+          <mxGeometry as="geometry" x="410" y="541" width="50" height="16" />
+        </mxCell>
+        <object id="unarmed_wire_IN" label="" kind="wire" port="IN">
+          <mxCell edge="1" parent="1" source="run" target="unarmed" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;exitX=1;exitY=0.5;entryX=0;entryY=0.4894;strokeColor=#46606d;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="toggle" label="17  AND" kind="block" operator="AND" order="17">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;rounded=0;fillColor=#e5eff7;strokeColor=#517686;fontStyle=1;verticalAlign=top;spacingTop=4;">
+            <mxGeometry as="geometry" x="600" y="270" width="115" height="91" />
+          </mxCell>
+        </object>
+        <mxCell id="toggle_port_IN1" value="IN1" vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;text;align=left;fontSize=10;">
+          <mxGeometry as="geometry" x="605" y="286" width="50" height="16" />
+        </mxCell>
+        <object id="toggle_wire_IN1" label="" kind="wire" port="IN1">
+          <mxCell edge="1" parent="1" source="ready" target="toggle" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;exitX=1;exitY=0.5;entryX=0;entryY=0.2527;strokeColor=#46606d;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <mxCell id="toggle_port_IN2" value="IN2" vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;text;align=left;fontSize=10;">
+          <mxGeometry as="geometry" x="605" y="308" width="50" height="16" />
+        </mxCell>
+        <object id="toggle_wire_IN2" label="" kind="wire" port="IN2">
+          <mxCell edge="1" parent="1" source="run" target="toggle" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;exitX=1;exitY=0.5;entryX=0;entryY=0.4945;strokeColor=#46606d;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <mxCell id="toggle_port_IN3" value="IN3" vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;text;align=left;fontSize=10;">
+          <mxGeometry as="geometry" x="605" y="330" width="50" height="16" />
+        </mxCell>
+        <object id="toggle_wire_IN3" label="" kind="wire" port="IN3">
+          <mxCell edge="1" parent="1" source="due" target="toggle" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;exitX=1;exitY=0.5;entryX=0;entryY=0.7363;strokeColor=#46606d;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="start" label="18  AND" kind="block" operator="AND" order="18">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;rounded=0;fillColor=#e5eff7;strokeColor=#517686;fontStyle=1;verticalAlign=top;spacingTop=4;">
+            <mxGeometry as="geometry" x="600" y="105" width="115" height="69" />
+          </mxCell>
+        </object>
+        <mxCell id="start_port_IN1" value="IN1" vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;text;align=left;fontSize=10;">
+          <mxGeometry as="geometry" x="605" y="121" width="50" height="16" />
+        </mxCell>
+        <object id="start_wire_IN1" label="" kind="wire" port="IN1">
+          <mxCell edge="1" parent="1" source="ready" target="start" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;exitX=1;exitY=0.5;entryX=0;entryY=0.3333;strokeColor=#46606d;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <mxCell id="start_port_IN2" value="IN2" vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;text;align=left;fontSize=10;">
+          <mxGeometry as="geometry" x="605" y="143" width="50" height="16" />
+        </mxCell>
+        <object id="start_wire_IN2" label="" kind="wire" port="IN2">
+          <mxCell edge="1" parent="1" source="unarmed" target="start" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;exitX=1;exitY=0.5;entryX=0;entryY=0.6522;strokeColor=#46606d;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="stamp" label="19  OR" kind="block" operator="OR" order="19">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;rounded=0;fillColor=#e5eff7;strokeColor=#517686;fontStyle=1;verticalAlign=top;spacingTop=4;">
+            <mxGeometry as="geometry" x="790" y="115" width="115" height="69" />
+          </mxCell>
+        </object>
+        <mxCell id="stamp_port_IN1" value="IN1" vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;text;align=left;fontSize=10;">
+          <mxGeometry as="geometry" x="795" y="131" width="50" height="16" />
+        </mxCell>
+        <object id="stamp_wire_IN1" label="" kind="wire" port="IN1">
+          <mxCell edge="1" parent="1" source="start" target="stamp" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;exitX=1;exitY=0.5;entryX=0;entryY=0.3333;strokeColor=#46606d;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <mxCell id="stamp_port_IN2" value="IN2" vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;text;align=left;fontSize=10;">
+          <mxGeometry as="geometry" x="795" y="153" width="50" height="16" />
+        </mxCell>
+        <object id="stamp_wire_IN2" label="" kind="wire" port="IN2">
+          <mxCell edge="1" parent="1" source="toggle" target="stamp" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;exitX=1;exitY=0.5;entryX=0;entryY=0.6522;strokeColor=#46606d;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="new_phase" label="20  SEL" kind="block" operator="SEL" order="20">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;rounded=0;fillColor=#e5eff7;strokeColor=#517686;fontStyle=1;verticalAlign=top;spacingTop=4;">
+            <mxGeometry as="geometry" x="985" y="120" width="115" height="91" />
+          </mxCell>
+        </object>
+        <mxCell id="new_phase_port_G" value="G" vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;text;align=left;fontSize=10;">
+          <mxGeometry as="geometry" x="990" y="136" width="50" height="16" />
+        </mxCell>
+        <object id="new_phase_wire_G" label="" kind="wire" port="G">
+          <mxCell edge="1" parent="1" source="stamp" target="new_phase" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;exitX=1;exitY=0.5;entryX=0;entryY=0.2527;strokeColor=#46606d;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <mxCell id="new_phase_port_IN0" value="IN0" vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;text;align=left;fontSize=10;">
+          <mxGeometry as="geometry" x="990" y="158" width="50" height="16" />
+        </mxCell>
+        <object id="new_phase_wire_IN0" label="" kind="wire" port="IN0">
+          <mxCell edge="1" parent="1" source="phase" target="new_phase" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;exitX=1;exitY=0.5;entryX=0;entryY=0.4945;strokeColor=#46606d;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <mxCell id="new_phase_port_IN1" value="IN1" vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;text;align=left;fontSize=10;">
+          <mxGeometry as="geometry" x="990" y="180" width="50" height="16" />
+        </mxCell>
+        <object id="new_phase_wire_IN1" label="" kind="wire" port="IN1">
+          <mxCell edge="1" parent="1" source="clock" target="new_phase" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;exitX=1;exitY=0.5;entryX=0;entryY=0.7363;strokeColor=#46606d;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="flip" label="21  XOR" kind="block" operator="XOR" order="21">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;rounded=0;fillColor=#e5eff7;strokeColor=#517686;fontStyle=1;verticalAlign=top;spacingTop=4;">
+            <mxGeometry as="geometry" x="795" y="330" width="115" height="69" />
+          </mxCell>
+        </object>
+        <mxCell id="flip_port_IN1" value="IN1" vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;text;align=left;fontSize=10;">
+          <mxGeometry as="geometry" x="800" y="346" width="50" height="16" />
+        </mxCell>
+        <object id="flip_wire_IN1" label="" kind="wire" port="IN1">
+          <mxCell edge="1" parent="1" source="lamp" target="flip" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;exitX=1;exitY=0.5;entryX=0;entryY=0.3333;strokeColor=#46606d;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <mxCell id="flip_port_IN2" value="IN2" vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;text;align=left;fontSize=10;">
+          <mxGeometry as="geometry" x="800" y="368" width="50" height="16" />
+        </mxCell>
+        <object id="flip_wire_IN2" label="" kind="wire" port="IN2">
+          <mxCell edge="1" parent="1" source="toggle" target="flip" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;exitX=1;exitY=0.5;entryX=0;entryY=0.6522;strokeColor=#46606d;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="new_lamp" label="22  AND" kind="block" operator="AND" order="22">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;rounded=0;fillColor=#e5eff7;strokeColor=#517686;fontStyle=1;verticalAlign=top;spacingTop=4;">
+            <mxGeometry as="geometry" x="985" y="350" width="115" height="69" />
+          </mxCell>
+        </object>
+        <mxCell id="new_lamp_port_IN1" value="IN1" vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;text;align=left;fontSize=10;">
+          <mxGeometry as="geometry" x="990" y="366" width="50" height="16" />
+        </mxCell>
+        <object id="new_lamp_wire_IN1" label="" kind="wire" port="IN1">
+          <mxCell edge="1" parent="1" source="ready" target="new_lamp" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;exitX=1;exitY=0.5;entryX=0;entryY=0.3333;strokeColor=#46606d;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <mxCell id="new_lamp_port_IN2" value="IN2" vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;text;align=left;fontSize=10;">
+          <mxGeometry as="geometry" x="990" y="388" width="50" height="16" />
+        </mxCell>
+        <object id="new_lamp_wire_IN2" label="" kind="wire" port="IN2">
+          <mxCell edge="1" parent="1" source="flip" target="new_lamp" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;exitX=1;exitY=0.5;entryX=0;entryY=0.6522;strokeColor=#46606d;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="level" label="23  EQ" kind="block" operator="EQ" order="23">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;rounded=0;fillColor=#e5eff7;strokeColor=#517686;fontStyle=1;verticalAlign=top;spacingTop=4;">
+            <mxGeometry as="geometry" x="1170" y="500" width="115" height="69" />
+          </mxCell>
+        </object>
+        <mxCell id="level_port_IN1" value="IN1" vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;text;align=left;fontSize=10;">
+          <mxGeometry as="geometry" x="1175" y="516" width="50" height="16" />
+        </mxCell>
+        <object id="level_wire_IN1" label="" kind="wire" port="IN1">
+          <mxCell edge="1" parent="1" source="new_lamp" target="level" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;exitX=1;exitY=0.5;entryX=0;entryY=0.3333;strokeColor=#46606d;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <mxCell id="level_port_IN2" value="IN2" vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;text;align=left;fontSize=10;">
+          <mxGeometry as="geometry" x="1175" y="538" width="50" height="16" />
+        </mxCell>
+        <object id="level_wire_IN2" label="" kind="wire" port="IN2">
+          <mxCell edge="1" parent="1" source="pol" target="level" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;exitX=1;exitY=0.5;entryX=0;entryY=0.6522;strokeColor=#46606d;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="phase_out" label="PhaseStart" kind="sink" variable="PhaseStart" order="24">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;rounded=1;fillColor=#faedda;strokeColor=#a68140;">
+            <mxGeometry as="geometry" x="1360" y="135" width="140" height="30" />
+          </mxCell>
+        </object>
+        <object id="phase_out_wire" label="" kind="wire" port="IN">
+          <mxCell edge="1" parent="1" source="new_phase" target="phase_out" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;exitX=1;exitY=0.5;entryX=0;entryY=0.5;strokeColor=#46606d;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="run_out" label="WasRunning" kind="sink" variable="WasRunning" order="25">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;rounded=1;fillColor=#faedda;strokeColor=#a68140;">
+            <mxGeometry as="geometry" x="1360" y="235" width="140" height="30" />
+          </mxCell>
+        </object>
+        <object id="run_out_wire" label="" kind="wire" port="IN">
+          <mxCell edge="1" parent="1" source="ready" target="run_out" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;exitX=1;exitY=0.5;entryX=0;entryY=0.5;strokeColor=#46606d;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="lamp_out" label="LampOn" kind="sink" variable="LampOn" order="26">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;rounded=1;fillColor=#faedda;strokeColor=#a68140;">
+            <mxGeometry as="geometry" x="1360" y="377" width="140" height="30" />
+          </mxCell>
+        </object>
+        <object id="lamp_out_wire" label="" kind="wire" port="IN">
+          <mxCell edge="1" parent="1" source="new_lamp" target="lamp_out" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;exitX=1;exitY=0.5;entryX=0;entryY=0.5;strokeColor=#46606d;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="level_out" label="LampLevel" kind="sink" variable="LampLevel" order="27">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;rounded=1;fillColor=#faedda;strokeColor=#a68140;">
+            <mxGeometry as="geometry" x="1360" y="522" width="140" height="30" />
+          </mxCell>
+        </object>
+        <object id="level_out_wire" label="" kind="wire" port="IN">
+          <mxCell edge="1" parent="1" source="level" target="level_out" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;exitX=1;exitY=0.5;entryX=0;entryY=0.5;strokeColor=#46606d;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="feedback_0" label="" kind="feedback">
+          <mxCell edge="1" parent="1" source="phase_out" target="phase" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;exitX=1;exitY=0.5;entryX=0;entryY=0.5;strokeColor=#62918c;dashed=1;">
+            <mxGeometry as="geometry" relative="1">
+              <Array as="points">
+                <mxPoint x="1520" y="742" />
+                <mxPoint x="17" y="742" />
+              </Array>
+            </mxGeometry>
+          </mxCell>
+        </object>
+        <object id="feedback_1" label="" kind="feedback">
+          <mxCell edge="1" parent="1" source="run_out" target="run" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;exitX=1;exitY=0.5;entryX=0;entryY=0.5;strokeColor=#62918c;dashed=1;">
+            <mxGeometry as="geometry" relative="1">
+              <Array as="points">
+                <mxPoint x="1532" y="765" />
+                <mxPoint x="12" y="765" />
+              </Array>
+            </mxGeometry>
+          </mxCell>
+        </object>
+        <object id="feedback_2" label="" kind="feedback">
+          <mxCell edge="1" parent="1" source="lamp_out" target="lamp" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=0;exitX=1;exitY=0.5;entryX=0;entryY=0.5;strokeColor=#62918c;dashed=1;">
+            <mxGeometry as="geometry" relative="1">
+              <Array as="points">
+                <mxPoint x="1544" y="788" />
+                <mxPoint x="7" y="788" />
+              </Array>
+            </mxGeometry>
+          </mxCell>
+        </object>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

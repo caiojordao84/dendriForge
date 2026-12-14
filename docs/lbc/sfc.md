@@ -14,6 +14,7 @@
 - **Standards:** IEC 60848 (GRAFCET evolution rules, Rule 5 two-phase clearing/setting, OR priority, AND divergence/convergence, macro-steps) and IEC 61131-3 §6.7 / Table 47 (textual SFC syntax and action qualifiers).
 - **Primary Target Profile:** `plc-1200-open-1214` (`execution = "plc_scan"`, `int_bits = 32`), while fully supporting MCU targets (`arduino-uno-r3`, `int_bits = 16`, `execution = "cooperative"`) via the board's canonical I/O Tag Table.
 - **Differential Gate Verification (`DEF-003`):** Verified in Phase 6b by projecting `PouBody::Chart` deterministically to IEC 61131-3 ST (`StCommentDialect::RuSTy`) and compiling/executing natively via RuSTy (`plc`) against `dendri-vm` traces.
+- **Executable export:** C++ and ST share the same state and transition projection. Each call of the exported POU represents one scan at the configured period, with a default of 10 ms. Executable text export reports `ERR_UNSUPPORTED_CAPABILITY` for enclosed macro-steps.
 
 ---
 
@@ -53,6 +54,10 @@ StepList        ::= Ident | "(" Ident { "," Ident } ")" ;
 - Multiple `to` steps (`TO (S3, S4)`) express **simultaneous (AND) divergence**.
 - Multiple transitions sharing a `from` step express **selective (OR) divergence**, resolved strictly by ascending `priority: u32` (default `0`, tie-broken deterministically by declaration order / left-to-right visual order).
 - Visual step coordinates `(x, y)` live exclusively in `[boards.presentation].node_coords` keyed by `SfcStep.id` (never in executable IR).
+
+The chart lexer shares TIME and double-quoted string decoding with the
+[canonical ASL grammar](../architecture/01-asl-ir-and-project-schema.md#42-formal-canonical-expression-grammar-pratt-parser--canonical-printer).
+Transition guards and action expressions can use signed TIME literals such as `T#-1.5ms`.
 
 ### 1.2 Normative IEC 60848 Rule 5 Two-Phase Evolution Semantics
 
@@ -119,7 +124,7 @@ At load time inside `dendri-vm` (strictly in memory, never written back to ASL),
 
 ## 2. Per-Board Type Mapping
 
-SFC receptivities and inline action bodies use the full ASL v2 static type system (`01` §2):
+SFC receptivities and inline action bodies use the full ASL static type system (`01` §2):
 
 | SFC Construct | Allowed ASL Types | Board `[cpu] int_bits` Interaction |
 |---|---|---|

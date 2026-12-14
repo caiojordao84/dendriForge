@@ -1900,9 +1900,10 @@ END_SFC_CHART
 "#;
     let parsed_plc = fe.parse(plc_src, &plc_ctx()).expect("parse plc sfc");
     let proj = Project {
+        hmi: None,
+        source: None,
         meta: ProjectMeta {
-            schema_version: "2.0".to_owned(),
-            asl_version: "0.1.0".to_owned(),
+            asl_version: dendri_ast::ASL_VERSION.to_owned(),
             requires: vec!["asl-core@1".to_owned()],
             name: "SfcValidated".to_owned(),
             author: String::new(),

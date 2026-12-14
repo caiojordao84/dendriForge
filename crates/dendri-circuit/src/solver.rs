@@ -29,6 +29,8 @@ pub struct CircuitConfig {
     pub max_coupling_passes: usize,
     /// Voltage source current threshold (in A) flagging [`FaultKind::ShortCircuit`].
     pub short_circuit_current_a: f64,
+    /// Minimum island size eligible for sparse storage, or `None` to always use the dense solver.
+    pub sparse_min_unknowns: Option<usize>,
 }
 
 impl Default for CircuitConfig {
@@ -40,6 +42,7 @@ impl Default for CircuitConfig {
             max_nr_iters: 60,
             max_coupling_passes: 6,
             short_circuit_current_a: 50.0,
+            sparse_min_unknowns: Some(128),
         }
     }
 }
@@ -47,6 +50,8 @@ impl Default for CircuitConfig {
 /// Hard error returned during circuit construction or topology compilation.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum CircuitError {
+    #[error("board `{board}` has no electrical model for profile `{profile}`")]
+    MissingBoardModel { board: String, profile: String },
     #[error("duplicate component instance `{0}`")]
     DuplicateComponent(String),
     #[error("unknown component instance `{0}`")]
@@ -246,6 +251,8 @@ pub struct Circuit {
     islands: Vec<IslandPlan>,
     /// Solved voltage per canonical net ID.
     net_voltages: BTreeMap<usize, f64>,
+    invalid_nets: BTreeSet<usize>,
+    invalid_components: BTreeSet<usize>,
     time_us: u64,
     last_warnings: Vec<WarningKind>,
     last_faults: Vec<ElectricalFault>,
@@ -275,6 +282,8 @@ impl Circuit {
             ground_nets: BTreeSet::new(),
             islands: Vec::new(),
             net_voltages: BTreeMap::new(),
+            invalid_nets: BTreeSet::new(),
+            invalid_components: BTreeSet::new(),
             time_us: 0,
             last_warnings: Vec::new(),
             last_faults: Vec::new(),
@@ -490,7 +499,7 @@ impl Circuit {
         })
     }
 
-    /// Reads the solved node voltage at terminal `(inst, port)` (returns `0.0` for ground or unknown).
+    /// Reads the solved node voltage. An island without a solution returns `NaN`.
     #[must_use]
     pub fn terminal_voltage(&self, inst: &str, port: &str) -> f64 {
         let key = (inst.to_owned(), port.to_owned());
@@ -500,7 +509,24 @@ impl Circuit {
         if self.ground_nets.contains(&net) {
             return 0.0;
         }
+        if self.invalid_nets.contains(&net) {
+            return f64::NAN;
+        }
         self.net_voltages.get(&net).copied().unwrap_or(0.0)
+    }
+
+    /// Whether a concrete circuit model was installed for an instance.
+    #[must_use]
+    pub fn contains_component(&self, id: &str) -> bool {
+        self.comp_index.contains_key(id)
+    }
+
+    /// Whether a component can publish telemetry from the current solution.
+    #[must_use]
+    pub fn component_solution_is_valid(&self, id: &str) -> bool {
+        self.comp_index
+            .get(id)
+            .is_none_or(|idx| !self.invalid_components.contains(idx))
     }
 
     /// Returns the last solved current (in A) for component `id`.
@@ -562,7 +588,7 @@ impl Circuit {
         let mut v_max = f64::NEG_INFINITY;
 
         for s in &probe.samples {
-            if s.time_us < from_time_us {
+            if s.time_us < from_time_us || !s.voltage_v.is_finite() {
                 continue;
             }
             count += 1;
@@ -699,6 +725,8 @@ impl Circuit {
 
         // Build each IslandPlan deterministically
         self.islands.clear();
+        self.invalid_nets.clear();
+        self.invalid_components.clear();
         for (island_idx, (root, nets)) in island_nets.into_iter().enumerate() {
             let members = island_members.remove(&root).unwrap_or_default();
             let has_ground = nets.iter().any(|n| self.ground_nets.contains(n));
@@ -879,12 +907,18 @@ impl Circuit {
 
         // Only auto-solve DC operating point if NEVER initialized yet (preserves switch-flip
         // initial conditions established by an explicit `solve_dc_op()` or `use_initial_conditions()`!).
-        if !self.dc_initialized {
-            let _ = self.solve_dc_op();
-        }
-
-        let mut last_report = self.current_report();
+        let mut last_report = if self.dc_initialized {
+            self.current_report()
+        } else {
+            self.solve_dc_op()
+        };
+        let mut failures = BTreeMap::new();
         while self.time_us < target_us {
+            for fault in &last_report.faults {
+                if let FaultKind::ConvergenceFailure { island_index } = fault.kind {
+                    failures.insert(island_index, fault.clone());
+                }
+            }
             let remaining = target_us - self.time_us;
             let step_us = remaining.min(max_dt_us).max(1);
             self.time_us = self.time_us.saturating_add(step_us);
@@ -897,6 +931,13 @@ impl Circuit {
             self.state_dirty = false;
             self.record_probes();
         }
+
+        for fault in &last_report.faults {
+            if let FaultKind::ConvergenceFailure { island_index } = fault.kind {
+                failures.remove(&island_index);
+            }
+        }
+        last_report.faults.extend(failures.into_values());
 
         last_report
     }
@@ -939,6 +980,9 @@ impl Circuit {
         let max_passes = self.config.max_coupling_passes.max(1);
         for pass in 0..max_passes {
             stats.clear();
+            self.invalid_nets.clear();
+            self.invalid_components.clear();
+            faults.clear();
             let mut coupling_changed = false;
 
             let island_count = self.islands.len();
@@ -954,11 +998,17 @@ impl Circuit {
                     });
                 }
                 if let Some(isl) = self.islands.get_mut(i_idx) {
-                    for (&net_id, &local_idx) in &isl.net_to_local {
-                        let v = x_sol.get(local_idx).copied().unwrap_or(0.0);
-                        self.net_voltages.insert(net_id, v);
+                    if converged {
+                        for (&net_id, &local_idx) in &isl.net_to_local {
+                            let v = x_sol.get(local_idx).copied().unwrap_or(0.0);
+                            self.net_voltages.insert(net_id, v);
+                        }
+                        isl.last_x = x_sol;
+                    } else {
+                        self.invalid_nets.extend(isl.net_to_local.keys().copied());
+                        self.invalid_components
+                            .extend(isl.members.iter().map(|(idx, _)| *idx));
                     }
-                    isl.last_x = x_sol;
                     stats.push(IslandSolveStats {
                         island_index: isl.index,
                         node_count: isl.net_to_local.len(),
@@ -1003,12 +1053,12 @@ impl Circuit {
         // Fast path: purely linear island -> 1 single LU solve!
         if !isl.has_nonlinear {
             let mat = self.build_island_matrix(isl, &isl.last_x, mode, self.config.gmin, 1.0);
-            return match mat.solve() {
+            return match mat.solve_owned() {
                 Ok(x) => (x, 1, true),
                 Err(_) => {
                     // Try slightly stronger Gmin bleed on near-singular floating island
                     let mat2 = self.build_island_matrix(isl, &isl.last_x, mode, 1e-9, 1.0);
-                    match mat2.solve() {
+                    match mat2.solve_owned() {
                         Ok(x) => (x, 1, true),
                         Err(_) => (vec![0.0; isl.total_unknowns], 1, false),
                     }
@@ -1090,7 +1140,7 @@ impl Circuit {
 
         for iter in 1..=max_iters.max(1) {
             let mat = self.build_island_matrix(isl, &x_cur, mode, gmin, source_scale);
-            let mut x_next = mat.solve().map_err(|_| ())?;
+            let mut x_next = mat.solve_owned().map_err(|_| ())?;
 
             // Apply SPICE3 `pnjlim` junction damping on diode/LED/Zener/BJT updates
             let damped = self.apply_pnjlim(isl, &x_cur, &mut x_next);
@@ -1226,7 +1276,14 @@ impl Circuit {
         gmin: f64,
         source_scale: f64,
     ) -> MnaMatrix {
-        let mut m = MnaMatrix::new(isl.total_unknowns);
+        let n = isl.total_unknowns;
+        let mut m = if self.config.sparse_min_unknowns.is_some_and(|min| n >= min)
+            && isl.members.len() <= n.saturating_mul(4)
+        {
+            MnaMatrix::sparse(n)
+        } else {
+            MnaMatrix::new(n)
+        };
         let read_v = |node: Option<usize>| -> f64 {
             node.and_then(|i| x_cur.get(i).copied()).unwrap_or(0.0)
         };
@@ -1698,6 +1755,9 @@ impl Circuit {
         };
 
         for (c_idx, comp) in self.components.iter_mut().enumerate() {
+            if self.invalid_components.contains(&c_idx) {
+                continue;
+            }
             match &comp.spec {
                 ComponentSpec::Optocoupler(opt) => {
                     let va = v_of(
@@ -1899,6 +1959,9 @@ impl Circuit {
         };
 
         for (c_idx, comp) in self.components.iter_mut().enumerate() {
+            if self.invalid_components.contains(&c_idx) {
+                continue;
+            }
             match &comp.spec {
                 ComponentSpec::Resistor(r) => {
                     let va = read_term(

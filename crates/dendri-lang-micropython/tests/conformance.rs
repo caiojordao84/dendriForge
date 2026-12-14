@@ -44,9 +44,10 @@ fn wrap_in_project(
     requires: Vec<String>,
 ) -> Project {
     Project {
+        hmi: None,
+        source: None,
         meta: ProjectMeta {
-            schema_version: "2.0".to_owned(),
-            asl_version: "2.0".to_owned(),
+            asl_version: dendri_ast::ASL_VERSION.to_owned(),
             requires,
             name: "mpy-conformance".to_owned(),
             author: "dendriForge".to_owned(),
@@ -897,10 +898,10 @@ fn mpy_negative_fixtures_cover_all_error_codes() {
         .expect_err("sleep_ms inside ISR");
     assert!(err.iter().any(|d| d.code == ErrorCode::ErrIsrForbiddenOp));
 
-    // 7. ERR_TOML_SYNTAX (chained comparison rejected)
+    // 7. ERR_TOML_SYNTAX (empty interpolation field)
     let err = fe
-        .parse("def loop() -> None:\n    x: bool = 1 < 2 < 3\n", &esp_ctx)
-        .expect_err("chained comparisons rejected");
+        .parse("def loop() -> None:\n    print(f\"{}\")\n", &esp_ctx)
+        .expect_err("empty interpolation field rejected");
     assert!(err.iter().any(|d| d.code == ErrorCode::ErrTomlSyntax));
 
     // 8. WARN_DUTY_CLAMPED (duty_u16 > 65535)

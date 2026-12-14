@@ -31,6 +31,7 @@ pub(crate) enum Key {
     E,
     F,
     M,
+    N,
     O,
     Q,
     S,
@@ -72,6 +73,7 @@ impl Key {
             "e" => Self::E,
             "f" => Self::F,
             "m" => Self::M,
+            "n" => Self::N,
             "o" => Self::O,
             "q" => Self::Q,
             "s" => Self::S,
@@ -114,6 +116,7 @@ impl Key {
             Self::E => "E",
             Self::F => "F",
             Self::M => "M",
+            Self::N => "N",
             Self::O => "O",
             Self::Q => "Q",
             Self::S => "S",
@@ -254,6 +257,7 @@ pub(crate) fn primary_name() -> &'static str {
 /// Shell and window-manager commands. [`Action::EditorReserved`] is not rebindable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Action {
+    New,
     Open,
     Save,
     SaveAs,
@@ -317,6 +321,7 @@ impl Action {
     #[must_use]
     pub(crate) fn name(self) -> &'static str {
         match self {
+            Self::New => "new",
             Self::Open => "open",
             Self::Save => "save",
             Self::SaveAs => "save_as",
@@ -380,6 +385,7 @@ impl Action {
     #[must_use]
     pub(crate) fn from_name(name: &str) -> Option<Self> {
         Some(match name {
+            "new" => Self::New,
             "open" => Self::Open,
             "save" => Self::Save,
             "save_as" => Self::SaveAs,
@@ -636,6 +642,7 @@ fn host_shortcuts() -> Vec<(Chord, &'static str)> {
 
 fn default_bindings() -> Vec<Binding> {
     let shell = [
+        (Action::New, Chord::new(true, false, false, Key::N)),
         (Action::Open, Chord::new(true, false, false, Key::O)),
         (Action::Save, Chord::new(true, false, false, Key::S)),
         (Action::SaveAs, Chord::new(true, true, false, Key::S)),

@@ -1,0 +1,3 @@
+MPY-001/mpy-001-configurable-blink.py text eol=lf
+MPY-001/mpy-001-pico-beacon-profile-b.py -text
+lexical/lex-01-file-indent-eol.py -text

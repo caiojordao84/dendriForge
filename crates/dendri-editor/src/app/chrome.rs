@@ -604,13 +604,7 @@ impl DendriEditorApp {
             self.notice = Some(format!("recent project is missing: {}", path.display()));
             return;
         }
-        match self.session.open_path(&path) {
-            Ok(()) => {
-                self.files.acknowledge(Some(&path));
-                self.notice = Some(format!("opened {}", path.display()));
-            }
-            Err(err) => self.notice = Some(err.to_string()),
-        }
+        self.request_project_switch(super::ProjectSwitch::Open(path));
     }
 
     fn menus(&mut self, ui: &mut egui::Ui) {
@@ -623,6 +617,9 @@ impl DendriEditorApp {
     }
 
     fn file_menu_contents(&mut self, ui: &mut egui::Ui) {
+        if menu_item(ui, "New", Some("Ctrl+N")).clicked() {
+            self.perform(Action::New);
+        }
         if menu_item(ui, OPEN, Some("Ctrl+O")).clicked() {
             self.pending = Some(FileRequest::Open);
         }
@@ -730,11 +727,21 @@ impl DendriEditorApp {
 
     fn hardware_menu_contents(&mut self, ui: &mut egui::Ui) {
         let boards = self.session.boards();
-        if boards.is_empty() {
+        if self.session.project().is_none() {
             ui.label(NO_BOARD);
+            return;
+        }
+        if menu_item(ui, "Add board…", None).clicked() {
+            self.open_board_picker(None);
+        }
+        if ui
+            .selectable_label(self.session.authoring_board_id().is_none(), "Project code")
+            .clicked()
+        {
+            self.session.focus_project_code();
         }
         for board in boards {
-            let selected = self.session.board_name() == board.id;
+            let selected = self.session.authoring_board_id() == Some(&board.id);
             let label = format!("Focus board {}", board.id);
             if ui.selectable_label(selected, label).clicked()
                 && let Err(err) = self.session.focus_board(&board.id)

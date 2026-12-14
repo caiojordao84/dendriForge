@@ -1606,11 +1606,7 @@ impl Shell {
             .map(|window| window.floating_override)
             .ok_or(WmError::UnknownWindow(id))?;
         if override_flag {
-            let anchor = {
-                let tree = ws
-                    .tree
-                    .as_ref()
-                    .ok_or(WmError::Invariant(InvariantViolation::Focus))?;
+            let anchor = if let Some(tree) = &ws.tree {
                 let anchor =
                     tiled_anchor(ws).ok_or(WmError::Invariant(InvariantViolation::Focus))?;
                 let rect = measure(tree, content, gaps_in)
@@ -1620,13 +1616,19 @@ impl Shell {
                     .find(|(leaf, _)| *leaf == anchor)
                     .map(|(_, rect)| rect)
                     .ok_or(WmError::Invariant(InvariantViolation::Missing(anchor)))?;
-                (anchor, rect)
+                Some((anchor, rect))
+            } else {
+                None
             };
-            let tree = ws
-                .tree
-                .take()
-                .ok_or(WmError::Invariant(InvariantViolation::Focus))?;
-            ws.tree = Some(split_at(tree, anchor.0, id, anchor.1)?);
+            ws.tree = Some(if let Some((anchor, rect)) = anchor {
+                let tree = ws
+                    .tree
+                    .take()
+                    .ok_or(WmError::Invariant(InvariantViolation::Focus))?;
+                split_at(tree, anchor, id, rect)?
+            } else {
+                Node::Leaf(id)
+            });
             let window = ws.windows.get_mut(&id).ok_or(WmError::UnknownWindow(id))?;
             window.floating_override = false;
             Ok(())
@@ -3533,6 +3535,33 @@ mod tests {
         let layout = shell.layout().expect("layout");
         assert_eq!(layout.last().map(|item| item.id), Some(pinned));
         assert_ne!(layout.last().map(|item| item.id), Some(later));
+    }
+
+    #[test]
+    fn floating_rule_can_become_the_first_tile() {
+        for (w, h) in [(640, 480), (1280, 800)] {
+            let bounds = Rect { x: 0, y: 0, w, h };
+            let mut shell = Shell::try_new(bounds, 0, 0).unwrap();
+            shell.toggle_mode().unwrap();
+            let settings = shell.open(320, 240, SETTINGS_TAG).unwrap();
+            assert!(shell.partition().unwrap().is_empty());
+            shell.toggle_float(settings).unwrap();
+            assert_eq!(shell.focus().unwrap(), Some(settings));
+            let placement = shell
+                .layout()
+                .unwrap()
+                .into_iter()
+                .find(|window| window.id == settings)
+                .unwrap();
+            assert!(!placement.floating);
+            assert_eq!(placement.rect, bounds);
+            shell.audit().unwrap();
+        }
+
+        let (_, report) = fuzz_operation_sequence(&[
+            67, 0, 0, 18, 0, 1, 0, 1, 0, 43, 0, 23, 0, 0, 0, 7, 161, 137,
+        ]);
+        assert!(report.violations.is_empty(), "{report:?}");
     }
 
     #[test]

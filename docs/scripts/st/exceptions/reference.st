@@ -1,0 +1,6 @@
+TYPE
+    CounterReference : REF_TO DINT;
+END_TYPE
+
+PROGRAM OB_MAIN
+END_PROGRAM

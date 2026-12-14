@@ -1,6 +1,6 @@
 //! Deterministic discrete-event multi-board orchestrator (`02-simulation-and-electrical-engine.md` §2).
 
-use crate::backend::{DigitalWireFabric, ElectricalBackend};
+use crate::backend::{DigitalWireFabric, ElectricalBackend, ElectricalFailure};
 use crate::timeline::{InputTimeline, StimulusEvent, StimulusKind};
 use crate::{DEFAULT_PLC_SCAN_PERIOD_US, KernelConfig, KernelError};
 use dendri_ast::{ExecutionKind, InterruptEdge, Project};
@@ -195,9 +195,24 @@ pub struct SimKernel {
     booted: bool,
     /// Last error encountered (if any) for snapshot inspection.
     last_error: Option<String>,
+    electrical_failures: BTreeMap<usize, ElectricalFailure>,
 }
 
 impl SimKernel {
+    /// Builds a runtime from a project admitted by the shared execution gate.
+    pub fn from_validated_project(
+        validated: &dendri_validate::ValidatedProject<'_>,
+        config: KernelConfig,
+        timeline: InputTimeline,
+        backend: Option<Box<dyn ElectricalBackend>>,
+    ) -> Result<Self, KernelError> {
+        let project = validated.project();
+        match backend {
+            Some(backend) => Self::with_backend(project, config, timeline, backend),
+            None => Self::new(project, config, timeline),
+        }
+    }
+
     /// Builds a new [`SimKernel`] using the default Phase 2 [`DigitalWireFabric`] backend.
     pub fn new(
         project: &Project,
@@ -287,6 +302,7 @@ impl SimKernel {
             global_trace: TraceRing::with_capacity(max_trace),
             booted: false,
             last_error: None,
+            electrical_failures: BTreeMap::new(),
         };
 
         for ev in timeline.events {
@@ -318,6 +334,11 @@ impl SimKernel {
     #[must_use]
     pub fn backend(&self) -> &dyn ElectricalBackend {
         self.backend.as_ref()
+    }
+
+    /// The latest convergence failure per island encountered since boot.
+    pub fn electrical_failures(&self) -> impl Iterator<Item = &ElectricalFailure> {
+        self.electrical_failures.values()
     }
 
     /// Reads a global ASL variable on `board_id` (for assertions, probes & watch tables).
@@ -373,7 +394,8 @@ impl SimKernel {
                     hw.kind,
                     dendri_ast::HardwareKind::DigitalIn
                         | dendri_ast::HardwareKind::DigitalBidirectional
-                ) {
+                ) && self.backend.input_solution_is_valid(&br.board_id, &hw.pin)
+                {
                     let level = self.backend.read_board_digital_in(&br.board_id, &hw.pin);
                     let high = match level {
                         ElectricalDigitalLevel::High => true,
@@ -407,7 +429,11 @@ impl SimKernel {
             seed: self.config.seed,
             boards,
             global_trace_len: self.global_trace.len(),
-            last_error: self.last_error.clone(),
+            last_error: self.last_error.clone().or_else(|| {
+                self.electrical_failures()
+                    .max_by_key(|failure| failure.time_us)
+                    .map(ToString::to_string)
+            }),
         }
     }
 
@@ -419,7 +445,7 @@ impl SimKernel {
         self.booted = true;
 
         // Solve baseline network before recording initial HW interrupt pin baselines.
-        self.backend.solve_at(0);
+        self.solve_electrical_at(0);
         for br in &mut self.boards {
             let hw_pins: Vec<String> = br
                 .vm
@@ -519,8 +545,25 @@ impl SimKernel {
             self.boot()?;
         }
 
-        while let Some(Reverse(peeked)) = self.queue.peek() {
-            if peeked.time_us > target_us {
+        loop {
+            let queued_time = self.queue.peek().map(|Reverse(event)| event.time_us);
+            // Integrate an electrical edge or bus arrival before stimuli and CPU work at the same instant.
+            if let Some(time_us) = self.backend.next_electrical_event_us()
+                && time_us <= target_us
+                && queued_time.is_none_or(|queued| time_us <= queued)
+            {
+                self.time_us = self.time_us.max(time_us);
+                self.propagate_and_dispatch_hw_ints(self.time_us)?;
+                if self
+                    .backend
+                    .next_electrical_event_us()
+                    .is_some_and(|next| next <= time_us)
+                {
+                    return Err(KernelError::ElectricalEventStalled { time_us });
+                }
+                continue;
+            }
+            if queued_time.is_none_or(|time_us| time_us > target_us) {
                 break;
             }
             let Some(Reverse(ev)) = self.queue.pop() else {
@@ -528,16 +571,6 @@ impl SimKernel {
             };
             self.time_us = self.time_us.max(ev.time_us);
             let now_us = self.time_us;
-
-            // Advance continuous electrical/physics/bus state up to `now_us` whenever an event
-            // is due before any board reads physical inputs on this tick.
-            if self
-                .backend
-                .next_electrical_event_us()
-                .is_some_and(|t| t <= now_us)
-            {
-                self.propagate_and_dispatch_hw_ints(now_us)?;
-            }
 
             match ev.kind {
                 EventKind::ExternalStimulus(stim) => {
@@ -713,12 +746,8 @@ impl SimKernel {
             }
         }
 
-        if self.time_us < target_us {
-            self.time_us = target_us;
-            if self.backend.next_electrical_event_us().is_some() {
-                self.propagate_and_dispatch_hw_ints(target_us)?;
-            }
-        }
+        // Observation horizons are not electrical events: a partial run must not add an extra solve.
+        self.time_us = self.time_us.max(target_us);
         Ok(())
     }
 
@@ -774,9 +803,17 @@ impl SimKernel {
         Ok(bridge.output_changed)
     }
 
+    fn solve_electrical_at(&mut self, time_us: u64) {
+        self.backend.solve_at(time_us);
+        for failure in self.backend.electrical_failures() {
+            self.electrical_failures
+                .insert(failure.island_index, failure);
+        }
+    }
+
     fn propagate_and_dispatch_hw_ints(&mut self, time_us: u64) -> Result<(), KernelError> {
         for _depth in 0..self.config.max_isr_cascade {
-            self.backend.solve_at(time_us);
+            self.solve_electrical_at(time_us);
 
             // Collect any pending communication receive events (`OB_COMM_EVENT` / `OB50`) from bus fabric.
             let comm_events = self.backend.drain_comm_events();

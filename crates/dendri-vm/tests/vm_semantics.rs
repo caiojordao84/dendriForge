@@ -24,8 +24,7 @@ fn load_single_board(toml_src: &str, cfg: VmConfig) -> Result<BoardVm, String> {
 fn cycle_clock_accumulates_sub_microsecond_remainder_and_wait_never_wakes_early() {
     let toml = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "PollLoop"
 
@@ -99,8 +98,7 @@ body = [
 fn cooperative_wait_yields_mid_loop_and_resumes_preserving_locals() {
     let toml = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "CoopYield"
 
@@ -190,8 +188,7 @@ fn safety_guardrails_recursion_empty_loop_div_zero_overflow_and_shadowing() {
     // 1. Infinite recursion -> StackOverflow (never Rust stack crash!)
     let rec_toml = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "Rec"
 
@@ -241,8 +238,7 @@ args = []
     // 2. Empty infinite `while` loop -> ScanBudgetExceeded AND advances fiber_cycles
     let inf_toml = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "Inf"
 
@@ -281,8 +277,7 @@ body = []
     // 3. Lexical shadowing + break/continue + div-by-zero + overflow Trap
     let shadow_toml = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "Shadow"
 
@@ -367,8 +362,7 @@ body = [
     // 4. Division by zero & overflow trap
     let div0 = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "Div0"
 
@@ -423,8 +417,7 @@ value = "y + 1"
     // 4b. Actual integer division by zero & modulo by zero -> RuntimeError::DivisionByZero
     let zero_div_toml = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "RealDiv0"
 
@@ -487,8 +480,7 @@ value = "42 / z"
 fn indeterminate_digital_input_follows_policy_and_emits_warning() {
     let toml = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "Indet"
 
@@ -552,8 +544,7 @@ value = "IN_PIN"
 fn ladder_materialized_power_flow_mid_rung_reset_empty_open_and_ton_q() {
     let toml = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "LadderSemantics"
 
@@ -715,8 +706,7 @@ target = "LAMP"
 fn grafcet_deterministic_or_priority_rule5_simultaneous_and_n_auto_reset() {
     let toml = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "GrafcetExact"
 
@@ -846,8 +836,7 @@ receptivity = "S1.X"
 fn foreign_halts_with_four_part_message_unless_assumption_recorded() {
     let without_assumption = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "ForeignHalt"
 
@@ -894,8 +883,7 @@ text = "servo.write(90);"
 fn libm_transcendentals_time_diff_and_comm_event_ob50() {
     let toml = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "MathAndOb50"
 
@@ -978,8 +966,7 @@ value = "rx_count + 1"
 fn grafcet_qualifiers_and_convergence_stability_guard() {
     let toml = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "GrafcetQuals"
 
@@ -1122,8 +1109,7 @@ receptivity = "S1A.X AND S1B.X"
     // Stability-cycle guard: evolve_to_stability = true with unconditional cycle -> SfcInstabilityLoop
     let cycle_toml = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "SfcCycle"
 
@@ -1188,8 +1174,7 @@ proptest! {
     ) {
         let toml = format!(r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "FuzzVm"
 

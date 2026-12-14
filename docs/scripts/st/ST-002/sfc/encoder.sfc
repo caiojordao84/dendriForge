@@ -1,0 +1,221 @@
+VAR_GLOBAL
+    (* Logical I/O for a cyclic PLC task. *)
+    ChannelA : BOOL := FALSE;
+    ChannelB : BOOL := FALSE;
+    LoadPosition : BOOL := FALSE;
+    Preset : DINT := 0;
+    Publish : BOOL := FALSE;
+    Position : DINT := 0;
+    Status : UINT := 0;
+    FrameReady : BOOL := FALSE;
+    Tx0 : BYTE;
+    Tx1 : BYTE;
+    Tx2 : BYTE;
+    Tx3 : BYTE;
+    Tx4 : BYTE;
+    Tx5 : BYTE;
+END_VAR
+
+FUNCTION LimitPosition : DINT
+    VAR_INPUT
+        Candidate : DINT;
+    END_VAR
+    VAR CONSTANT
+        Lower : DINT := -10000;
+        Upper : DINT := 10000;
+    END_VAR
+    IF Candidate < Lower THEN
+        RETURN Lower;
+    ELSIF Candidate > Upper THEN
+        RETURN Upper;
+    ELSE
+        RETURN Candidate;
+    END_IF;
+END_FUNCTION
+
+FUNCTION StepPosition : DINT
+    VAR_INPUT
+        Current : DINT;
+        Reverse : BOOL;
+    END_VAR
+    VAR CONSTANT
+        CountStep : INT := 1;
+    END_VAR
+    IF Reverse THEN
+        RETURN LimitPosition(Current - INT_TO_DINT(CountStep));
+    ELSE
+        RETURN LimitPosition(Current + INT_TO_DINT(CountStep));
+    END_IF;
+END_FUNCTION
+
+FUNCTION StepStatus : UINT
+    VAR_INPUT
+        Current : DINT;
+        Reverse : BOOL;
+        Rebase : BOOL;
+    END_VAR
+    VAR CONSTANT
+        Lower : DINT := -10000;
+        Upper : DINT := 10000;
+        UpperFlag : UINT := 1;
+        LowerFlag : UINT := 2;
+        DirectionOne : WORD := 1;
+    END_VAR
+    VAR_TEMP
+        _ret : UINT;
+    END_VAR
+    (* Saturation flags describe the attempted step, rather than the position alone. *)
+    _ret := 0;
+    IF NOT Rebase THEN
+        IF Reverse THEN
+            IF Current = Lower THEN
+                _ret := LowerFlag;
+            END_IF;
+        ELSE
+            _ret := WORD_TO_UINT(DirectionOne SHL 2);
+            IF Current = Upper THEN
+                _ret := _ret + UpperFlag;
+            END_IF;
+        END_IF;
+    END_IF;
+    RETURN _ret;
+END_FUNCTION
+
+FUNCTION FrameOctet : BYTE
+    VAR_INPUT
+        SamplePosition : DINT;
+        SampleStatus : UINT;
+        Slot : INT;
+    END_VAR
+    VAR_TEMP
+        Raw : UINT;
+        HighByte : BYTE;
+        LowByte : BYTE;
+        FlagByte : BYTE;
+    END_VAR
+    VAR CONSTANT
+        Sync0 : BYTE := 170;
+        Sync1 : BYTE := 85;
+        OctetSpan : UINT := 256;
+        StatusSpan : UINT := 8;
+    END_VAR
+    (* Normalize a signed position to its unsigned two's-complement representation. *)
+    Raw := DINT_TO_UINT((SamplePosition + 65536) MOD 65536);
+    HighByte := WORD_TO_BYTE(UINT_TO_WORD(Raw) SHR 8);
+    LowByte := UINT_TO_BYTE(Raw MOD OctetSpan);
+    FlagByte := UINT_TO_BYTE(SampleStatus MOD StatusSpan);
+    CASE Slot OF
+        0:
+            RETURN Sync0;
+        1:
+            RETURN Sync1;
+        2:
+            RETURN HighByte;
+        3:
+            RETURN LowByte;
+        4:
+            RETURN FlagByte;
+        5:
+            RETURN Sync0 BIT_XOR Sync1 BIT_XOR HighByte BIT_XOR LowByte BIT_XOR FlagByte;
+        ELSE
+            RETURN 0;
+    END_CASE;
+END_FUNCTION
+
+// Keep conditional execution inside typed functions for the chart runtime.
+FUNCTION SelectPosition : DINT
+    VAR_INPUT
+        Gate : BOOL;
+        Unchanged : DINT;
+        Updated : DINT;
+    END_VAR
+    IF Gate THEN
+        RETURN Updated;
+    ELSE
+        RETURN Unchanged;
+    END_IF;
+END_FUNCTION
+
+FUNCTION SelectStatus : UINT
+    VAR_INPUT
+        Gate : BOOL;
+        Unchanged : UINT;
+        Updated : UINT;
+    END_VAR
+    IF Gate THEN
+        RETURN Updated;
+    ELSE
+        RETURN Unchanged;
+    END_IF;
+END_FUNCTION
+
+FUNCTION SelectOctet : BYTE
+    VAR_INPUT
+        Gate : BOOL;
+        Unchanged : BYTE;
+        Updated : BYTE;
+    END_VAR
+    IF Gate THEN
+        RETURN Updated;
+    ELSE
+        RETURN Unchanged;
+    END_IF;
+END_FUNCTION
+
+// Sample on entry to High. Apply the preset and publication from the active step.
+SFC_CHART OB_MAIN (STABILITY := FALSE)
+    INITIAL_STEP WaitLow:
+        N: {
+            Status := SelectStatus(LoadPosition, Status, StepStatus(Position, ChannelB, TRUE));
+            Position := SelectPosition(LoadPosition, Position, LimitPosition(Preset));
+            FrameReady := Publish;
+            Tx0 := SelectOctet(FrameReady, Tx0, FrameOctet(Position, Status, 0));
+            Tx1 := SelectOctet(FrameReady, Tx1, FrameOctet(Position, Status, 1));
+            Tx2 := SelectOctet(FrameReady, Tx2, FrameOctet(Position, Status, 2));
+            Tx3 := SelectOctet(FrameReady, Tx3, FrameOctet(Position, Status, 3));
+            Tx4 := SelectOctet(FrameReady, Tx4, FrameOctet(Position, Status, 4));
+            Tx5 := SelectOctet(FrameReady, Tx5, FrameOctet(Position, Status, 5));
+        }
+    END_STEP
+
+    STEP WaitRise:
+        N: {
+            Status := SelectStatus(LoadPosition, Status, StepStatus(Position, ChannelB, TRUE));
+            Position := SelectPosition(LoadPosition, Position, LimitPosition(Preset));
+            FrameReady := Publish;
+            Tx0 := SelectOctet(FrameReady, Tx0, FrameOctet(Position, Status, 0));
+            Tx1 := SelectOctet(FrameReady, Tx1, FrameOctet(Position, Status, 1));
+            Tx2 := SelectOctet(FrameReady, Tx2, FrameOctet(Position, Status, 2));
+            Tx3 := SelectOctet(FrameReady, Tx3, FrameOctet(Position, Status, 3));
+            Tx4 := SelectOctet(FrameReady, Tx4, FrameOctet(Position, Status, 4));
+            Tx5 := SelectOctet(FrameReady, Tx5, FrameOctet(Position, Status, 5));
+        }
+    END_STEP
+
+    STEP High:
+        P1: {
+            Status := SelectStatus(LoadPosition, StepStatus(Position, ChannelB, FALSE), Status);
+            Position := SelectPosition(LoadPosition, StepPosition(Position, ChannelB), Position);
+        }
+        N: {
+            Status := SelectStatus(LoadPosition, Status, StepStatus(Position, ChannelB, TRUE));
+            Position := SelectPosition(LoadPosition, Position, LimitPosition(Preset));
+            FrameReady := Publish;
+            Tx0 := SelectOctet(FrameReady, Tx0, FrameOctet(Position, Status, 0));
+            Tx1 := SelectOctet(FrameReady, Tx1, FrameOctet(Position, Status, 1));
+            Tx2 := SelectOctet(FrameReady, Tx2, FrameOctet(Position, Status, 2));
+            Tx3 := SelectOctet(FrameReady, Tx3, FrameOctet(Position, Status, 3));
+            Tx4 := SelectOctet(FrameReady, Tx4, FrameOctet(Position, Status, 4));
+            Tx5 := SelectOctet(FrameReady, Tx5, FrameOctet(Position, Status, 5));
+        }
+    END_STEP
+
+    TRANSITION Arm FROM WaitLow TO WaitRise := NOT ChannelA;
+    END_TRANSITION
+
+    TRANSITION Sample FROM WaitRise TO High := ChannelA;
+    END_TRANSITION
+
+    TRANSITION Rearm FROM High TO WaitRise := NOT ChannelA;
+    END_TRANSITION
+END_SFC_CHART

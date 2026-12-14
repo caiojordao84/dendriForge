@@ -25,7 +25,7 @@ In v2, the simulation engine is strictly decomposed into **four isolated crates*
 └───────────────────────┘ └─────────────────────┘ └───────────────────────┘
 ```
 
-- **`dendri-vm` knows ZERO physics and ZERO board profiles.** It executes typed ASL v2 bytecode/IR (lowering structural `Network` and `Chart` POUs at load time — zero synthetic temporaries persisted in ASL) against an abstract `BoardIoInterface`.
+- **`dendri-vm` knows ZERO physics and ZERO board profiles.** It executes typed ASL bytecode/IR (lowering structural `Network` and `Chart` POUs at load time — zero synthetic temporaries persisted in ASL) against an abstract `BoardIoInterface`.
 - **`dendri-circuit` knows ZERO ASL.** It solves electrical netlists (nodal voltages and branch currents) with event-driven DC operating points plus transient ODE and nonlinear semiconductor models.
 - **`dendri-bus` couples directly to physical canvas nets.** UART, I2C, SPI, and Ethernet/Modbus frames only travel between genuinely wired endpoints.
 - **`dendri-physics` implements pluggable non-electrical domains** via a uniform `PhysicalComponent` trait.
@@ -33,6 +33,8 @@ In v2, the simulation engine is strictly decomposed into **four isolated crates*
 ---
 
 ## 2. Hybrid Discrete-Event + Cycle-Accurate Microsecond Kernel (ADR-010, ADR-029)
+
+CLI simulation and the desktop worker share an execution gate that validates the selected asset catalog, the circuit and the bound board programs before constructing the kernel. A project can remain open for repairs while execution is blocked. Independent source remains available to the authoring apps. The VM applies the configured assumption or halts when execution reaches an unmodeled `Foreign` operation.
 
 ### 2.1 Master Clock, Cycle-Based Virtual Time & Determinism
 - Global simulation time is a monotonically increasing integer **`time_us: u64`** (1 µs resolution; spans >584,000 years without overflow).
@@ -48,6 +50,7 @@ In v2, the simulation engine is strictly decomposed into **four isolated crates*
   - All determinism-critical state MUST use ordered maps (`BTreeMap`/`IndexMap`) — enforced at compile time via **`clippy::iter_over_hash_type`**.
   - **Determinism scope:** Digital and integer simulation traces are **bit-identical across operating systems** given `(Project, seed, InputTimeline)`. Analog waveform goldens compare within a declared numeric tolerance.
 - **No wall-clock coupling inside the kernel:** Wall-clock pacing (`1×`, `0.5×`, `2×`, single-step, pause) lives strictly in the outer runner/UI driver.
+- The kernel schedules the earliest pending CPU, stimulus or electrical event. At equal timestamps it solves the backend's scheduled edge before consuming queued events. A snapshot or a call boundary with no work scheduled keeps the latest solved electrical state.
 
 ### 2.2 Per-Board Execution Kinds (`ExecutionKind`)
 `ExecutionKind` is a **non-exhaustive enum** (extensible to future task-based `asl-motion` robotics execution, `DEF-005`):
@@ -80,6 +83,9 @@ In `dendri-editor`, `dendri-sim-kernel` runs on a dedicated worker thread, publi
 `dendri-circuit` is a pure-Rust **Modified Nodal Analysis (MNA)** mixed-signal circuit simulator supporting linear, reactive, AC, and nonlinear semiconductor devices.
 
 ### 3.1 Netlist Extraction, Island Partitioning & Event-Driven Solving
+
+The desktop worker, Console preview and `dendri sim --spice` install the same backend over a validated project. It combines circuit models, supported UART0 wiring, display buffers and the physical plant. Primitive component names come from the validated asset catalog, with reference model names for fixtures that use the built-in catalog. An unsupported board profile produces an electrical model error. Unsupported component and communication functions produce diagnostics. The CLI's ideal digital-wire mode reports the physical and UART capabilities it omits.
+
 1. **Union-Find Net Builder:** Merges all wires, breadboard internal strips/rails, closed zero-ohm jumpers/terminal blocks, and ground references into canonical electrical **Nets** (`NetId`).
 2. **Ground Reference Enforcement:** Each isolated island requires a reference ground (`0 V`); floating islands report `Warning::FloatingSubcircuit` and add a high-impedance `Gmin = 1e-12 S` bleed to guarantee non-singularity.
 3. **Connected-Component Partitioning:** Electrically isolated sub-circuits (e.g., an optocoupler-isolated 24 V PLC loop and a 5 V Arduino circuit) solve as independent smaller MNA matrices.
@@ -90,7 +96,7 @@ In `dendri-editor`, `dendri-sim-kernel` runs on a dedicated worker thread, publi
    - PWM pin edges are discrete events (not continuous sources); an RC low-pass filter on a PWM pin is covered automatically by the reactive-element rule.
 
 ### 3.2 Mathematical Core (MNA + Companion Models + Newton-Raphson)
-- **Linear System:** Stamps conductance matrix $\mathbf{G}$ and branch equations $\mathbf{B}, \mathbf{C}, \mathbf{D}$ into $\mathbf{A}\mathbf{x} = \mathbf{z}$ and solves via LU decomposition with partial pivoting (dense fast-path for small islands $\le 32$ unknowns, sparse CSR/LU for larger nets; zero unchecked indexing panics).
+- **Linear System:** Stamps conductance matrix $\mathbf{G}$ and branch equations $\mathbf{B}, \mathbf{C}, \mathbf{D}$ into $\mathbf{A}\mathbf{x} = \mathbf{z}$ and solves via LU decomposition with partial pivoting (dense storage for small or highly connected islands and ordered sparse rows for eligible islands with at least 128 unknowns).
 - **Reactive Companion Models:** Backward Euler / Trapezoidal companion models for capacitors ($i = C \frac{dv}{dt}$), inductors ($v = L \frac{di}{dt}$), and mutually coupled inductors/transformers.
 - **Nonlinear Semiconductor Devices (Newton-Raphson):** Linearized tangent companion models with `pnjlim` junction damping, `Gmin` stepping, and source stepping fallback:
   - Diodes / LEDs / Schottky / Zener / TVS: Shockley exponential ($I_S, N, R_S$) + reverse breakdown ($V_{BR}$), optical luminosity proportional to $I_F$, and overcurrent/overpower/reverse-breakdown burn detection.
@@ -99,6 +105,19 @@ In `dendri-editor`, `dendri-sim-kernel` runs on a dedicated worker thread, publi
   - Power & Isolation: IGBT, SCR/Thyristor, TRIAC, Optocoupler, SSR, H-Bridge macromodels.
 - **AC & Three-Phase Sources:** DC, sinusoidal 1φ AC, 3φ AC ($0^\circ, -120^\circ, +120^\circ$ L1/L2/L3/N/PE), PWM, and signal generators.
 - **Electromechanical Switches & Relays:** Finite conductances ($R_{on} \approx 10\text{ m}\Omega$, $R_{off} \approx 100\text{ M}\Omega$) naturally supporting NO/NC pushbuttons, changeover switches, series/parallel networks, breadboards, and inductive relay coils with real flyback spikes when flyback diodes are omitted.
+
+
+**Island scaling benchmark.** Run `cargo test --locked --release -p dendri-circuit --features performance-benchmarks --test island_scaling mna_island_scaling -- --nocapture`. The benchmark times 31 DC solves after compiling each resistor ladder. It checks an independent 5 V midpoint and compares the dense path with the adaptive configuration on the same host.
+
+| Resistors | Dense median (µs) | Adaptive median (µs) |
+|---:|---:|---:|
+| 32 | 8.6 | 8.4 |
+| 64 | 22.8 | 22.3 |
+| 128 | 70.2 | 68.4 |
+| 256 | 232.0 | 159.1 |
+| 512 | 693.8 | 332.7 |
+
+The default keeps the dense solver below 128 unknowns and considers sparse storage when the island has at most four component entries per unknown. The nonlinear transient regression compares both paths on the same RC and diode ladder. The Tier 1–3 and CLI analytical tests retain their existing accuracy limits.
 
 ### 3.3 MCU / PLC Pin Boundary Coupling & Solver → ASL Numeric Boundary
 Each physical board pin couples to the MNA matrix via realistic parameters from the board's TOML profile (never hardcoded `"board"` or Uno defaults):
@@ -112,6 +131,7 @@ Each physical board pin couples to the MNA matrix via realistic parameters from 
   - Overvoltage beyond the pin's `v_abs_max_v` (e.g., wiring 24 V into a 5 V / 3.3 V MCU pin) raises an explicit electrical fault!
 - **PWM Output:** Hardware timer drives true square-wave voltage pulses into the MNA circuit using the board profile's verified PWM transfer function (`DEF-001`).
 - **Fault Detection:** Short circuits ($I > I_{short}$), reverse LED breakdown, over-power ($I^2 R > P_{rated}$), and pin overvoltage/overcurrent surface as live diagnostics and canvas fault indicators.
+- A failed electrical solve invalidates non-reference voltages and dependent readings in the affected island. Digital inputs become indeterminate and analog inputs report `FAULT`. Independent islands continue to solve. The desktop surfaces the convergence error and the CLI returns failure if a convergence error occurred during the run.
 
 ### 3.4 Headless Solver Verification Tiers & Tracer Bullet
 All Phase 3 analytical benchmarks run **100% headless in `dendri-circuit`** (zero dependency on Phase 4 SVGs/assets), validated against closed-form analytical equations (`error < 0.1%`):

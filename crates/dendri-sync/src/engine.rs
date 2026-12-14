@@ -2,17 +2,15 @@
 //! export guard, and validated multi-domain mutation transactions (`04-frontends-visual-and-sync.md` §4.3, §6).
 
 use crate::command::{BoardTransaction, EditDomain, SyncCommand, UndoRedoOutcome};
-use crate::doc::{
-    BoardDoc, DirtyViewBuffer, HardwareDecl, PresentationStore, build_validation_project,
-};
+use crate::doc::{BoardDoc, DirtyViewBuffer, HardwareDecl, PresentationStore};
 use crate::merge::{
-    NodeTopology, collect_board_topology, collect_pou_topology, merge_bundle_into_board,
-    orphan_comments_for_deleted_set,
+    MergeOutcome, NodeTopology, collect_board_topology, collect_pou_topology,
+    merge_bundle_into_board, orphan_comments_for_deleted_set,
 };
 use dendri_ast::{
     Assumption, AuthoringLanguage, Board, BoardLayout, BoardProgram, Comment, CommentAnchor,
-    CommentPlacement as AstCommentPlacement, DataDecl, EolStyle, ModuleDecl, NodeId, Pou, PouBody,
-    Stmt, StmtKind, TypeDecl, TypeRef,
+    CommentPlacement as AstCommentPlacement, DataDecl, EolStyle, ExecutionKind, ModuleDecl, NodeId,
+    Pou, PouBody, Stmt, StmtKind, TypeDecl, TypeRef,
 };
 use dendri_frontend_core::{
     BoardContext, BoardProgramBundle, FrontendOutput, FrontendResult, LanguageFrontend, Paradigm,
@@ -211,12 +209,44 @@ impl SyncEngine {
             }
         };
 
-        // 2. Non-destructive Diff/Merge into a cloned candidate Board (zero silent clobbering)
-        let merge_out = merge_bundle_into_board(&doc.board, &parse_out.value, frontend, ctx);
+        // The native standalone file is authoritative. Editing a projection or a modular root
+        // keeps the normal non-destructive merge for nodes that view cannot represent.
+        let language = frontend.id().to_authoring_language();
+        let own_source = doc.is_source()
+            && doc.board.program.modules.is_empty()
+            && doc
+                .board
+                .program
+                .pous
+                .iter()
+                .all(|pou| matches!(pou.body, PouBody::Statements(_)))
+            && (doc.board.authoring_language == AuthoringLanguage::Asl
+                || doc.board.authoring_language == language);
+        let merge_out = if own_source {
+            let mut board = doc.board.clone();
+            parse_out.value.apply_to_board(&mut board);
+            board.authoring_language = language;
+            if language == AuthoringLanguage::St {
+                board.execution = ExecutionKind::PlcScan;
+            }
+            MergeOutcome {
+                updated_pous: board
+                    .program
+                    .pous
+                    .iter()
+                    .map(|pou| pou.name.clone())
+                    .collect(),
+                board,
+                diagnostics: Vec::new(),
+                orphaned_comment_ids: BTreeSet::new(),
+            }
+        } else {
+            merge_bundle_into_board(&doc.board, &parse_out.value, frontend, ctx)
+        };
 
         // 3. Validate the merged candidate against board profile & semantics before committing
         let val_opts = self.validate_options(ctx);
-        let val_project = build_validation_project(&merge_out.board, &doc.libraries, &doc.packs);
+        let val_project = doc.validation_project_for(&merge_out.board);
         let val_bag = validate_project(&val_project, catalog, &val_opts);
 
         let all_diags = combine_diagnostics(
@@ -451,7 +481,7 @@ impl SyncEngine {
 
         // Full board static validation (catches duplicate decls, cycles, invalid references).
         let val_opts = self.validate_options(ctx);
-        let val_project = build_validation_project(&candidate, &doc.libraries, &doc.packs);
+        let val_project = doc.validation_project_for(&candidate);
         let val_bag = validate_project(&val_project, catalog, &val_opts);
         let all_diags = combine_diagnostics(
             parsed.diagnostics,
@@ -562,7 +592,7 @@ impl SyncEngine {
         )?;
 
         let val_opts = self.validate_options(ctx);
-        let val_project = build_validation_project(&candidate, &doc.libraries, &doc.packs);
+        let val_project = doc.validation_project_for(&candidate);
         let val_bag = validate_project(&val_project, catalog, &val_opts);
 
         let all_diags = combine_diagnostics(Vec::new(), pre_diags, val_bag.all(), &orphaned_ids);

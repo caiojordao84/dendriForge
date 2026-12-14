@@ -13,12 +13,14 @@ pub use geom::{
     BodyPose, Camera, GridLevel, MODULE_GRID_MIN_ZOOM, MODULE_PX, PlacedPin, SUBGRID_MIN_ZOOM,
     SUBGRID_PX, grid_level, pin_world, snap_origin, snap_terminal,
 };
-pub use paint::{Ink, PaintOp, Raster, paint_ops, rasterize, wires_are_orthogonal};
+pub use paint::{
+    Ink, PaintOp, Raster, paint_ops, paint_ops_routed, rasterize, wires_are_orthogonal,
+};
 pub use registry::{
     BodyArt, PartTemplate, TemplatePin, ViewMode, ViewSpec, load_board, load_boards, load_catalog,
     load_component, load_components,
 };
-pub use route::{TRACK_PX, WireEnd, route_all};
+pub use route::{RouteCache, Routed, TRACK_PX, WireEnd, route_all};
 pub use scene::{Hit, LogicLevel, OutlineEntry, Part, Scene, Selection, Signal, Wire};
 
 #[derive(Debug, Clone, PartialEq, Eq)]

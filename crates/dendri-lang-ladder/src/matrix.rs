@@ -108,7 +108,7 @@ pub fn feature_matrix_entries() -> Vec<FeatureMatrixEntry> {
         ),
         entry(
             "Conformance",
-            "Negative fixtures for every frozen ErrorCode",
+            "Negative fixtures for frontend diagnostics",
             FeatureSupport::Full,
             "negative_fixtures_cover_every_ladder_error_code",
             "Genuine negative fixture for every Ladder ErrorCode (docs/lbc/ladder.md §1.4)",

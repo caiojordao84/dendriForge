@@ -109,7 +109,7 @@ To prevent every structural failure mode identified in the v1 audit, every v2 cr
 | Doc | Topic | Status |
 |---|---|---|
 | [`00-overview-and-adrs.md`](./00-overview-and-adrs.md) | Vision, Principles (P1–P6), Invariants, Core ADRs (ADR-001..ADR-030) | Baseline (Rev 2) |
-| [`01-asl-ir-and-project-schema.md`](./01-asl-ir-and-project-schema.md) | ASL v2 Type System, Numeric Contract (`M = 10⁹`), OBs/POUs (`Network`/`Chart`), Modules/Packs/`Foreign`, Comments, Pratt Expressions & Error Codes | Baseline (Rev 2) |
+| [`01-asl-ir-and-project-schema.md`](./01-asl-ir-and-project-schema.md) | ASL Type System, Numeric Contract (`M = 10⁹`), OBs/POUs (`Network`/`Chart`), Modules/Packs/`Foreign`, Comments, Pratt Expressions & Error Codes | Baseline (Rev 2) |
 | [`02-simulation-and-electrical-engine.md`](./02-simulation-and-electrical-engine.md) | Cycle-Based Microsecond Kernel, SPICE-Class Event/Transient MNA Solver, Bus Fabric & Multi-Domain Physics | Baseline (Rev 2) |
 | [`03-asset-and-profile-contract.md`](./03-asset-and-profile-contract.md) | 48×48 px Grid, 8 px Semantic `df-pins`, Original IEC 60617-Style Dual-View SVGs, Provenance, Sanitization & Asset Gate | Baseline (Rev 2) |
 | [`04-frontends-visual-and-sync.md`](./04-frontends-visual-and-sync.md) | Pure-Rust Polyglot Frontends, LBC, OBs/POUs, Structural Ladder/GRAFCET, Comments/Foreign Sync & Horizon Appendix | Baseline (Rev 2) |

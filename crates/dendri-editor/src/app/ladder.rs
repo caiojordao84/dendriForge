@@ -97,13 +97,7 @@ impl LadderPlc {
             self.selected = None;
             return;
         };
-        let Some(board_id) = board_id else {
-            self.project = Some(project);
-            self.doc = None;
-            self.selected = None;
-            return;
-        };
-        self.doc = BoardDoc::from_project(&project, board_id);
+        self.doc = BoardDoc::from_project_target(&project, board_id);
         self.project = Some(project);
         self.selected = selected.filter(|id| self.contains(id));
     }
@@ -121,7 +115,10 @@ impl LadderPlc {
     }
 
     pub(super) fn board_id(&self) -> Option<&str> {
-        self.doc.as_ref().map(|doc| doc.board.id.as_str())
+        self.doc
+            .as_ref()
+            .filter(|doc| !doc.is_source())
+            .map(|doc| doc.board.id.as_str())
     }
 
     /// Visible rows. `outputs` is the focused board's snapshot map, keyed by pin or symbol.
@@ -223,15 +220,25 @@ impl LadderPlc {
                 self.notice = Some(message.clone());
                 return Err(message);
             };
-            let Some(index) = network_index(&doc.board, self.selected.as_deref()) else {
-                let message = "No ladder network".to_owned();
-                self.notice = Some(message.clone());
-                return Err(message);
-            };
-            let Some(pou) = doc.board.program.pous.get(index).cloned() else {
-                let message = "No ladder network".to_owned();
-                self.notice = Some(message.clone());
-                return Err(message);
+            let existing = network_index(&doc.board, self.selected.as_deref())
+                .and_then(|index| doc.board.program.pous.get(index))
+                .cloned();
+            let pou = match existing {
+                Some(pou) => pou,
+                None if doc.is_source() && matches!(mutation, LadderMutation::Insert(None, _)) => {
+                    super::first_visual_pou(
+                        &doc.board,
+                        fresh_id(&doc.board, &mut self.next_id),
+                        dendri_ast::AuthoringLanguage::Ladder,
+                        "LadderLogic",
+                        PouBody::Network(dendri_ast::LadderNetwork { rungs: Vec::new() }),
+                    )
+                }
+                None => {
+                    let message = "No ladder network".to_owned();
+                    self.notice = Some(message.clone());
+                    return Err(message);
+                }
             };
             match mutation {
                 LadderMutation::Insert(tool, explicit_symbol) => {
@@ -351,16 +358,16 @@ impl LadderPlc {
             };
             let ctx = context_for(&doc.board);
             match SyncEngine::new().upsert_pou(doc, pou, &ctx, &catalog) {
-                Ok(_) => Ok(doc.board.clone()),
+                Ok(_) => Ok(()),
                 Err(err) => Err(err.to_string()),
             }
         };
         match saved {
-            Ok(board) => {
+            Ok(()) => {
                 if let Some(project) = self.project.as_mut()
-                    && let Some(slot) = project.boards.iter_mut().find(|item| item.id == board.id)
+                    && let Some(doc) = self.doc.as_ref()
                 {
-                    *slot = board;
+                    doc.write_back_to_project(project);
                 }
                 self.selected = next_selection.filter(|id| self.contains(id));
                 self.updated = true;
@@ -421,7 +428,7 @@ impl DendriEditorApp {
         let generation = self.session.project_generation();
         let board_gen = self.session.board_generation();
         if self.ladder.bound_generation != generation || self.ladder.bound_board_gen != board_gen {
-            let board = self.session.focused_board_id().map(str::to_owned);
+            let board = self.session.authoring_board_id().map(str::to_owned);
             let project = self.session.project().cloned();
             self.ladder
                 .attach_with_board_gen(generation, board_gen, project, board.as_deref());
@@ -2235,9 +2242,10 @@ END_NETWORK
             span: Span::default(),
         };
         Project {
+            hmi: None,
+            source: None,
             meta: ProjectMeta {
-                schema_version: "2.0".to_owned(),
-                asl_version: "0.1.0".to_owned(),
+                asl_version: dendri_ast::ASL_VERSION.to_owned(),
                 requires: vec!["asl-core@1".to_owned()],
                 name: "latch".to_owned(),
                 author: String::new(),

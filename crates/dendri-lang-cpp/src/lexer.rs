@@ -166,10 +166,15 @@ pub(crate) fn lex_cpp(src: &str, board_id: &str) -> Result<LexedFile, Vec<Diagno
             continue;
         }
 
-        // 3. String literal
-        if cur.peek() == Some('"') {
+        // 3. Ordinary and raw narrow string literals
+        if cur.peek() == Some('"') || cur.starts_with("R\"") {
             let start = cur.pos();
-            match lex_string_literal(&mut cur, board_id) {
+            let value = if cur.starts_with("R\"") {
+                lex_raw_string_literal(&mut cur, board_id)
+            } else {
+                lex_string_literal(&mut cur, board_id)
+            };
+            match value {
                 Ok(s) => {
                     let span = cur.span_from(start);
                     let start_line = line_index.line_of(span.start);
@@ -211,7 +216,9 @@ pub(crate) fn lex_cpp(src: &str, board_id: &str) -> Result<LexedFile, Vec<Diagno
         }
 
         // 5. Numeric literal
-        if cur.peek().is_some_and(|c| c.is_ascii_digit()) {
+        if cur.peek().is_some_and(|c| c.is_ascii_digit())
+            || (cur.peek() == Some('.') && cur.peek_second().is_some_and(|c| c.is_ascii_digit()))
+        {
             let start = cur.pos();
             match lex_number_literal(&mut cur, board_id) {
                 Ok(kind) => {
@@ -391,36 +398,71 @@ fn lex_conditional_preproc_block(cur: &mut Cursor<'_>) -> String {
     cur.slice_from(start).to_owned()
 }
 
+fn lex_raw_string_literal(cur: &mut Cursor<'_>, board_id: &str) -> Result<String, Diagnostic> {
+    let start = cur.pos();
+    let _ = cur.eat_str("R\"");
+    let delimiter = cur.eat_while(|ch| ch.is_ascii_graphic() && !matches!(ch, '(' | ')' | '\\'));
+    let error = |cur: &Cursor<'_>, message| {
+        let mut diagnostic =
+            Diagnostic::new(ErrorCode::ErrTomlSyntax, message).with_board_id(board_id);
+        diagnostic.span = Some(cur.span_from(start));
+        diagnostic
+    };
+    if delimiter.len() > 16 || !cur.eat_char('(') {
+        return Err(error(cur, "invalid C++ raw string delimiter"));
+    }
+
+    let terminator = format!("){delimiter}\"");
+    let remaining = cur.remaining();
+    let Some(end) = remaining.find(&terminator) else {
+        let _ = cur.eat_str(remaining);
+        return Err(error(cur, "unterminated C++ raw string literal"));
+    };
+    let _ = cur.eat_str(remaining.get(..end + terminator.len()).unwrap_or_default());
+    Ok(remaining
+        .get(..end)
+        .unwrap_or_default()
+        .replace("\r\n", "\n")
+        .replace('\r', "\n"))
+}
+
 fn lex_string_literal(cur: &mut Cursor<'_>, board_id: &str) -> Result<String, Diagnostic> {
     let start = cur.pos();
     let _ = cur.eat_char('"');
-    let mut out = String::new();
+    let mut bytes = Vec::new();
     while let Some(ch) = cur.bump() {
         match ch {
-            '"' => return Ok(out),
-            '\n' => {
-                let mut diag = Diagnostic::new(
-                    ErrorCode::ErrTomlSyntax,
-                    "unterminated C++ string literal before end of line",
-                )
-                .with_board_id(board_id);
-                diag.span = Some(cur.span_from(start));
-                return Err(diag);
+            '"' => {
+                return String::from_utf8(bytes).map_err(|_| {
+                    let mut diagnostic = Diagnostic::new(
+                        ErrorCode::ErrStringCharset,
+                        "C++ narrow string literal is not valid UTF-8",
+                    )
+                    .with_board_id(board_id);
+                    diagnostic.span = Some(cur.span_from(start));
+                    diagnostic
+                });
             }
+            '\n' | '\r' => break,
             '\\' => {
-                let escaped = lex_escape_char(cur, start, board_id)?;
-                out.push(escaped);
+                if cur.eat_str("\r\n") || cur.eat_char('\n') || cur.eat_char('\r') {
+                    continue;
+                }
+                match lex_narrow_escape(cur, start, board_id)? {
+                    NarrowEscape::Byte(byte) => bytes.push(byte),
+                    NarrowEscape::Scalar(ch) => {
+                        bytes.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes())
+                    }
+                }
             }
-            other => out.push(other),
+            other => bytes.extend_from_slice(other.encode_utf8(&mut [0; 4]).as_bytes()),
         }
     }
-    let mut diag = Diagnostic::new(
-        ErrorCode::ErrTomlSyntax,
-        "unterminated C++ string literal at end of file",
-    )
-    .with_board_id(board_id);
-    diag.span = Some(cur.span_from(start));
-    Err(diag)
+    Err(syntax_err(
+        "unterminated C++ string literal",
+        cur.span_from(start),
+        board_id,
+    ))
 }
 
 fn lex_char_literal(cur: &mut Cursor<'_>, board_id: &str) -> Result<char, Diagnostic> {
@@ -445,7 +487,17 @@ fn lex_char_literal(cur: &mut Cursor<'_>, board_id: &str) -> Result<char, Diagno
         return Err(diag);
     }
     let ch = if first == '\\' {
-        lex_escape_char(cur, start, board_id)?
+        match lex_narrow_escape(cur, start, board_id)? {
+            NarrowEscape::Byte(byte) => char::from(byte),
+            NarrowEscape::Scalar(ch) if ch.is_ascii() => ch,
+            NarrowEscape::Scalar(_) => {
+                return Err(syntax_err(
+                    "C++ narrow character literal must encode one byte",
+                    cur.span_from(start),
+                    board_id,
+                ));
+            }
+        }
     } else {
         first
     };
@@ -463,59 +515,64 @@ fn lex_char_literal(cur: &mut Cursor<'_>, board_id: &str) -> Result<char, Diagno
     Ok(ch)
 }
 
-fn lex_escape_char(
+enum NarrowEscape {
+    Byte(u8),
+    Scalar(char),
+}
+
+fn lex_narrow_escape(
     cur: &mut Cursor<'_>,
     lit_start: usize,
     board_id: &str,
-) -> Result<char, Diagnostic> {
-    let Some(esc) = cur.bump() else {
-        let mut diag = Diagnostic::new(
-            ErrorCode::ErrTomlSyntax,
-            "unterminated escape sequence in literal",
-        )
-        .with_board_id(board_id);
-        diag.span = Some(cur.span_from(lit_start));
-        return Err(diag);
-    };
-    match esc {
-        'n' => Ok('\n'),
-        'r' => Ok('\r'),
-        't' => Ok('\t'),
-        '0' => Ok('\0'),
-        '\\' => Ok('\\'),
-        '"' => Ok('"'),
-        '\'' => Ok('\''),
-        'a' => Ok('\x07'),
-        'b' => Ok('\x08'),
-        'f' => Ok('\x0C'),
-        'v' => Ok('\x0B'),
-        'x' => {
-            let hex_digits = cur.eat_while(|c| c.is_ascii_hexdigit());
-            let parsed = u32::from_str_radix(hex_digits, 16)
-                .ok()
-                .and_then(char::from_u32);
-            if let Some(c) = parsed {
-                Ok(c)
-            } else {
-                let mut diag = Diagnostic::new(
-                    ErrorCode::ErrTomlSyntax,
-                    format!("invalid hex escape `\\x{hex_digits}`"),
-                )
-                .with_board_id(board_id);
-                diag.span = Some(cur.span_from(lit_start));
-                Err(diag)
+) -> Result<NarrowEscape, Diagnostic> {
+    let value = match cur.bump() {
+        Some('n') => Some(NarrowEscape::Byte(b'\n')),
+        Some('r') => Some(NarrowEscape::Byte(b'\r')),
+        Some('t') => Some(NarrowEscape::Byte(b'\t')),
+        Some(ch @ ('\\' | '"' | '\'' | '?')) => Some(NarrowEscape::Byte(ch as u8)),
+        Some('a') => Some(NarrowEscape::Byte(0x07)),
+        Some('b') => Some(NarrowEscape::Byte(0x08)),
+        Some('f') => Some(NarrowEscape::Byte(0x0C)),
+        Some('v') => Some(NarrowEscape::Byte(0x0B)),
+        Some('x') => {
+            let digits = cur.eat_while(|c| c.is_ascii_hexdigit());
+            u8::from_str_radix(digits, 16).ok().map(NarrowEscape::Byte)
+        }
+        Some(first @ '0'..='7') => {
+            let mut value = first.to_digit(8).unwrap_or_default();
+            for _ in 0..2 {
+                let Some(digit) = cur.peek().and_then(|c| c.to_digit(8)) else {
+                    break;
+                };
+                let _ = cur.bump();
+                value = value * 8 + digit;
             }
+            u8::try_from(value).ok().map(NarrowEscape::Byte)
         }
-        other => {
-            let mut diag = Diagnostic::new(
-                ErrorCode::ErrTomlSyntax,
-                format!("unknown escape sequence `\\{other}`"),
-            )
-            .with_board_id(board_id);
-            diag.span = Some(cur.span_from(lit_start));
-            Err(diag)
+        Some(ch @ ('u' | 'U')) => {
+            let mut value = 0u32;
+            for _ in 0..if ch == 'u' { 4 } else { 8 } {
+                let Some(digit) = cur.peek().and_then(|c| c.to_digit(16)) else {
+                    return Err(syntax_err(
+                        "invalid C++ Unicode escape",
+                        cur.span_from(lit_start),
+                        board_id,
+                    ));
+                };
+                let _ = cur.bump();
+                value = value * 16 + digit;
+            }
+            char::from_u32(value).map(NarrowEscape::Scalar)
         }
-    }
+        _ => None,
+    };
+    value.ok_or_else(|| {
+        syntax_err(
+            "invalid C++ escape sequence",
+            cur.span_from(lit_start),
+            board_id,
+        )
+    })
 }
 
 fn lex_number_literal(cur: &mut Cursor<'_>, board_id: &str) -> Result<TokenKind, Diagnostic> {
@@ -590,7 +647,7 @@ fn lex_number_literal(cur: &mut Cursor<'_>, board_id: &str) -> Result<TokenKind,
     let int_part = cur.eat_while(|c| c.is_ascii_digit() || c == '\'');
     let mut is_float = false;
 
-    if cur.peek() == Some('.') && cur.peek_second().is_some_and(|c| c.is_ascii_digit()) {
+    if cur.peek() == Some('.') {
         is_float = true;
         let _ = cur.bump();
         let _ = cur.eat_while(|c| c.is_ascii_digit() || c == '\'');

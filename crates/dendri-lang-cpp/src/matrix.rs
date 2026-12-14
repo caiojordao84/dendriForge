@@ -94,6 +94,13 @@ pub fn feature_matrix_entries() -> Vec<FeatureMatrixEntry> {
             "Serial UTF-8 never triggers ERR_STRING_CHARSET (DEF-007)",
         ),
         entry(
+            "OOP (asl-oop@1)",
+            "Function blocks or classes, methods, and interfaces",
+            FeatureSupport::Full,
+            "cpp_asl_oop_v1_classes_inheritance_super_defaults_and_roundtrip",
+            "Classes implementing interfaces, base method calls, constructor initializers, and default arguments pass validation and reparse after emission",
+        ),
+        entry(
             "Foreign & Packs",
             "F1 hash-locked pack.toml symbols (DEF-008)",
             FeatureSupport::ForeignF1,
@@ -105,7 +112,7 @@ pub fn feature_matrix_entries() -> Vec<FeatureMatrixEntry> {
             "Three-level Foreign (F0) & cross-language export guard",
             FeatureSupport::ForeignF0,
             "three_level_foreign_preservation_and_export_gate",
-            "Classes/methods, AVR PORTB, vendor intrinsics; 4-part ERR_FOREIGN_EXPORT_BLOCKED",
+            "Direct AVR register access and unsupported declarations or intrinsics with ERR_FOREIGN_EXPORT_BLOCKED",
         ),
         entry(
             "Comments (ADR-027)",
@@ -123,7 +130,7 @@ pub fn feature_matrix_entries() -> Vec<FeatureMatrixEntry> {
         ),
         entry(
             "Conformance",
-            "Negative fixtures for every frozen ErrorCode",
+            "Negative fixtures for frontend diagnostics",
             FeatureSupport::Full,
             "negative_fixtures_cover_every_produced_error_code",
             "Genuine negative fixture for every C++ ErrorCode with exact byte span",

@@ -2,16 +2,16 @@ version = 1
 
 [[templates]]
 file = "uno-button-led.toml"
-sha256 = "094cc2ffce4cfa1fb91fda84b21ee59b85507ca8a376e75384c1b48ea11e2aae"
+sha256 = "faa533ccb3409669e8c752e1484d7691bd784c6467b2ba29dddfd3976eb502a0"
 
 [[templates]]
 file = "uno-plc-cell.toml"
-sha256 = "f6478b096d4cc4467525ae0064314ed88fbcbef74962ab64db71e1282baa31f9"
+sha256 = "e4e665f63f3842f39cfe892d5503ee4eb9bf5297e4d480ffa42e3d2bca19714a"
 
 [[templates]]
 file = "esp32-micropython-blink.toml"
-sha256 = "71564d46f908d5cf210a1b36b52eefb85baabef71129f8dace060b0262159ed3"
+sha256 = "a1476af9c61bd7b1d1b73ada8e589faf972d570e1e945320dc06a1ee749593e1"
 
 [[templates]]
 file = "pico-rust-adc-pwm.toml"
-sha256 = "f31e51e4a404881e7b9f0ef41483646386cd852e1677d0cbc7d0ad814026be0e"
+sha256 = "5463805177e0b262d722464e0e49b207c9e3f472f98cdb7ea9f3c74d659da523"

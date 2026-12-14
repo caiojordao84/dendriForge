@@ -16,6 +16,7 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+dendri-physics.workspace = true
 clap = { workspace = true }
 dendri-assets = { workspace = true }
 dendri-ast = { workspace = true }

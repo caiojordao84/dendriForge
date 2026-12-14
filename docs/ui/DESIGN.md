@@ -148,9 +148,9 @@ Surfaces are opaque: no blur, no translucency. Motion is limited to changes that
 
 ---
 
-## 7. Files App (`dendri-files`) — Planning
+## 7. Files App (`dendri-files`)
 
-Users manage projects without leaving dendriForge. The app is planned, not yet implemented; §7.9 is its ledger entry.
+Open **Files** to create, open, organize, and exchange projects within the workstation.
 
 ### 7.1 Purpose and non-goals
 
@@ -160,18 +160,25 @@ Purpose: browse, create, open, organize, and import/export dendriForge projects.
 
 - **Workspace root:** a directory configured in user preferences (default `dendriForge/` under the user's home), scanned lazily.
 - **Project:** a single `.toml` file (`01-asl-ir-and-project-schema.md`). It may reference `.dendrilib` libraries (name, version, SHA-256 lock). The app treats a project and its referenced libraries as one **bundle** for move, rename, and duplicate.
-- **Template:** a versioned, hash-locked starter project stored in the single canonical directory `assets/templates/` under the runtime asset root (zero duplicated template directories), validated by CI and paired with an independent oracle scenario. `assets/templates/uno-button-led.toml` is introduced in Slice 7b/7c (used by first-run startup in Phase 7) and directly reused by `dendri-files` in Phase 8 alongside the multi-board Uno + open PLC example template.
+- **Template:** a versioned, hash-locked starter project stored in the single canonical directory `assets/templates/` under the runtime asset root (zero duplicated template directories), validated by CI and paired with an independent oracle scenario. `assets/templates/uno-button-led.toml` opens on first launch. Files can create a copy of the locked Uno starter or use a template chosen from disk.
 
 ### 7.3 Requirements
 
 - **FR-1 Open:** validates with the strict loader and shows diagnostics without crashing.
-- **FR-2 New from template, duplicate, rename, move:** bundle-aware; references stay valid or the operation is refused with an explicit message.
+- **FR-2 New and New from Template.** Duplicate, rename and move preserve bundle references or report why the operation stopped.
+
+Bundle relocation and duplication stage and synchronize members beside the destination. The destination TOML becomes visible after the complete bundle, and publication preserves an existing destination file. On Unix the containing directory is synchronized before source removal. An interruption before project publication leaves the source usable, and a retry can reuse a byte-identical bundle. An interruption after project publication leaves a complete destination.
+
 - **FR-3 Delete:** moves to a recoverable trash with restore (`F5`).
 - **FR-4 Recents and pinned:** stored in user preferences.
 - **FR-5 Badges:** per project (validation state, active assumptions, `Foreign` nodes), computed off the UI thread.
 - **FR-6 External-change detection:** if a file changes on disk while open, a dirty buffer is never overwritten; the user chooses reload, keep mine, or compare.
-- **FR-7 Export and import:** export emitted source (C++, ST) through the existing translation path; import a single source file into a new project (Phase 8 or later, same ledger entry).
+- **FR-7 Export and import.** Files imports individual C++, ST, MicroPython and Rust sources into projects. It also imports and exports modular C++, MicroPython and Rust folders. Export offers C++, ST, MicroPython and Rust for the selected board or independent source.
 - **FR-8 Keyboard-complete** tree with accessible names.
+
+`File → New`, `New` in Files, and `Ctrl+N` open an empty project without a save path. The first save prompts for a destination.
+
+CodeStudio stores accepted edits as ASL and prepares all language views from that revision. The **Code target** selector offers **Project code** beside each board program. A script that validates as project code can enter an empty project source when the selected board imposes incompatible pin, codec, or type constraints. LadderPLC, GRAFCET and Files use the same authoring target. Selecting hardware in Simulation preserves an open project source. Play and Step offer a board choice when running project code, and the execution validator checks the chosen profile.
 
 ### 7.4 Safety
 
@@ -182,11 +189,11 @@ Purpose: browse, create, open, organize, and import/export dendriForge projects.
 
 ### 7.5 Crate split
 
-`dendri-files` (new, headless): workspace index, templates, bundle model, file operations, trash, recents, and path safety. The UI lives in `dendri-editor` (`apps::files`). Dependencies: `dendri-project`, `dendri-validate`.
+`dendri-files` handles the workspace index, templates, bundles, file operations, trash, recents, and path safety. The Files UI lives in `dendri-editor` and shares the current project with CodeStudio and Simulation.
 
-### 7.6 Until the app exists
+### 7.6 File menu
 
-Phase 7 ships working `File → Open`, `Save`, and `Save As` through `rfd` and the atomic writer. There is no `Files` icon, crate skeleton, or placeholder window.
+The File menu and the Files app share the project session. Open and Save As use the native picker when a path is needed. The first save of a blank project prompts for a destination. Files writes template copies to the destination selected when creating them.
 
 ### 7.7 Decisions (`F1–F13` — Ratified)
 
@@ -195,7 +202,7 @@ Phase 7 ships working `File → Open`, `Save`, and `Save As` through `rfd` and t
 | **F1** | **Browsable area (`Files`)** | Configured workspace roots (`~/dendriForge/` default); anything outside through the native dialog (`rfd`). |
 | **F2** | **Project layout (`Files`)** | Single `.toml` (`01-asl-ir-and-project-schema.md`) with referenced `.dendrilib` shown and moved/renamed/duplicated as one bundle. |
 | **F3** | **Template location (`Files`)** | Single canonical `assets/templates/` under the runtime asset root, hash-locked like packs; never compiled-in paths. |
-| **F4** | **Backups (`Files`)** | Keep the last 5 saves per project in the platform user-data directory, never beside the project file. |
+| **F4** | **Backups (`Files`)** | Archive the previous on-disk revision before each replacement. Keep up to 5 prior revisions per project in the platform user-data directory. |
 | **F5** | **Trash (`Files`)** | Portable `.dendri-trash/` inside each workspace root, with restore (`F5` / button), deterministic and testable on every OS. |
 | **F6** | **Functional Desktop Surface** | Interactive opaque Slate-A11Y desktop canvas behind all windows (never a dead empty void when windows close), supporting optional subtle technical grid/dot pattern (zero blur/translucency), hosting desktop icons (`F7`), right-click desktop context menu (*Open Settings*, *Toggle Floating / Tiling*, *Arrange Icons*, *Switch Theme*, *New Project from Template*), and full keyboard reachability. |
 | **F7** | **Desktop Icons per App** | Every **implemented** app (`Simulation`, `CodeStudio`, `Console`, `Settings` in Phase 7; `LadderPLC`, `GRAFCET`, `Files` in Phase 8 — honoring P1, zero unimplemented placeholders) gets an original SVG desktop icon (`assets/icons/`) with ≥ 24×24 logical px hit target, live running/minimized/focused dot, and click/double-click/`Enter` launch/focus. **Default: Desktop Grid** (classic OS desktop icon grid snapped on the desktop surface); **Pinned Left Rail** and **Hidden** selectable in `Settings` (`F8`). |
@@ -255,6 +262,23 @@ docs/ui/
 | **8** | `LadderPLC`, `GRAFCET`, `Files` (`DEF-010`) | Per-app Definition of Done; `DEF-010` closed |
 
 ---
+
+
+### Desktop frame benchmark
+
+Run `cargo test --locked -p dendri-editor --features performance-benchmarks --lib desktop_project_scaling -- --nocapture`. The egui harness measures CPU work at 1280×800 in the test profile on Linux. Each result uses 51 frames after four warm-up frames. The fixture grows the circuit by 32 or 256 wires and the C++ sketch by the same number of declarations. Drag updates a part position. Zoom and maximize exercise the camera and window manager. Editing alternates valid sketches and reapply submits the same sketch through CodeStudio.
+
+| Operation | 32 p50 / p95 / p99 (ms) | 256 p50 / p95 / p99 (ms) |
+|---|---:|---:|
+| Idle canvas, cached routes | 5.86 / 6.53 / 6.69 | 7.39 / 8.03 / 8.17 |
+| Idle canvas, reroute each frame | 6.00 / 6.28 / 6.35 | 8.04 / 8.93 / 9.08 |
+| Drag | 6.01 / 6.24 / 6.31 | 8.03 / 8.98 / 9.19 |
+| Zoom | 6.29 / 6.65 / 6.67 | 7.88 / 8.87 / 8.88 |
+| Maximize / restore | 15.16 / 15.55 / 15.63 | 16.95 / 18.28 / 19.40 |
+| Edit and validate | 12.72 / 13.89 / 15.03 | 24.44 / 26.05 / 27.05 |
+| Reapply | 10.94 / 11.94 / 12.71 | 21.72 / 29.15 / 30.71 |
+
+With 256 wires, limiting outline rows and canvas painting to the visible area reduced the idle median from 54.33 ms to 7.39 ms in this harness. World-space routing is reused on zoom and on live updates while terminal positions stay fixed. These measurements track CPU-side regression on the fixture. The large C++ edit still exceeds a 16.7 ms frame on this test build.
 
 ## 9. Amendments and Decisions
 

@@ -756,6 +756,8 @@ pub struct BoardContext {
     pub profile_id: String,
     /// Native C/MCU `int` width from `[cpu] int_bits` (`16` on AVR, `32` on 32-bit cores).
     pub int_bits: u8,
+    /// Scan period used by derived SFC exports, when a project supplies one.
+    pub scan_period_us: Option<u64>,
     /// Board default ADC codec (e.g. `uno_10bit` on Arduino Uno R3, `plc_span_27648` on PLC 1200).
     pub default_adc_codec: Option<Codec>,
     /// All codecs declared by the active board profile, keyed by codec ID.
@@ -784,6 +786,7 @@ impl BoardContext {
             board_id: board_id.into(),
             profile_id: profile_id.into(),
             int_bits,
+            scan_period_us: None,
             default_adc_codec: None,
             codecs: BTreeMap::new(),
             iec_to_port: BTreeMap::new(),

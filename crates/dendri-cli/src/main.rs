@@ -1,8 +1,7 @@
 //! `dendri` command-line tool (governance, project validation, and verification gates).
 
 use clap::{Parser, Subcommand, ValueEnum};
-use dendri_assets::{AssetCatalog, AssetCheckError, approve_asset_dir, validate_assets_dir};
-use dendri_circuit::SpiceCircuitBackend;
+use dendri_assets::{AssetCheckError, approve_asset_dir, execution_catalog, validate_assets_dir};
 use dendri_cli::frontend::{
     CliBoardProfile, CliLanguage, CliStDialect, FrontendCliError, build_board_context,
     run_roundtrip, run_translate,
@@ -11,11 +10,12 @@ use dendri_cli::{
     bench_spice, ledger, packs, provenance, resolve_assets_dir, resolve_workspace_root,
 };
 use dendri_diff::{DiffSuite, Toolchains, run_differential_suite};
+use dendri_physics::runtime::{RuntimeBackend, digital_wire_notices};
 use dendri_project::load_project_path;
 use dendri_sim_kernel::{InputTimeline, KernelConfig, SimKernel};
 use dendri_span::{Severity, SourceMap};
 use dendri_stdlib::StandardsRegistry;
-use dendri_validate::{MemoryProfileCatalog, ProfileCatalog, ValidateOptions, validate_project};
+use dendri_validate::{ValidateOptions, validate_for_execution, validate_project};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -103,17 +103,17 @@ enum Commands {
         #[arg(long, default_value = "pr")]
         suite: CliDiffSuite,
     },
-    /// Translate a Wave 1 source file across C++, IEC ST, Ladder, and GRAFCET/SFC via ASL IR.
+    /// Translate the supported subset of a source file via ASL.
     Translate {
         /// Path to the input source file.
         file: PathBuf,
-        /// Source language (`cpp | st | ladder | sfc`).
+        /// Source language.
         #[arg(long)]
         from: CliLanguage,
-        /// Target language (`cpp | st | ladder | sfc`).
+        /// Target language.
         #[arg(long)]
         to: CliLanguage,
-        /// Target board profile (defaults to `arduino-uno-r3` for C++, `plc-1200-open-1214` for IEC).
+        /// Board profile used for both parsing and emission. Defaults to the source language profile.
         #[arg(long)]
         board: Option<CliBoardProfile>,
         /// IEC 61131-3 ST comment dialect (`DEF-006`).
@@ -126,14 +126,14 @@ enum Commands {
         #[arg(long)]
         allow_foreign: bool,
     },
-    /// Verify `LOSSLESS_ASL`, `C1`/`C5` comment conservation, and zero magic comments for a source file.
+    /// Check same-language ASL round-trip and comment conservation for a source file.
     Roundtrip {
         /// Path to the input source file.
         file: PathBuf,
-        /// Source language (`cpp | st | ladder | sfc`).
+        /// Source language.
         #[arg(long)]
         lang: CliLanguage,
-        /// Target board profile (defaults to `arduino-uno-r3` for C++, `plc-1200-open-1214` for IEC).
+        /// Board profile used for both parsing and emission. Defaults to the source language profile.
         #[arg(long)]
         board: Option<CliBoardProfile>,
         /// IEC 61131-3 ST comment dialect (`DEF-006`).
@@ -174,7 +174,7 @@ enum Commands {
     Validate {
         /// Path to the `.toml` project file.
         file: PathBuf,
-        /// Print summary of boards, comments, and active assumptions (blocks release mode if assumptions exist).
+        /// Print the project counts, including active assumptions, errors and warnings.
         #[arg(long)]
         report: bool,
         /// Permit cross-language export of Foreign constructs.
@@ -517,7 +517,7 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let catalog = load_live_or_reference_catalog(&root, &assets_dir);
+            let catalog = execution_catalog(&root, &assets_dir);
             let opts = ValidateOptions {
                 file_id: Some(fid),
                 allow_foreign_export: allow_foreign,
@@ -570,51 +570,60 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let catalog = load_live_or_reference_catalog(&root, &assets_dir);
+            let catalog = execution_catalog(&root, &assets_dir);
             let opts = ValidateOptions {
                 file_id: Some(fid),
                 allow_foreign_export: allow_foreign,
                 ..ValidateOptions::default()
             };
-            let bag = validate_project(&proj, catalog.as_ref(), &opts);
+            let (bag, validated) = validate_for_execution(&proj, catalog.as_ref(), &opts);
             for diag in bag.all() {
                 eprintln!("{}", diag.render(Some(&sources)));
             }
-            if bag.has_errors() {
+            let Some(validated) = validated else {
                 return ExitCode::FAILURE;
-            }
+            };
 
             let cfg = KernelConfig {
                 seed,
                 ..KernelConfig::default()
             };
-            let mut kernel = if spice {
-                let backend = match SpiceCircuitBackend::from_project_headless(&proj) {
-                    Ok(b) => b,
-                    Err(err) => {
-                        eprintln!("sim SPICE ERROR: {err}");
-                        return ExitCode::FAILURE;
-                    }
-                };
-                match SimKernel::with_backend(&proj, cfg, InputTimeline::new(), Box::new(backend)) {
-                    Ok(k) => k,
-                    Err(err) => {
-                        eprintln!("sim ERROR: {err}");
-                        return ExitCode::FAILURE;
-                    }
-                }
+            let installed = if spice {
+                RuntimeBackend::install(&validated, cfg, InputTimeline::new()).map(
+                    |(kernel, backend)| {
+                        backend.discard_serial_output();
+                        (kernel, Some(backend))
+                    },
+                )
             } else {
-                match SimKernel::new(&proj, cfg, InputTimeline::new()) {
-                    Ok(k) => k,
-                    Err(err) => {
-                        eprintln!("sim ERROR: {err}");
-                        return ExitCode::FAILURE;
-                    }
+                for notice in digital_wire_notices(validated.project()) {
+                    eprintln!("sim WARNING: {notice}");
+                }
+                SimKernel::from_validated_project(&validated, cfg, InputTimeline::new(), None)
+                    .map(|kernel| (kernel, None))
+                    .map_err(|error| error.to_string())
+            };
+            let (mut kernel, runtime) = match installed {
+                Ok(installed) => installed,
+                Err(err) => {
+                    eprintln!("sim ERROR: {err}");
+                    return ExitCode::FAILURE;
                 }
             };
             let target_us = duration_ms.saturating_mul(1_000);
             if let Err(err) = kernel.run_until(target_us) {
                 eprintln!("sim RUNTIME ERROR: {err}");
+                return ExitCode::FAILURE;
+            }
+            if let Some(runtime) = &runtime {
+                for notice in runtime.notices() {
+                    eprintln!("sim WARNING: {notice}");
+                }
+            }
+            if kernel.electrical_failures().next().is_some() {
+                for failure in kernel.electrical_failures() {
+                    eprintln!("sim SPICE ERROR: {failure}");
+                }
                 return ExitCode::FAILURE;
             }
             let snap = kernel.snapshot();
@@ -640,15 +649,6 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
     }
-}
-
-fn load_live_or_reference_catalog(root: &Path, assets_dir: &Path) -> Box<dyn ProfileCatalog> {
-    if let Ok(live) = AssetCatalog::load_validated(root, assets_dir)
-        && !live.boards.is_empty()
-    {
-        return Box::new(live);
-    }
-    Box::new(MemoryProfileCatalog::builtin_reference())
 }
 
 fn run_import_dir(
@@ -826,9 +826,10 @@ fn run_import_dir(
     };
     let mod_count = bundle.program.modules.len();
     let project = dendri_ast::Project {
+        hmi: None,
+        source: None,
         meta: dendri_ast::ProjectMeta {
-            schema_version: "2.0".to_owned(),
-            asl_version: "0.1.0".to_owned(),
+            asl_version: dendri_ast::ASL_VERSION.to_owned(),
             requires,
             name: proj_name,
             author: String::new(),
@@ -854,7 +855,7 @@ fn run_import_dir(
         wires: Vec::new(),
     };
 
-    let catalog = load_live_or_reference_catalog(root, assets_dir);
+    let catalog = execution_catalog(root, assets_dir);
     let bag = validate_project(&project, catalog.as_ref(), &ValidateOptions::default());
     for diag in bag.all() {
         eprintln!("{}", diag.render(None));

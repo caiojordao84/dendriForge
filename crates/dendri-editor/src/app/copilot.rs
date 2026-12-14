@@ -14,9 +14,10 @@
 //! ephemeral in-memory input field, and are NEVER persisted to disk.
 
 use super::DendriEditorApp;
+use super::copilot_transport::{ProviderHttpRequest, ProviderTask};
 use crate::prefs::{CopilotPref, CopilotProvider};
 use crate::theme::{self, MIN_TARGET_PX, RADIUS_SM};
-use dendri_ast::{Board, Project};
+use dendri_ast::{AuthoringLanguage, Board, Project, SourceProgram};
 use dendri_frontend_core::{BoardContext, LanguageFrontend};
 use dendri_lang_cpp::CppFrontend;
 use dendri_lang_micropython::MicropythonFrontend;
@@ -25,12 +26,11 @@ use dendri_lang_st::StFrontend;
 use dendri_project::load_project_str;
 use dendri_span::{Diagnostic, ErrorCode, Severity};
 use dendri_theme::ThemePalette;
-use dendri_validate::{MemoryProfileCatalog, ValidateOptions, validate_project};
+use dendri_validate::{ProfileCatalog, ValidateOptions, validate_project};
 use egui::{CornerRadius, Rect, Sense, Stroke, Vec2};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// Target authoring representation for a Copilot code proposal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +58,16 @@ impl ProposalLanguage {
             Self::Micropython => "MicroPython",
             Self::Rust => "Rust",
             Self::Asl => "ASL",
+        }
+    }
+
+    const fn authoring(self) -> AuthoringLanguage {
+        match self {
+            Self::Cpp => AuthoringLanguage::Cpp,
+            Self::St => AuthoringLanguage::St,
+            Self::Micropython => AuthoringLanguage::Micropython,
+            Self::Rust => AuthoringLanguage::Rust,
+            Self::Asl => AuthoringLanguage::Asl,
         }
     }
 }
@@ -216,6 +226,14 @@ impl CopilotContextBuilder {
 
         lines.push(format!("Project: {}", project.meta.name));
         lines.push(format!("ASL Version: {}", project.meta.asl_version));
+        if focused_board_id.is_none() {
+            lines.push("Target: independent project code".to_owned());
+            if let Some(source) = &project.source {
+                for pou in &source.program.pous {
+                    lines.push(format!("  POU `{}` ({:?})", pou.name, pou.kind));
+                }
+            }
+        }
 
         for (idx, board) in project.boards.iter().enumerate() {
             if provenance.is_ml_restricted(&board.profile) {
@@ -331,12 +349,122 @@ impl ProposalDiagnostic {
 #[derive(Debug, Clone)]
 pub(super) enum ProposalValidation {
     Valid {
-        candidate_project: Box<Project>,
+        patch: ProposalPatch,
         warnings: Vec<ProposalDiagnostic>,
     },
     Rejected {
         diagnostics: Vec<ProposalDiagnostic>,
     },
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum ProposalPatch {
+    Board {
+        before: Box<Board>,
+        after: Box<Board>,
+    },
+    Source {
+        before: Option<Box<SourceProgram>>,
+        after: Option<Box<SourceProgram>>,
+    },
+    Project {
+        before: Box<Project>,
+        after: Box<Project>,
+    },
+}
+
+macro_rules! board_code_sections {
+    ($visit:ident) => {
+        $visit!(program.imports, "imports");
+        $visit!(program.hardware, "hardware tags");
+        $visit!(program.types, "types");
+        $visit!(program.data, "globals");
+        $visit!(program.modules, "modules");
+        $visit!(program.pous, "POUs");
+        $visit!(comments, "comments");
+        $visit!(assumptions, "assumptions");
+        $visit!(presentation, "source presentation");
+    };
+}
+
+impl ProposalPatch {
+    fn apply(&self, current: &Project) -> Result<Project, String> {
+        let mut candidate = current.clone();
+        match self {
+            Self::Board { before, after } => {
+                let board = candidate
+                    .boards
+                    .iter_mut()
+                    .find(|board| board.id == before.id)
+                    .ok_or_else(|| {
+                        format!("Proposal conflict: board `{}` was removed", before.id)
+                    })?;
+                if board.profile != before.profile
+                    || board.execution != before.execution
+                    || board.scan_period_us != before.scan_period_us
+                {
+                    return Err(format!(
+                        "Proposal conflict: the execution profile for `{}` changed",
+                        board.id
+                    ));
+                }
+                macro_rules! apply_section {
+                    ($($field:ident).+, $label:literal) => {
+                        apply_section(&mut board.$($field).+, &before.$($field).+, &after.$($field).+, $label)?;
+                    };
+                }
+                board_code_sections!(apply_section);
+            }
+            Self::Source { before, after } => {
+                apply_section(&mut candidate.source, before, after, "project code")?;
+            }
+            Self::Project { before, after } => {
+                apply_section(
+                    &mut candidate,
+                    before.as_ref(),
+                    after.as_ref(),
+                    "whole project",
+                )?;
+            }
+        }
+        Ok(candidate)
+    }
+
+    fn scope(&self) -> String {
+        match self {
+            Self::Board { before, after } => {
+                let mut changed = Vec::new();
+                macro_rules! describe_section {
+                    ($($field:ident).+, $label:literal) => {
+                        if before.$($field).+ != after.$($field).+ {
+                            changed.push($label);
+                        }
+                    };
+                }
+                board_code_sections!(describe_section);
+                changed.join(", ")
+            }
+            Self::Source { .. } => "project code".to_owned(),
+            Self::Project { .. } => "whole project".to_owned(),
+        }
+    }
+}
+
+fn apply_section<T: Clone + PartialEq>(
+    current: &mut T,
+    before: &T,
+    after: &T,
+    label: &str,
+) -> Result<(), String> {
+    if before != after && current != after {
+        if current != before {
+            return Err(format!(
+                "Proposal conflict: {label} changed since validation"
+            ));
+        }
+        current.clone_from(after);
+    }
+    Ok(())
 }
 
 /// One proposed edit produced by the Copilot and gated by `dendri-validate`.
@@ -345,10 +473,11 @@ pub(super) struct CopilotProposal {
     pub(super) id: u32,
     pub(super) title: String,
     pub(super) language: ProposalLanguage,
-    pub(super) target_board_id: String,
+    target_board_id: Option<String>,
     pub(super) proposed_source: String,
     pub(super) validation: ProposalValidation,
     pub(super) applied: bool,
+    document_id: u64,
 }
 
 impl CopilotProposal {
@@ -371,14 +500,20 @@ impl CopilotProposal {
 #[must_use]
 pub(super) fn validate_proposal(
     base_project: &Project,
-    target_board_id: &str,
+    target_board_id: Option<&str>,
     language: ProposalLanguage,
     proposed_source: &str,
-    catalog: &MemoryProfileCatalog,
+    catalog: &dyn ProfileCatalog,
 ) -> ProposalValidation {
-    let candidate = match language {
+    let (candidate, patch) = match language {
         ProposalLanguage::Asl => match load_project_str(proposed_source, None) {
-            Ok(proj) => proj,
+            Ok(proj) => (
+                proj.clone(),
+                ProposalPatch::Project {
+                    before: Box::new(base_project.clone()),
+                    after: Box::new(proj),
+                },
+            ),
             Err(err) => {
                 let diag = err.as_diagnostic().map_or_else(
                     || ProposalDiagnostic {
@@ -397,28 +532,21 @@ pub(super) fn validate_proposal(
         | ProposalLanguage::St
         | ProposalLanguage::Micropython
         | ProposalLanguage::Rust => {
-            let Some(board_idx) = base_project
-                .boards
-                .iter()
-                .position(|b| b.id == target_board_id)
+            let Some(doc) =
+                dendri_sync::BoardDoc::from_project_target(base_project, target_board_id)
             else {
                 return ProposalValidation::Rejected {
                     diagnostics: vec![ProposalDiagnostic {
                         code: ErrorCode::ErrUndeclaredSymbol,
                         severity: Severity::Error,
-                        message: format!("target board `{target_board_id}` not found in project"),
+                        message: format!(
+                            "target board `{}` not found in project",
+                            target_board_id.unwrap_or_default()
+                        ),
                     }],
                 };
             };
-            let Some(board) = base_project.boards.get(board_idx) else {
-                return ProposalValidation::Rejected {
-                    diagnostics: vec![ProposalDiagnostic {
-                        code: ErrorCode::ErrUndeclaredSymbol,
-                        severity: Severity::Error,
-                        message: format!("target board `{target_board_id}` not found in project"),
-                    }],
-                };
-            };
+            let board = doc.board;
             let ctx = BoardContext::for_profile(&board.id, board.profile.as_str());
             let parsed = match language {
                 ProposalLanguage::Cpp => CppFrontend::new().parse(proposed_source, &ctx),
@@ -430,20 +558,43 @@ pub(super) fn validate_proposal(
                 ProposalLanguage::Asl => unreachable!(),
             };
             let bundle = match parsed {
-                Ok(out) => out.value,
+                Ok(out) if !out.has_errors() => out.value,
+                Ok(out) => {
+                    return ProposalValidation::Rejected {
+                        diagnostics: out
+                            .diagnostics
+                            .iter()
+                            .map(ProposalDiagnostic::from_diag)
+                            .collect(),
+                    };
+                }
                 Err(errs) => {
                     let diagnostics = errs.iter().map(ProposalDiagnostic::from_diag).collect();
                     return ProposalValidation::Rejected { diagnostics };
                 }
             };
             let mut next = base_project.clone();
-            if let Some(slot) = next.boards.get_mut(board_idx) {
-                slot.program = bundle.program;
-                slot.comments = bundle.comments;
-                slot.assumptions = bundle.assumptions;
-                slot.presentation = bundle.presentation;
-            }
-            next
+            let mut after = board.clone();
+            bundle.apply_to_board(&mut after);
+            let patch = if let Some(slot) = next
+                .boards
+                .iter_mut()
+                .find(|board| Some(board.id.as_str()) == target_board_id)
+            {
+                *slot = after.clone();
+                ProposalPatch::Board {
+                    before: Box::new(board),
+                    after: Box::new(after),
+                }
+            } else {
+                after.authoring_language = language.authoring();
+                next.source = Some(Box::new(SourceProgram::from_document_board(&after)));
+                ProposalPatch::Source {
+                    before: base_project.source.clone(),
+                    after: next.source.clone(),
+                }
+            };
+            (next, patch)
         }
     };
 
@@ -461,10 +612,7 @@ pub(super) fn validate_proposal(
             .iter()
             .map(ProposalDiagnostic::from_diag)
             .collect();
-        ProposalValidation::Valid {
-            candidate_project: Box::new(candidate),
-            warnings,
-        }
+        ProposalValidation::Valid { patch, warnings }
     }
 }
 
@@ -475,113 +623,27 @@ struct ChatMessage {
     body: String,
 }
 
-/// Built provider HTTP request payload (sanitized via `CopilotContextBuilder`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ProviderHttpRequest {
-    pub(super) url: String,
-    pub(super) body_json: String,
-    pub(super) auth_header: Option<(String, String)>,
-}
-
-/// Builds a provider-specific JSON request body from a sanitized [`CopilotContext`].
-#[must_use]
-pub(super) fn build_provider_request(
+/// Builds a provider request from provenance-filtered context.
+fn build_provider_request(
     pref: &CopilotPref,
     api_key: Option<&str>,
     context: &CopilotContext,
     user_prompt: &str,
     target_language: ProposalLanguage,
-) -> Option<ProviderHttpRequest> {
-    let system_prompt = format!(
-        "You are dendriForge AI Engineering Copilot. Target language: {}. Respond with clean, valid code inside one fenced code block.\n\nProject context:\n{}",
+) -> Result<ProviderHttpRequest, &'static str> {
+    let mut system_prompt = format!(
+        "You are dendriForge AI Engineering Copilot. Target language: {}. Respond with clean, valid code inside one fenced code block.",
         target_language.label(),
-        context.prompt_text
     );
-    let model = if pref.model.trim().is_empty() {
-        pref.provider.default_model()
-    } else {
-        pref.model.trim()
-    };
-    let endpoint = if pref.endpoint_url.trim().is_empty() {
-        pref.provider.default_endpoint()
-    } else {
-        pref.endpoint_url.trim()
-    };
-    let sys_esc = json_escape(&system_prompt);
-    let usr_esc = json_escape(user_prompt);
-    let model_esc = json_escape(model);
-
-    match pref.provider {
-        CopilotProvider::LocalOffline => None,
-        CopilotProvider::OpenAi => {
-            let body_json = format!(
-                "{{\"model\":\"{model_esc}\",\"messages\":[{{\"role\":\"system\",\"content\":\"{sys_esc}\"}},{{\"role\":\"user\",\"content\":\"{usr_esc}\"}}]}}"
-            );
-            let auth_header =
-                api_key.map(|key| ("Authorization".to_owned(), format!("Bearer {key}")));
-            Some(ProviderHttpRequest {
-                url: endpoint.to_owned(),
-                body_json,
-                auth_header,
-            })
-        }
-        CopilotProvider::Anthropic => {
-            let body_json = format!(
-                "{{\"model\":\"{model_esc}\",\"max_tokens\":1024,\"system\":\"{sys_esc}\",\"messages\":[{{\"role\":\"user\",\"content\":\"{usr_esc}\"}}]}}"
-            );
-            let auth_header = api_key.map(|key| ("x-api-key".to_owned(), key.to_owned()));
-            Some(ProviderHttpRequest {
-                url: endpoint.to_owned(),
-                body_json,
-                auth_header,
-            })
-        }
-        CopilotProvider::Gemini => {
-            let combined = json_escape(&format!("{system_prompt}\n\nRequest:\n{user_prompt}"));
-            let body_json =
-                format!("{{\"contents\":[{{\"parts\":[{{\"text\":\"{combined}\"}}]}}]}}");
-            let url = match api_key {
-                Some(key) if !endpoint.contains("key=") => {
-                    let sep = if endpoint.contains('?') { '&' } else { '?' };
-                    format!("{endpoint}{sep}key={key}")
-                }
-                _ => endpoint.to_owned(),
-            };
-            Some(ProviderHttpRequest {
-                url,
-                body_json,
-                auth_header: None,
-            })
-        }
-        CopilotProvider::Ollama => {
-            let combined = json_escape(&format!("{system_prompt}\n\nRequest:\n{user_prompt}"));
-            let body_json =
-                format!("{{\"model\":\"{model_esc}\",\"prompt\":\"{combined}\",\"stream\":false}}");
-            Some(ProviderHttpRequest {
-                url: endpoint.to_owned(),
-                body_json,
-                auth_header: None,
-            })
-        }
+    if target_language == ProposalLanguage::Asl {
+        system_prompt.push_str(&format!(
+            " Set asl_version = \"{}\" in the [project] table and list the capabilities used.",
+            dendri_ast::ASL_VERSION,
+        ));
     }
-}
-
-fn json_escape(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() + 16);
-    for ch in input.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control() => {
-                out.push_str(&format!("\\u{:04x}", u32::from(c)));
-            }
-            c => out.push(c),
-        }
-    }
-    out
+    system_prompt.push_str("\n\nProject context:\n");
+    system_prompt.push_str(&context.prompt_text);
+    ProviderHttpRequest::new(pref, api_key, &system_prompt, user_prompt)
 }
 
 fn extract_fenced_code(response_text: &str) -> Option<String> {
@@ -595,7 +657,6 @@ fn extract_fenced_code(response_text: &str) -> Option<String> {
 
 /// Stateful AI Engineering Copilot (BYOK) workstation app.
 pub(super) struct CopilotApp {
-    catalog: MemoryProfileCatalog,
     provenance: AssetProvenanceIndex,
     provenance_loaded: bool,
     ephemeral_api_key: String,
@@ -606,14 +667,22 @@ pub(super) struct CopilotApp {
     proposals: Vec<CopilotProposal>,
     next_proposal_id: u32,
     last_context_excluded: usize,
-    pending_apply: Option<Project>,
+    document_id: u64,
+    pending_reply: Option<PendingReply>,
+}
+
+struct PendingReply {
+    transport: ProviderTask,
+    base: Project,
+    target: Option<String>,
+    language: ProposalLanguage,
+    title: String,
 }
 
 impl CopilotApp {
     #[must_use]
     pub(super) fn new() -> Self {
         Self {
-            catalog: MemoryProfileCatalog::builtin_reference(),
             provenance: AssetProvenanceIndex::default(),
             provenance_loaded: false,
             ephemeral_api_key: String::new(),
@@ -627,7 +696,8 @@ impl CopilotApp {
             proposals: Vec::new(),
             next_proposal_id: 1,
             last_context_excluded: 0,
-            pending_apply: None,
+            document_id: 0,
+            pending_reply: None,
         }
     }
 
@@ -672,7 +742,11 @@ impl CopilotApp {
         };
         let ctx = CopilotContextBuilder::build(project, &self.provenance, focused_board);
         self.last_context_excluded = ctx.excluded_ml_restricted_count;
-        let bag = validate_project(project, &self.catalog, &ValidateOptions::default());
+        let bag = validate_project(
+            project,
+            super::files::execution_catalog(),
+            &ValidateOptions::default(),
+        );
         let report = if bag.all().is_empty() {
             format!(
                 "Validation passed cleanly (0 diagnostics). Context boards: {} | ML-restricted excluded: {}.",
@@ -705,7 +779,7 @@ impl CopilotApp {
     pub(super) fn submit_proposal(
         &mut self,
         project: &Project,
-        target_board_id: &str,
+        target_board_id: Option<&str>,
         language: ProposalLanguage,
         title: String,
         proposed_source: String,
@@ -715,7 +789,7 @@ impl CopilotApp {
             target_board_id,
             language,
             &proposed_source,
-            &self.catalog,
+            super::files::execution_catalog(),
         );
         let id = self.next_proposal_id;
         self.next_proposal_id = self.next_proposal_id.saturating_add(1);
@@ -723,35 +797,114 @@ impl CopilotApp {
             id,
             title,
             language,
-            target_board_id: target_board_id.to_owned(),
+            target_board_id: target_board_id.map(str::to_owned),
             proposed_source,
             validation,
             applied: false,
+            document_id: self.document_id,
         });
         self.proposals.len().saturating_sub(1)
     }
 
     /// Attempts to apply proposal `index`. Hard-refuses any proposal that did not pass
     /// `dendri-validate` with zero errors.
-    pub(super) fn apply_proposal(&mut self, index: usize) -> Result<Project, String> {
+    pub(super) fn apply_proposal(
+        &mut self,
+        index: usize,
+        current: &Project,
+    ) -> Result<Project, String> {
         let Some(proposal) = self.proposals.get_mut(index) else {
             return Err("proposal index out of range".to_owned());
         };
-        match &proposal.validation {
-            ProposalValidation::Valid {
-                candidate_project, ..
-            } => {
-                proposal.applied = true;
-                Ok((**candidate_project).clone())
-            }
-            ProposalValidation::Rejected { diagnostics } => {
-                let first = diagnostics
-                    .first()
-                    .map(ProposalDiagnostic::display_line)
-                    .unwrap_or_else(|| "validation failed".to_owned());
-                Err(format!("blocked by dendri-validate gate: {first}"))
-            }
+        if proposal.document_id != self.document_id {
+            return Err("Proposal conflict: it belongs to a different project session".to_owned());
         }
+        if proposal.applied {
+            return Err("This proposal was already applied".to_owned());
+        }
+        let ProposalValidation::Valid { patch, .. } = &proposal.validation else {
+            let first = proposal
+                .diagnostics()
+                .first()
+                .map(ProposalDiagnostic::display_line)
+                .unwrap_or_else(|| "validation failed".to_owned());
+            return Err(format!("blocked by dendri-validate gate: {first}"));
+        };
+        let candidate = patch.apply(current)?;
+        let diagnostics = validate_project(
+            &candidate,
+            super::files::execution_catalog(),
+            &ValidateOptions::default(),
+        );
+        if let Some(first) = diagnostics
+            .all()
+            .iter()
+            .find(|diag| diag.severity == Severity::Error)
+        {
+            return Err(format!(
+                "Proposal no longer validates: {}",
+                ProposalDiagnostic::from_diag(first).display_line()
+            ));
+        }
+        proposal.applied = true;
+        Ok(candidate)
+    }
+
+    fn bind_document(&mut self, document_id: u64) {
+        if self.document_id != document_id {
+            self.document_id = document_id;
+            self.pending_reply = None;
+        }
+    }
+
+    fn cancel_reply(&mut self) {
+        if self.pending_reply.take().is_some() {
+            self.messages.push(ChatMessage {
+                role: "Copilot",
+                body: "Request cancelled.".to_owned(),
+            });
+        }
+    }
+
+    fn poll_provider(&mut self) {
+        let Some(result) = self
+            .pending_reply
+            .as_ref()
+            .and_then(|pending| pending.transport.poll())
+        else {
+            return;
+        };
+        let Some(pending) = self.pending_reply.take() else {
+            return;
+        };
+        let body = match result {
+            Ok(mut reply) => {
+                if let Some(code) = extract_fenced_code(&reply) {
+                    let idx = self.submit_proposal(
+                        &pending.base,
+                        pending.target.as_deref(),
+                        pending.language,
+                        pending.title,
+                        code,
+                    );
+                    if self
+                        .proposals
+                        .get(idx)
+                        .is_some_and(CopilotProposal::can_apply)
+                    {
+                        reply.push_str("\n\n[Passed dendri-validate pre-apply gate.]");
+                    } else {
+                        reply.push_str("\n\n[Blocked by dendri-validate pre-apply gate.]");
+                    }
+                }
+                reply
+            }
+            Err(error) => error,
+        };
+        self.messages.push(ChatMessage {
+            role: "Copilot",
+            body,
+        });
     }
 
     /// Handles a user prompt in either LocalOffline synthesis mode or live BYOK provider mode.
@@ -760,7 +913,11 @@ impl CopilotApp {
         pref: &CopilotPref,
         project: Option<&Project>,
         focused_board_id: Option<&str>,
+        egui_ctx: &egui::Context,
     ) {
+        if self.pending_reply.is_some() {
+            return;
+        }
         let prompt = self.prompt_draft.trim().to_owned();
         if prompt.is_empty() {
             return;
@@ -782,27 +939,30 @@ impl CopilotApp {
         let ctx = CopilotContextBuilder::build(project, &self.provenance, focused_board_id);
         self.last_context_excluded = ctx.excluded_ml_restricted_count;
 
-        let target_board = focused_board_id
-            .and_then(|id| project.boards.iter().find(|b| b.id == id))
-            .or_else(|| project.boards.first());
-        let Some(board) = target_board else {
+        let Some(doc) = dendri_sync::BoardDoc::from_project_target(project, focused_board_id)
+        else {
             self.messages.push(ChatMessage {
                 role: "Copilot",
-                body: "Project contains no boards to target.".to_owned(),
+                body: "The selected board is unavailable.".to_owned(),
             });
             return;
         };
+        let target = focused_board_id.unwrap_or("Project code");
 
         if pref.provider == CopilotProvider::LocalOffline {
-            let synthesized = synthesize_local_proposal(board, self.target_language, &prompt);
+            let synthesized = if doc.is_source() {
+                synthesize_standalone_proposal(project, self.target_language)
+            } else {
+                synthesize_local_proposal(&doc.board, self.target_language, &prompt)
+            };
             let idx = self.submit_proposal(
                 project,
-                &board.id,
+                focused_board_id,
                 self.target_language,
                 format!(
                     "Local {} proposal for `{}`",
                     self.target_language.label(),
-                    board.id
+                    target
                 ),
                 synthesized,
             );
@@ -842,50 +1002,26 @@ impl CopilotApp {
             return;
         }
 
-        let Some(req) = build_provider_request(
+        let request = build_provider_request(
             pref,
             api_key.as_deref(),
             &ctx,
             &prompt,
             self.target_language,
-        ) else {
-            return;
-        };
-
-        match execute_byok_curl(&req) {
-            Ok(raw_reply) => {
-                if let Some(code) = extract_fenced_code(&raw_reply) {
-                    let idx = self.submit_proposal(
-                        project,
-                        &board.id,
-                        self.target_language,
-                        format!(
-                            "{} {} proposal for `{}`",
-                            pref.provider.label(),
-                            self.target_language.label(),
-                            board.id
-                        ),
-                        code,
-                    );
-                    let gate_msg = if self
-                        .proposals
-                        .get(idx)
-                        .is_some_and(CopilotProposal::can_apply)
-                    {
-                        "Passed dendri-validate pre-apply gate."
-                    } else {
-                        "Blocked by dendri-validate pre-apply gate."
-                    };
-                    self.messages.push(ChatMessage {
-                        role: "Copilot",
-                        body: format!("{raw_reply}\n\n[{gate_msg}]"),
-                    });
-                } else {
-                    self.messages.push(ChatMessage {
-                        role: "Copilot",
-                        body: raw_reply,
-                    });
-                }
+        );
+        match request.and_then(|request| ProviderTask::start(request, egui_ctx.clone())) {
+            Ok(transport) => {
+                self.pending_reply = Some(PendingReply {
+                    transport,
+                    base: project.clone(),
+                    target: focused_board_id.map(str::to_owned),
+                    language: self.target_language,
+                    title: format!(
+                        "{} {} proposal for `{target}`",
+                        pref.provider.label(),
+                        self.target_language.label()
+                    ),
+                });
             }
             Err(err) => {
                 self.messages.push(ChatMessage {
@@ -894,11 +1030,6 @@ impl CopilotApp {
                 });
             }
         }
-    }
-
-    #[must_use]
-    pub(super) fn take_applied_project(&mut self) -> Option<Project> {
-        self.pending_apply.take()
     }
 
     #[must_use]
@@ -911,29 +1042,6 @@ impl CopilotApp {
         .unwrap_or(u32::MAX);
         (pref.provider.label(), proposals, excluded)
     }
-}
-
-fn execute_byok_curl(req: &ProviderHttpRequest) -> Result<String, String> {
-    let mut cmd = Command::new("curl");
-    cmd.arg("-sS")
-        .arg("--max-time")
-        .arg("20")
-        .arg("-X")
-        .arg("POST")
-        .arg("-H")
-        .arg("Content-Type: application/json");
-    if let Some((name, val)) = &req.auth_header {
-        cmd.arg("-H").arg(format!("{name}: {val}"));
-    }
-    cmd.arg("-d").arg(&req.body_json).arg(&req.url);
-    let output = cmd
-        .output()
-        .map_err(|err| format!("failed to invoke curl: {err}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("HTTP request failed: {}", stderr.trim()));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 fn synthesize_local_proposal(board: &Board, language: ProposalLanguage, prompt: &str) -> String {
@@ -984,20 +1092,37 @@ fn synthesize_local_proposal(board: &Board, language: ProposalLanguage, prompt: 
             )
         }
         ProposalLanguage::Asl => format!(
-            "# Copilot proposal: {note}\n[project]\nschema_version = \"2.0\"\nasl_version = \"0.1.0\"\nrequires = [\"asl-core@1\"]\nname = \"Copilot ASL\"\n\n[[boards]]\nid = \"{}\"\nprofile = \"{}\"\nauthoring_language = \"cpp\"\nexecution = \"cooperative\"\n",
-            board.id, board.profile
+            "# Copilot proposal: {note}\n[project]\nasl_version = \"{version}\"\nrequires = [\"asl-core@1\"]\nname = \"Copilot ASL\"\n\n[[boards]]\nid = \"{}\"\nprofile = \"{}\"\nauthoring_language = \"cpp\"\nexecution = \"cooperative\"\n",
+            board.id,
+            board.profile,
+            version = dendri_ast::ASL_VERSION
         ),
     }
 }
 
+fn synthesize_standalone_proposal(project: &Project, language: ProposalLanguage) -> String {
+    let example = match language {
+        ProposalLanguage::Cpp => "int increment(int value) { return value + 1; }\n",
+        ProposalLanguage::St => {
+            "FUNCTION increment : DINT\nVAR_INPUT\n    value : DINT;\nEND_VAR\n    increment := value + 1;\nEND_FUNCTION\n"
+        }
+        ProposalLanguage::Micropython => {
+            "def increment(value: int) -> int:\n    return value + 1\n"
+        }
+        ProposalLanguage::Rust => "pub fn increment(value: i32) -> i32 { return value + 1; }\n",
+        ProposalLanguage::Asl => {
+            return dendri_project::to_toml_string(project).unwrap_or_default();
+        }
+    };
+    example.to_owned()
+}
+
 impl DendriEditorApp {
     pub(super) fn sync_copilot(&mut self) {
+        self.copilot.bind_document(self.session.document_id());
         self.copilot
             .ensure_provenance_loaded(super::files::asset_root().as_deref());
-        if let Some(project) = self.copilot.take_applied_project() {
-            self.session.install_project(project);
-            self.push_toast("Applied validated Copilot proposal");
-        }
+        self.copilot.poll_provider();
         let (provider, proposals, excluded) = self.copilot.status_parts(&self.prefs.copilot);
         self.session
             .set_copilot_status(provider, proposals, excluded);
@@ -1128,7 +1253,7 @@ impl DendriEditorApp {
                 ui.horizontal(|ui| {
                     if copilot_btn(ui, "Diagnose project", &colors).clicked() {
                         let project = self.session.project().cloned();
-                        let board = self.session.focused_board_id().map(str::to_owned);
+                        let board = self.session.authoring_board_id().map(str::to_owned);
                         self.copilot
                             .run_project_diagnosis(project.as_ref(), board.as_deref());
                     }
@@ -1179,15 +1304,23 @@ impl DendriEditorApp {
                                 .desired_width((ui.available_width() - 92.0).max(80.0)),
                         )
                         .labelled_by(prompt_lbl.id);
-                    let send = copilot_btn(ui, "Propose", &colors).clicked();
+                    let send = if self.copilot.pending_reply.is_some() {
+                        if copilot_btn(ui, "Cancel request", &colors).clicked() {
+                            self.copilot.cancel_reply();
+                        }
+                        false
+                    } else {
+                        copilot_btn(ui, "Propose", &colors).clicked()
+                    };
                     if send || (edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                     {
                         let project = self.session.project().cloned();
-                        let board = self.session.focused_board_id().map(str::to_owned);
+                        let board = self.session.authoring_board_id().map(str::to_owned);
                         self.copilot.submit_prompt(
                             &self.prefs.copilot,
                             project.as_ref(),
                             board.as_deref(),
+                            ui.ctx(),
                         );
                     }
                 });
@@ -1225,19 +1358,15 @@ impl DendriEditorApp {
                 if copilot_btn(ui, "Validate draft", &colors).clicked()
                     && let Some(project) = self.session.project().cloned()
                 {
-                    let board_id = self
-                        .session
-                        .focused_board_id()
-                        .map(str::to_owned)
-                        .or_else(|| project.boards.first().map(|b| b.id.clone()))
-                        .unwrap_or_default();
+                    let board_id = self.session.authoring_board_id();
+                    let target = board_id.unwrap_or("Project code");
                     let src = self.copilot.draft_code.clone();
                     let lang = self.copilot.target_language;
                     let _ = self.copilot.submit_proposal(
                         &project,
-                        &board_id,
+                        board_id,
                         lang,
-                        format!("Draft {} for `{board_id}`", lang.label()),
+                        format!("Draft {} for `{target}`", lang.label()),
                         src,
                     );
                 }
@@ -1306,12 +1435,23 @@ impl DendriEditorApp {
                                     ui.label(
                                         egui::RichText::new(format!(
                                             "Target: {} · Language: {}",
-                                            proposal.target_board_id,
+                                            proposal
+                                                .target_board_id
+                                                .as_deref()
+                                                .unwrap_or("Project code"),
                                             proposal.language.label()
                                         ))
                                         .size(10.5)
                                         .color(theme::to_color32(colors.text_muted)),
                                     );
+                                    if let ProposalValidation::Valid { patch, .. } =
+                                        &proposal.validation
+                                    {
+                                        let scope = patch.scope();
+                                        if !scope.is_empty() {
+                                            ui.label(format!("Changes: {scope}"));
+                                        }
+                                    }
                                     let preview: String = proposal
                                         .proposed_source
                                         .lines()
@@ -1365,10 +1505,13 @@ impl DendriEditorApp {
             },
         );
 
-        if let Some(idx) = apply_index {
-            match self.copilot.apply_proposal(idx) {
+        if let Some(idx) = apply_index
+            && let Some(current) = self.session.project()
+        {
+            match self.copilot.apply_proposal(idx, current) {
                 Ok(project) => {
-                    self.copilot.pending_apply = Some(project);
+                    self.session.install_project(project);
+                    self.push_toast("Applied validated Copilot proposal");
                 }
                 Err(err) => {
                     self.notice = Some(err);
@@ -1406,8 +1549,7 @@ mod tests {
 
     const UNO_PROJECT: &str = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "Copilot Gate Fixture"
 
@@ -1430,7 +1572,7 @@ void loop() { analogWrite(2, 128); }
 "#;
         let bad_idx = copilot.submit_proposal(
             &project,
-            "uno",
+            Some("uno"),
             ProposalLanguage::Cpp,
             "Bad PWM pin".to_owned(),
             bad_cpp.to_owned(),
@@ -1449,7 +1591,7 @@ void loop() { analogWrite(2, 128); }
             bad_prop.diagnostics()
         );
         assert!(
-            copilot.apply_proposal(bad_idx).is_err(),
+            copilot.apply_proposal(bad_idx, &project).is_err(),
             "apply_proposal MUST refuse blocked proposal"
         );
 
@@ -1460,7 +1602,7 @@ void loop() { analogWrite(9, 128); }
 "#;
         let good_idx = copilot.submit_proposal(
             &project,
-            "uno",
+            Some("uno"),
             ProposalLanguage::Cpp,
             "Valid PWM pin".to_owned(),
             good_cpp.to_owned(),
@@ -1471,7 +1613,7 @@ void loop() { analogWrite(9, 128); }
             copilot.proposals[good_idx].diagnostics()
         );
         let applied = copilot
-            .apply_proposal(good_idx)
+            .apply_proposal(good_idx, &project)
             .expect("valid proposal must apply");
         assert!(
             applied.boards[0]
@@ -1483,11 +1625,105 @@ void loop() { analogWrite(9, 128); }
     }
 
     #[test]
+    fn applying_a_proposal_preserves_independent_edits_and_validates_the_current_project() {
+        let mut base = load_project_str(UNO_PROJECT, None).unwrap();
+        let mut peer = base.boards.first().unwrap().clone();
+        peer.id = "peer".to_owned();
+        base.boards.push(peer);
+        let source = "int value = 0; void loop() { value = value + 1; }";
+        let mut app = DendriEditorApp::with_preferences(Preferences::default(), None, false);
+        let index = app.copilot.submit_proposal(
+            &base,
+            Some("uno"),
+            ProposalLanguage::Cpp,
+            "Counter".to_owned(),
+            source.to_owned(),
+        );
+        assert!(app.copilot.proposals[index].can_apply());
+
+        let mut edited = base.clone();
+        edited.boards[0].layout.x = 48.0;
+        edited.boards[1].layout.y = 96.0;
+        edited.meta.description = "edited while validating".to_owned();
+        let mut invalid = edited.clone();
+        invalid.meta.requires.push("future-capability@1".to_owned());
+        assert!(
+            app.copilot
+                .apply_proposal(index, &invalid)
+                .unwrap_err()
+                .contains("no longer validates")
+        );
+
+        let mut conflicting = edited.clone();
+        let additions = CppFrontend::new()
+            .parse("bool other = true;", &BoardContext::arduino_uno_r3("uno"))
+            .unwrap();
+        conflicting.boards[0].program.data = additions.value.program.data;
+        assert!(
+            app.copilot
+                .apply_proposal(index, &conflicting)
+                .unwrap_err()
+                .contains("globals changed")
+        );
+        assert!(!app.copilot.proposals[index].applied);
+
+        app.session.install_project(edited.clone());
+        let patched = app
+            .copilot
+            .apply_proposal(index, app.session.project().unwrap())
+            .unwrap();
+        assert_eq!(patched.boards[1], edited.boards[1]);
+        assert_eq!(patched.boards[0].layout, edited.boards[0].layout);
+        assert_eq!(patched.meta, edited.meta);
+        assert!(
+            patched.boards[0]
+                .program
+                .data
+                .iter()
+                .any(|decl| decl.name == "value")
+        );
+        app.session.install_project(patched);
+        assert!(app.session.undo());
+        assert_eq!(app.session.project(), Some(&edited));
+    }
+
+    #[test]
+    fn project_code_proposals_respect_document_identity() {
+        let mut app = DendriEditorApp::with_preferences(Preferences::default(), None, false);
+        app.session.new_project();
+        let base = app.session.project().unwrap().clone();
+        app.copilot.bind_document(app.session.document_id());
+        let index = app.copilot.submit_proposal(
+            &base,
+            None,
+            ProposalLanguage::Micropython,
+            "Standalone function".to_owned(),
+            "def increment(n: int) -> int:\n    return n + 1\n".to_owned(),
+        );
+        let valid = app.copilot.apply_proposal(index, &base).unwrap();
+        assert!(valid.boards.is_empty() && valid.source.is_some());
+        let another = app.copilot.submit_proposal(
+            &base,
+            None,
+            ProposalLanguage::Cpp,
+            "Standalone function".to_owned(),
+            "int increment(int n) { return n + 1; }".to_owned(),
+        );
+        app.session.new_project();
+        app.copilot.bind_document(app.session.document_id());
+        assert!(
+            app.copilot
+                .apply_proposal(another, app.session.project().unwrap())
+                .unwrap_err()
+                .contains("different project session")
+        );
+    }
+
+    #[test]
     fn ml_restricted_assets_are_strictly_excluded_from_copilot_context_and_provider_payloads() {
         const MIXED_PROJECT: &str = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "Mixed Provenance Cell"
 

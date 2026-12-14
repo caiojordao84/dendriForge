@@ -1,0 +1,8 @@
+CLASS BatchRegister
+    VAR
+        BatchId : DINT;
+    END_VAR
+END_CLASS
+
+PROGRAM OB_MAIN
+END_PROGRAM

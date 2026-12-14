@@ -1,11 +1,120 @@
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "Uno button LED"
+author = "DendriForge"
+description = "Hold the pushbutton to light the resistor-protected LED on D13."
 
 [[boards]]
 id = "uno"
 profile = "arduino-uno-r3"
 authoring_language = "cpp"
 execution = "cooperative"
+
+[boards.layout]
+x = 48.0
+y = 48.0
+
+[boards.program]
+imports = ["std.iec.*", "std.arduino.*"]
+
+[[boards.program.hardware]]
+id = "uno_btn"
+label = "BUTTON"
+pin = "D2"
+kind = "digital_in"
+pull = "pull_up"
+
+[[boards.program.hardware]]
+id = "uno_led"
+label = "LED"
+pin = "D13"
+kind = "digital_out"
+
+[[boards.program.pous]]
+id = "uno_start"
+name = "OB_STARTUP"
+kind = { pou_kind = "ob", ob = { type = "startup" } }
+body_kind = "statements"
+
+[[boards.program.pous.body]]
+kind = "call"
+id = "led_off"
+callee = "DIGITAL_WRITE"
+args = [{ value = "LED" }, { value = "false" }]
+
+[[boards.program.pous]]
+id = "uno_loop"
+name = "OB_MAIN"
+kind = { pou_kind = "ob", ob = { type = "main" } }
+body_kind = "statements"
+
+[[boards.program.pous.body]]
+kind = "call"
+id = "follow_button"
+callee = "DIGITAL_WRITE"
+args = [{ value = "LED" }, { value = "NOT DIGITAL_READ(BUTTON)" }]
+
+[[boards.program.pous.body]]
+kind = "wait"
+id = "button_sample_interval"
+duration = "T#1ms"
+
+[[components]]
+id = "pb_btn"
+profile = "maker-tactile-4pin"
+label = "Pushbutton"
+params = { pressed = "false" }
+
+[components.layout]
+x = 432.0
+y = 48.0
+
+[[components]]
+id = "r_led"
+profile = "resistor"
+label = "330 Ω"
+params = { r_ohm = "330" }
+
+[components.layout]
+x = 432.0
+y = 192.0
+
+[[components]]
+id = "led_status"
+profile = "led"
+label = "D13 LED"
+
+[components.layout]
+x = 576.0
+y = 192.0
+
+[[wires]]
+id = "w_btn_input"
+from = "uno.D2"
+to = "pb_btn.1"
+signal = "digital"
+
+[[wires]]
+id = "w_btn_ground"
+from = "pb_btn.2"
+to = "uno.GND"
+signal = "ground"
+
+[[wires]]
+id = "w_led_output"
+from = "uno.D13"
+to = "r_led.1"
+signal = "digital"
+
+[[wires]]
+id = "w_led_anode"
+from = "r_led.2"
+to = "led_status.A"
+signal = "digital"
+
+[[wires]]
+id = "w_led_ground"
+from = "led_status.K"
+to = "uno.GND"
+signal = "ground"

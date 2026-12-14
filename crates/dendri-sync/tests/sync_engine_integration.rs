@@ -2168,8 +2168,7 @@ fn io_tag_table_validation_guards_orphan_preservation_and_atomic_batch_work_clea
 fn bounded_undo_stack_and_multiboard_project_toml_roundtrip_preserve_siblings() {
     let toml_src = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "Sync-Roundtrip-Cell"
 

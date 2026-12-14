@@ -10,7 +10,10 @@ use dendri_ast::{
     Expr, ExprKind, LadderBoxKind, LadderCell, LadderCellKind, PouBody, Project, SfcChart, Stmt,
     StmtKind, TypeDecl,
 };
-use dendri_project::{load_project_path, save_project_atomic};
+use dendri_project::{
+    load_project_path, open_project_revision, read_project_revision, save_project_atomic,
+    to_toml_string,
+};
 use dendri_span::{Severity, SourceMap};
 use dendri_validate::{MemoryProfileCatalog, ValidateOptions, validate_project};
 use serde::{Deserialize, Serialize};
@@ -702,64 +705,184 @@ pub fn fuzz_paths(data: &[u8]) -> FuzzReport {
     report
 }
 
+/// Filesystem boundaries used by the bundle transaction.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BundleStep {
+    StageDirectory,
+    CopyMember,
+    PublishBundle,
+    PublishProject,
+    RemoveSource,
+}
+
 fn place(root: &Path, from: &Path, to: &Path, remove_source: bool) -> Result<(), FilesError> {
+    place_with(root, from, to, remove_source, |_| Ok(()))
+}
+
+fn place_with(
+    root: &Path,
+    from: &Path,
+    to: &Path,
+    remove_source: bool,
+    mut checkpoint: impl FnMut(BundleStep) -> Result<(), FilesError>,
+) -> Result<(), FilesError> {
     let root = canonicalize_root(root)?;
     let from = confine(&root, from)?;
-    let to = confine_new(&root, to)?;
-    if from == to {
+    if lexical_confine(&root, to)? == from {
         return Ok(());
     }
-    if to.exists() {
-        return Err(FilesError::Refused(format!(
-            "{} already exists",
-            to.display()
-        )));
-    }
+    let to = confine_new(&root, to)?;
+    let parent = to.parent().unwrap_or(&root);
     let mut sources = SourceMap::new();
-    let (_file, mut project) = load_project_path(&from, &mut sources).map_err(project_error)?;
+    let (_file, mut project, revision) =
+        open_project_revision(&from, &mut sources).map_err(project_error)?;
     let old_base = from.parent().unwrap_or(root.as_path());
     let planned = plan_bundle(&project, old_base, &to, &root)?;
-    let mut created = Vec::new();
-    for item in &planned {
-        if item.source == item.dest {
-            continue;
-        }
-        if let Some(parent) = item.dest.parent() {
-            std::fs::create_dir_all(parent).map_err(|err| {
-                FilesError::Io(format!("could not create {}: {err}", parent.display()))
-            })?;
-        }
-        if let Err(err) = std::fs::copy(&item.source, &item.dest) {
-            for path in &created {
-                let _ = std::fs::remove_file(path);
-            }
-            return Err(FilesError::Io(format!(
-                "could not copy {} into the bundle: {err}",
-                item.source.display()
+    apply_bundle_paths(&mut project, &planned);
+    let text = to_toml_string(&project).map_err(project_error)?;
+    let mut manifest = tempfile::Builder::new()
+        .prefix(".dendri-project-")
+        .tempfile_in(parent)
+        .map_err(|error| bundle_io(parent, error))?;
+    manifest
+        .write_all(text.as_bytes())
+        .map_err(|error| bundle_io(manifest.path(), error))?;
+    manifest
+        .as_file()
+        .sync_all()
+        .map_err(|error| bundle_io(manifest.path(), error))?;
+
+    publish_bundle(parent, &planned, &mut checkpoint)?;
+    checkpoint(BundleStep::PublishProject)?;
+    manifest
+        .persist_noclobber(&to)
+        .map_err(|error| bundle_io(&to, error.error))?;
+    sync_directory(parent)?;
+    if remove_source {
+        checkpoint(BundleStep::RemoveSource)?;
+        if read_project_revision(&from)
+            .map_err(project_error)?
+            .as_ref()
+            != Some(&revision)
+        {
+            return Err(FilesError::Refused(format!(
+                "wrote {} and kept {} because the source changed",
+                to.display(),
+                from.display()
             )));
         }
-        created.push(item.dest.clone());
-    }
-    apply_bundle_paths(&mut project, &planned);
-    if let Err(err) = save_project_atomic(&to, &project).map_err(project_error) {
-        for path in &created {
-            let _ = std::fs::remove_file(path);
-        }
-        return Err(err);
-    }
-    if remove_source {
         if let Err(err) = std::fs::remove_file(&from) {
             return Err(FilesError::Io(format!(
                 "wrote {} but the original remains: {err}",
                 to.display()
             )));
         }
+        sync_directory(old_base)?;
         for item in &planned {
-            if item.source != item.dest && !referenced_elsewhere(&root, &item.source, &to) {
+            if item.source != item.dest
+                && same_file_contents(&item.source, &item.dest).unwrap_or(false)
+                && !referenced_elsewhere(&root, &item.source, &to)
+            {
                 let _ = std::fs::remove_file(&item.source);
             }
         }
     }
+    Ok(())
+}
+
+fn publish_bundle(
+    parent: &Path,
+    planned: &[PlannedMember],
+    checkpoint: &mut impl FnMut(BundleStep) -> Result<(), FilesError>,
+) -> Result<(), FilesError> {
+    let Some(destination) = planned.first().and_then(|member| member.dest.parent()) else {
+        return Ok(());
+    };
+
+    // A previous attempt can leave a complete bundle if it stopped before publishing the TOML.
+    match std::fs::symlink_metadata(destination) {
+        Ok(meta) if meta.is_dir() => {
+            for member in planned {
+                let meta = std::fs::symlink_metadata(&member.dest)
+                    .map_err(|error| bundle_io(&member.dest, error))?;
+                if !meta.is_file() || !same_file_contents(&member.source, &member.dest)? {
+                    return Err(FilesError::Refused(format!(
+                        "existing bundle has different content at {}",
+                        member.dest.display()
+                    )));
+                }
+            }
+            return sync_directory(parent);
+        }
+        Ok(_) => {
+            return Err(FilesError::Refused(format!(
+                "{} is not a bundle directory",
+                destination.display()
+            )));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(bundle_io(destination, error)),
+    }
+
+    checkpoint(BundleStep::StageDirectory)?;
+    let stage = tempfile::Builder::new()
+        .prefix(".dendri-bundle-")
+        .tempdir_in(parent)
+        .map_err(|error| bundle_io(parent, error))?;
+    let payload = stage.path().join("payload");
+    std::fs::create_dir(&payload).map_err(|error| bundle_io(&payload, error))?;
+    for member in planned {
+        checkpoint(BundleStep::CopyMember)?;
+        let name = member.dest.file_name().ok_or_else(|| {
+            FilesError::Refused(format!("{} has no file name", member.dest.display()))
+        })?;
+        let staged = payload.join(name);
+        std::fs::copy(&member.source, &staged).map_err(|error| bundle_io(&member.source, error))?;
+        File::open(&staged)
+            .and_then(|file| file.sync_all())
+            .map_err(|error| bundle_io(&staged, error))?;
+    }
+    sync_directory(&payload)?;
+    checkpoint(BundleStep::PublishBundle)?;
+    std::fs::rename(&payload, destination).map_err(|error| bundle_io(destination, error))?;
+    sync_directory(parent)
+}
+
+fn same_file_contents(a: &Path, b: &Path) -> Result<bool, FilesError> {
+    use std::io::BufRead;
+    let a_file = File::open(a).map_err(|error| bundle_io(a, error))?;
+    let b_file = File::open(b).map_err(|error| bundle_io(b, error))?;
+    let mut a_reader = std::io::BufReader::new(a_file);
+    let mut b_reader = std::io::BufReader::new(b_file);
+    loop {
+        let a_bytes = a_reader.fill_buf().map_err(|error| bundle_io(a, error))?;
+        let b_bytes = b_reader.fill_buf().map_err(|error| bundle_io(b, error))?;
+        let count = a_bytes.len().min(b_bytes.len());
+        if count == 0 {
+            return Ok(a_bytes.is_empty() && b_bytes.is_empty());
+        }
+        if a_bytes.get(..count) != b_bytes.get(..count) {
+            return Ok(false);
+        }
+        a_reader.consume(count);
+        b_reader.consume(count);
+    }
+}
+
+fn bundle_io(path: &Path, error: std::io::Error) -> FilesError {
+    FilesError::Io(format!("bundle IO at {}: {error}", path.display()))
+}
+
+#[cfg(unix)]
+fn sync_directory(path: &Path) -> Result<(), FilesError> {
+    File::open(path)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|error| bundle_io(path, error))
+}
+
+#[cfg(not(unix))]
+fn sync_directory(_path: &Path) -> Result<(), FilesError> {
+    // The portable file APIs do not expose directory handles on these targets.
     Ok(())
 }
 
@@ -831,7 +954,7 @@ fn plan_member(
     member: MemberRef<'_>,
     used: &mut std::collections::BTreeSet<String>,
 ) -> Result<PlannedMember, FilesError> {
-    let source = resolve_stored(root, old_base, member.stored)?;
+    let source = confine(root, &resolve_stored(root, old_base, member.stored)?)?;
     if !source.is_file() {
         return Err(FilesError::Refused(format!(
             "bundle member `{}` is not a file inside the workspace",
@@ -854,12 +977,6 @@ fn plan_member(
     }
     let dest = bundle_dir.join(&file_name);
     lexical_confine(root, &dest)?;
-    if dest.exists() && dest != source {
-        return Err(FilesError::Refused(format!(
-            "{} already exists",
-            dest.display()
-        )));
-    }
     let new_base = bundle_dir.parent().unwrap_or(root);
     let relative = relative_to(new_base, &dest)?;
     Ok(PlannedMember {
@@ -1574,8 +1691,7 @@ mod tests {
     use std::fs;
 
     const CELL: &str = r#"[project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "Cell"
 
@@ -1672,8 +1788,7 @@ execution = "cooperative"
         let err = open_project(dir.path(), &dir.path().join("bad.toml")).expect_err("bad");
         assert!(matches!(err, FilesError::Project(_)));
         let duplicate = r#"[project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "Dup"
 
@@ -1702,8 +1817,7 @@ execution = "cooperative"
         fs::create_dir_all(root.join("b")).expect("b");
         fs::write(root.join("a/libs/util.dendrilib"), "lib").expect("lib");
         let source = r#"[project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "Bundle"
 
@@ -1789,6 +1903,104 @@ execution = "cooperative"
         assert_eq!(count, BACKUP_KEEP);
         assert!(!project.path().join("cell.toml.bak").exists());
         assert!(path.is_file());
+    }
+
+    #[test]
+    fn bundle_failure_checkpoints_keep_a_readable_version_and_allow_retry() {
+        for failure in [
+            BundleStep::StageDirectory,
+            BundleStep::CopyMember,
+            BundleStep::PublishBundle,
+            BundleStep::PublishProject,
+            BundleStep::RemoveSource,
+        ] {
+            let dir = root_dir();
+            let root = dir.path();
+            let from = write_cell(root, "cell.toml");
+            let to = root.join("relocated.toml");
+            let source = fs::read_to_string(&from).unwrap();
+            let members = r#"
+[[libraries]]
+name = "first"
+version = "1.0.0"
+path = "first.dendrilib"
+sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+[[packs]]
+id = "second"
+version = "1.0.0"
+path = "second.pack.toml"
+sha256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+"#;
+            let source = format!("{source}\n{members}");
+            fs::write(&from, &source).unwrap();
+            fs::write(root.join("first.dendrilib"), "library").unwrap();
+            fs::write(root.join("second.pack.toml"), "pack").unwrap();
+
+            let mut copies = 0;
+            let result = place_with(root, &from, &to, true, |step| {
+                if step == BundleStep::CopyMember {
+                    copies += 1;
+                }
+                if step == failure && (step != BundleStep::CopyMember || copies == 2) {
+                    return Err(FilesError::Io("injected bundle interruption".to_owned()));
+                }
+                Ok(())
+            });
+            assert!(result.is_err());
+            assert_eq!(fs::read_to_string(&from).unwrap(), source);
+            assert!(open_project(root, &from).is_ok());
+            let bundle = root.join("relocated.bundle");
+            if matches!(
+                failure,
+                BundleStep::PublishProject | BundleStep::RemoveSource
+            ) {
+                assert_eq!(
+                    fs::read_to_string(bundle.join("first.dendrilib")).unwrap(),
+                    "library"
+                );
+                assert_eq!(
+                    fs::read_to_string(bundle.join("second.pack.toml")).unwrap(),
+                    "pack"
+                );
+            } else {
+                assert!(!bundle.exists());
+            }
+            if failure == BundleStep::RemoveSource {
+                assert!(open_project(root, &to).is_ok());
+            } else {
+                assert!(!to.exists());
+                relocate(root, &from, &to).unwrap();
+                assert!(!from.exists());
+            }
+            let opened = open_project(root, &to).unwrap();
+            assert_eq!(
+                opened.project.libraries[0].path,
+                "relocated.bundle/first.dendrilib"
+            );
+            assert_eq!(
+                opened.project.packs[0].path,
+                "relocated.bundle/second.pack.toml"
+            );
+            assert!(fs::read_dir(root).unwrap().all(|entry| {
+                !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".dendri-bundle-")
+            }));
+        }
+    }
+
+    #[test]
+    fn bundle_stage_reports_missing_destination_volume_path_and_keeps_source() {
+        let dir = root_dir();
+        let root = dir.path();
+        let from = write_cell(root, "source.toml");
+        let target = root.join("unmounted").join("target.toml");
+        assert!(relocate(root, &from, &target).is_err());
+        assert!(open_project(root, &from).is_ok());
+        assert!(!target.exists());
     }
 
     #[test]

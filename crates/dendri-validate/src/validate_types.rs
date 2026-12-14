@@ -1533,7 +1533,18 @@ impl<'a> BoardTypeEnv<'a> {
             | BinaryOp::Ne => {
                 let lt = self.infer_expr(left, None, locals, owner, bag)?;
                 let rt = self.infer_expr(right, Some(&lt), locals, owner, bag)?;
-                if !self.types_compatible(&lt, &rt) {
+                if matches!(
+                    lt,
+                    TypeRef::Scalar {
+                        ty: ScalarType::Template
+                    }
+                ) || matches!(
+                    rt,
+                    TypeRef::Scalar {
+                        ty: ScalarType::Template
+                    }
+                ) || !self.types_compatible(&lt, &rt)
+                {
                     self.push_diag(
                         bag,
                         ErrorCode::ErrTypeMismatch,
@@ -1543,9 +1554,18 @@ impl<'a> BoardTypeEnv<'a> {
                 }
                 Some(bool_ty)
             }
-            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
+            BinaryOp::Add
+            | BinaryOp::Sub
+            | BinaryOp::Mul
+            | BinaryOp::Div
+            | BinaryOp::Mod
+            | BinaryOp::FloorDiv
+            | BinaryOp::FloorMod => {
                 let lt = self.infer_expr(left, expected, locals, owner, bag)?;
                 let rt = self.infer_expr(right, Some(&lt), locals, owner, bag)?;
+                if op == BinaryOp::Add && lt == TypeRef::scalar(ScalarType::Template) && lt == rt {
+                    return Some(lt);
+                }
                 // Strictly forbid mixing ANALOG/DUTY/CODE with plain integers (`01` §3.5)
                 let plain_ok = matches!(&lt, TypeRef::Scalar { ty } if ty.is_plain_numeric())
                     || matches!(
@@ -1557,7 +1577,9 @@ impl<'a> BoardTypeEnv<'a> {
                             BinaryOp::Add | BinaryOp::Sub
                         )
                     );
-                if !plain_ok || !self.types_compatible(&lt, &rt) {
+                let floor_float = matches!(op, BinaryOp::FloorDiv | BinaryOp::FloorMod)
+                    && matches!(&lt, TypeRef::Scalar { ty } if ty.is_float());
+                if !plain_ok || floor_float || !self.types_compatible(&lt, &rt) {
                     self.push_diag(
                         bag,
                         ErrorCode::ErrTypeMismatch,
@@ -1723,6 +1745,70 @@ impl<'a> BoardTypeEnv<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn check_template(
+        &self,
+        args: &[CallArg],
+        span: Span,
+        locals: &BTreeMap<String, SymbolEntry>,
+        owner: Option<&str>,
+        bag: &mut DiagnosticBag,
+    ) -> Option<TypeRef> {
+        if args.len() % 2 != 1 || args.iter().any(|arg| arg.name.is_some()) {
+            self.push_diag(bag, ErrorCode::ErrArityMismatch, span,
+                "TEMPLATE expects positional text and interpolation parts, starting and ending with text".to_owned());
+            return None;
+        }
+        let text = TypeRef::scalar(ScalarType::String { max_len: 255 });
+        for (index, arg) in args.iter().enumerate() {
+            let text_parts = if index % 2 == 0 {
+                std::slice::from_ref(arg)
+            } else {
+                let Some(parts @ [value, _expression, conversion, _format_spec]) =
+                    arg.value.template_interpolation_args()
+                else {
+                    self.push_diag(bag, ErrorCode::ErrTypeMismatch, arg.span,
+                        "template interpolation expects a value, expression text, conversion flag and format specification".to_owned());
+                    continue;
+                };
+                if !matches!(&conversion.value.kind,
+                    ExprKind::Literal(Literal::String(flag)) if matches!(flag.as_str(), "" | "s" | "r"))
+                {
+                    self.push_diag(
+                        bag,
+                        ErrorCode::ErrTypeMismatch,
+                        conversion.span,
+                        "template conversion must be an empty string, 's' or 'r'".to_owned(),
+                    );
+                }
+                if !value.value.is_template_none()
+                    && self.infer_expr(&value.value, None, locals, owner, bag)
+                        == Some(TypeRef::Void)
+                {
+                    self.push_diag(
+                        bag,
+                        ErrorCode::ErrTypeMismatch,
+                        value.span,
+                        "template interpolation requires a value".to_owned(),
+                    );
+                }
+                &parts[1..]
+            };
+            for part in text_parts {
+                if let Some(actual) = self.infer_expr(&part.value, Some(&text), locals, owner, bag)
+                    && !self.types_compatible(&text, &actual)
+                {
+                    self.push_diag(
+                        bag,
+                        ErrorCode::ErrTypeMismatch,
+                        part.span,
+                        format!("template text requires STRING, found `{actual}`"),
+                    );
+                }
+            }
+        }
+        Some(TypeRef::scalar(ScalarType::Template))
+    }
+
     fn check_call(
         &self,
         callee: &str,
@@ -1733,6 +1819,10 @@ impl<'a> BoardTypeEnv<'a> {
         owner: Option<&str>,
         bag: &mut DiagnosticBag,
     ) -> Option<TypeRef> {
+        if callee == "TEMPLATE" {
+            return self.check_template(args, span, locals, owner, bag);
+        }
+
         // Special display sink built-in (`DISPLAY_PRINT(component_id_str, text_str)`):
         // Enforces `ERR_STRING_CHARSET` ONLY on display components declaring a charset (`01` §7, `DEF-007`).
         if callee == "DISPLAY_PRINT" {
@@ -2203,6 +2293,8 @@ fn eval_const_int(expr: &Expr) -> Option<i128> {
                 BinaryOp::Mul => l.checked_mul(r),
                 BinaryOp::Div => l.checked_div(r),
                 BinaryOp::Mod => l.checked_rem(r),
+                BinaryOp::FloorDiv => dendri_ast::numeric::floor_div_rem(l, r).map(|(q, _)| q),
+                BinaryOp::FloorMod => dendri_ast::numeric::floor_div_rem(l, r).map(|(_, r)| r),
                 BinaryOp::Shl
                 | BinaryOp::Shr
                 | BinaryOp::Lt

@@ -139,33 +139,7 @@ pub enum PortDomain {
     Mechanical,
 }
 
-/// Component parameter kind.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ParamKind {
-    Enum,
-    Real,
-    Integer,
-    Boolean,
-    String,
-}
-
-/// Typed component parameter schema (`[params.<name>]`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ParamSpec {
-    #[serde(rename = "type")]
-    pub kind: ParamKind,
-    #[serde(default)]
-    pub unit: Option<String>,
-    #[serde(default)]
-    pub min: Option<f64>,
-    #[serde(default)]
-    pub max: Option<f64>,
-    #[serde(default)]
-    pub options: Option<Vec<String>>,
-    pub default: toml::Value,
-}
+pub use dendri_validate::{ParamKind, ParamSpec};
 
 /// Single internal primitive part inside a composite component sub-circuit (`03` §1.3).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

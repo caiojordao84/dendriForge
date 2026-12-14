@@ -13,7 +13,7 @@ pub mod vm;
 
 pub use fb::{FbOverlay, FbState};
 pub use io::{AnalogReading, BoardIoInterface, ElectricalDigitalLevel, MemoryBoardIo};
-pub use value::Value;
+pub use value::{TemplateInterpolation, Value};
 pub use vm::{BoardVm, DynamicMethodIrq, StepOutcome};
 
 use dendri_ast::{Codec, NodeId};

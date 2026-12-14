@@ -1,0 +1,70 @@
+# ESPHome node configuration referencing the C++ component in components/
+esphome:
+  name: irrigation-telemetry-node
+  friendly_name: Irrigation Telemetry Node
+  includes:
+    - components/env_sensor_lib.hpp
+    - components/esphome_adapter.hpp
+    - components/irrigation_component.hpp
+    - components/irrigation_component.cpp
+  platformio_options:
+    build_flags:
+      - -DUSE_ESPHOME
+
+esp32:
+  board: esp32dev
+  framework:
+    type: arduino
+
+logger:
+
+i2c:
+  sda: GPIO21
+  scl: GPIO22
+  scan: true
+
+sensor:
+  - platform: template
+    id: soil_moisture
+    name: "Soil Moisture"
+    unit_of_measurement: "%"
+    accuracy_decimals: 1
+  - platform: template
+    id: air_temperature
+    name: "Air Temperature"
+    unit_of_measurement: "°C"
+    accuracy_decimals: 1
+  - platform: template
+    id: air_humidity
+    name: "Air Humidity"
+    unit_of_measurement: "%"
+    accuracy_decimals: 1
+
+binary_sensor:
+  - platform: template
+    id: sensor_fault_alarm
+    name: "Sensor Fault Alarm"
+    device_class: problem
+  - platform: template
+    id: tank_low_alarm
+    name: "Tank Low Alarm"
+    device_class: problem
+  - platform: template
+    id: frost_lockout_alarm
+    name: "Frost Lockout Alarm"
+    device_class: cold
+  - platform: template
+    id: max_runtime_alarm
+    name: "Max Runtime Alarm"
+    device_class: safety
+
+switch:
+  - platform: gpio
+    id: irrigation_valve
+    name: "Irrigation Valve"
+    pin: GPIO25
+
+output:
+  - platform: gpio
+    id: alarm_status_led
+    pin: GPIO26

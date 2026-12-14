@@ -33,9 +33,10 @@ fn all_wave1_differential_scenarios_validate_against_live_asset_catalog() {
 
     for sc in build_cpp_scenarios().expect("build C++ scenarios") {
         let project = Project {
+            hmi: None,
+            source: None,
             meta: ProjectMeta {
-                schema_version: "2.0".to_owned(),
-                asl_version: "0.1.0".to_owned(),
+                asl_version: dendri_ast::ASL_VERSION.to_owned(),
                 requires: vec!["asl-core@1".to_owned()],
                 name: sc.name.to_owned(),
                 author: "DendriForge".to_owned(),
@@ -59,9 +60,10 @@ fn all_wave1_differential_scenarios_validate_against_live_asset_catalog() {
 
     for sc in build_st_rusty_scenarios().expect("build ST/Ladder/SFC scenarios") {
         let project = Project {
+            hmi: None,
+            source: None,
             meta: ProjectMeta {
-                schema_version: "2.0".to_owned(),
-                asl_version: "0.1.0".to_owned(),
+                asl_version: dendri_ast::ASL_VERSION.to_owned(),
                 requires: vec!["asl-core@1".to_owned()],
                 name: sc.name.to_owned(),
                 author: "DendriForge".to_owned(),
@@ -118,9 +120,10 @@ fn all_wave1_differential_scenarios_validate_against_live_asset_catalog() {
             span: Span::default(),
         };
         let project = Project {
+            hmi: None,
+            source: None,
             meta: ProjectMeta {
-                schema_version: "2.0".to_owned(),
-                asl_version: "0.1.0".to_owned(),
+                asl_version: dendri_ast::ASL_VERSION.to_owned(),
                 requires,
                 name: sc.name.to_owned(),
                 author: "DendriForge".to_owned(),
@@ -172,9 +175,10 @@ fn all_wave1_differential_scenarios_validate_against_live_asset_catalog() {
             span: Span::default(),
         };
         let project = Project {
+            hmi: None,
+            source: None,
             meta: ProjectMeta {
-                schema_version: "2.0".to_owned(),
-                asl_version: "0.1.0".to_owned(),
+                asl_version: dendri_ast::ASL_VERSION.to_owned(),
                 requires,
                 name: sc.name.to_owned(),
                 author: "DendriForge".to_owned(),
@@ -205,8 +209,8 @@ fn phase6b_pr_gate_host_gxx_and_rusty_llvm_match_dendri_vm_bit_for_bit() {
     );
     assert_eq!(
         report.outcomes.len(),
-        21,
-        "expected 6 C++ host + 7 RuSTy ST/Ladder/SFC + 4 MicroPython + 4 Rust host differential scenarios"
+        24,
+        "expected 8 C++ host + 7 RuSTy ST/Ladder/SFC + 5 MicroPython + 4 Rust host differential scenarios"
     );
 }
 

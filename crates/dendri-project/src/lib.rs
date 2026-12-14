@@ -9,6 +9,7 @@ mod wire;
 
 use dendri_ast::Project;
 use dendri_span::{Diagnostic, ErrorCode, FileId, SourceMap, Span};
+use std::fs::{OpenOptions, TryLockError};
 use std::io::Write;
 use std::path::Path;
 use thiserror::Error;
@@ -26,6 +27,8 @@ pub enum ProjectError {
     Diagnostic(Box<Diagnostic>),
     #[error("failed to serialize project TOML: {0}")]
     Serialize(#[from] toml::ser::Error),
+    #[error("project `{0}` changed on disk; reload it, choose Keep mine, or save to a new path")]
+    RevisionConflict(String),
 }
 
 impl ProjectError {
@@ -34,7 +37,7 @@ impl ProjectError {
     pub fn as_diagnostic(&self) -> Option<&Diagnostic> {
         match self {
             Self::Diagnostic(d) => Some(d),
-            Self::Io { .. } | Self::Serialize(_) => None,
+            Self::Io { .. } | Self::Serialize(_) | Self::RevisionConflict(_) => None,
         }
     }
 }
@@ -64,13 +67,18 @@ pub fn load_project_path(
     path: &Path,
     sources: &mut SourceMap,
 ) -> Result<(FileId, Project), ProjectError> {
-    let text = std::fs::read_to_string(path).map_err(|source| ProjectError::Io {
-        path: path.display().to_string(),
-        source,
-    })?;
+    open_project_revision(path, sources).map(|(id, project, _)| (id, project))
+}
+
+/// Parses and returns the precise revision read from disk for later compare-before-replace saving.
+pub fn open_project_revision(
+    path: &Path,
+    sources: &mut SourceMap,
+) -> Result<(FileId, Project, ProjectRevision), ProjectError> {
+    let text = std::fs::read_to_string(path).map_err(|source| project_io(path, source))?;
     let fid = sources.add_file(path.display().to_string(), text.clone());
     let project = load_project_str(&text, Some(fid))?;
-    Ok((fid, project))
+    Ok((fid, project, ProjectRevision(text.into_bytes())))
 }
 
 /// Serializes a typed [`Project`] into canonical pretty-printed TOML.
@@ -84,36 +92,102 @@ pub fn to_toml_string(project: &Project) -> Result<String, ProjectError> {
 /// (`05-ide-and-roadmap.md` §1).
 pub fn save_project_atomic(path: &Path, project: &Project) -> Result<(), ProjectError> {
     let content = to_toml_string(project)?;
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("project.toml");
-    let pid = std::process::id();
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}"));
+    staged_write(path, content.as_bytes())?
+        .persist(path)
+        .map(|_| ())
+        .map_err(|error| project_io(path, error.error))
+}
 
-    let write_res = (|| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&tmp_path)?;
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
-        Ok(())
-    })();
+/// Exact bytes of a revision, including formatting and comments outside the ASL model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectRevision(Vec<u8>);
 
-    if let Err(source) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(ProjectError::Io {
-            path: tmp_path.display().to_string(),
-            source,
-        });
+/// Reads the current revision, distinguishing an absent file from other I/O failures.
+pub fn read_project_revision(path: &Path) -> Result<Option<ProjectRevision>, ProjectError> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(ProjectRevision(bytes))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(project_io(path, error)),
     }
+}
 
-    std::fs::rename(&tmp_path, path).map_err(|source| {
-        let _ = std::fs::remove_file(&tmp_path);
-        ProjectError::Io {
-            path: path.display().to_string(),
-            source,
+/// Replaces a project only when it still matches the expected revision. An absent destination is
+/// created without clobbering. Before replacing, the callback must successfully archive the old bytes.
+pub fn save_project_checked(
+    path: &Path,
+    project: &Project,
+    expected: Option<&ProjectRevision>,
+    archive: impl FnOnce(&[u8]) -> Result<(), ProjectError>,
+) -> Result<ProjectRevision, ProjectError> {
+    let content = to_toml_string(project)?.into_bytes();
+    let pending = staged_write(path, &content)?;
+    let conflict = || ProjectError::RevisionConflict(path.display().to_string());
+    if let Some(expected) = expected {
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    conflict()
+                } else {
+                    project_io(path, error)
+                }
+            })?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Err(conflict()),
+            Err(TryLockError::Error(error)) => return Err(project_io(path, error)),
         }
-    })
+        if read_project_revision(path)?.as_ref() != Some(expected) {
+            return Err(conflict());
+        }
+        let permissions = lock
+            .metadata()
+            .map_err(|error| project_io(path, error))?
+            .permissions();
+        pending
+            .as_file()
+            .set_permissions(permissions)
+            .map_err(|error| project_io(path, error))?;
+        archive(&expected.0)?;
+        if read_project_revision(path)?.as_ref() != Some(expected) {
+            return Err(conflict());
+        }
+        pending
+            .persist(path)
+            .map_err(|error| project_io(path, error.error))?;
+    } else {
+        pending.persist_noclobber(path).map_err(|error| {
+            if error.error.kind() == std::io::ErrorKind::AlreadyExists {
+                conflict()
+            } else {
+                project_io(path, error.error)
+            }
+        })?;
+    }
+    Ok(ProjectRevision(content))
+}
+
+fn staged_write(path: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile, ProjectError> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut pending =
+        tempfile::NamedTempFile::new_in(parent).map_err(|error| project_io(path, error))?;
+    pending
+        .write_all(bytes)
+        .and_then(|()| pending.as_file().sync_all())
+        .map_err(|error| project_io(path, error))?;
+    Ok(pending)
+}
+
+fn project_io(path: &Path, source: std::io::Error) -> ProjectError {
+    ProjectError::Io {
+        path: path.display().to_string(),
+        source,
+    }
 }
 
 #[cfg(test)]
@@ -125,10 +199,48 @@ mod tests {
     };
     use tempfile::TempDir;
 
+    #[test]
+    fn hmi_layout_round_trips_and_validates_version_and_widget_ids() {
+        let project_without_hmi = load_project_str(FULL_MULTI_BOARD_TOML, None).unwrap();
+        assert!(project_without_hmi.hmi.is_none());
+        assert!(
+            !to_toml_string(&project_without_hmi)
+                .unwrap()
+                .contains("[hmi]")
+        );
+
+        let widget = r#"
+[[hmi.widgets]]
+id = "start"
+title = "Start"
+binding = { source = "board_pin", board_id = "plc_main", pin = "Ia.0", tag_label = "START_BTN", read_voltage = false }
+kind = { kind = "operator_button", momentary = true, active_low = false, pressed = true }
+"#;
+        let input = format!("{FULL_MULTI_BOARD_TOML}\n[hmi]\ntitle = \"Station\"\n{widget}");
+        let project = load_project_str(&input, None).unwrap();
+        let output = to_toml_string(&project).unwrap();
+        assert!(output.contains("[hmi]\nversion = 1"));
+        assert!(!output.contains("pressed = true"));
+        let reopened = load_project_str(&output, None).unwrap();
+        assert_eq!(project.hmi, reopened.hmi);
+
+        let future = input.replace("[hmi]", "[hmi]\nversion = 2");
+        let error = load_project_str(&future, None).unwrap_err();
+        assert_eq!(
+            error.as_diagnostic().unwrap().code,
+            ErrorCode::ErrUnsupportedVersion
+        );
+        let duplicate = format!("{input}{widget}");
+        let error = load_project_str(&duplicate, None).unwrap_err();
+        assert_eq!(
+            error.as_diagnostic().unwrap().code,
+            ErrorCode::ErrDuplicateId
+        );
+    }
+
     const FULL_MULTI_BOARD_TOML: &str = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "Uno-PLC-Conveyor-Cell"
 author = "Engineering Team"
@@ -312,7 +424,7 @@ waypoints = [[10.0, 20.0]]
     #[test]
     fn loads_and_losslessly_round_trips_full_multi_board_project() {
         let proj = load_project_str(FULL_MULTI_BOARD_TOML, None).unwrap();
-        assert_eq!(proj.meta.schema_version, "2.0");
+        assert_eq!(proj.meta.asl_version, dendri_ast::ASL_VERSION);
         assert_eq!(proj.libraries.len(), 1);
         assert_eq!(proj.packs.len(), 1);
         assert_eq!(proj.comments.len(), 1);
@@ -374,8 +486,7 @@ waypoints = [[10.0, 20.0]]
         let mut sm = SourceMap::new();
         let bad = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "Bad"
 rogue_unknown_key = true
@@ -400,11 +511,81 @@ rogue_unknown_key = true
     }
 
     #[test]
+    fn checked_save_archives_exact_previous_bytes_and_refuses_a_second_writer() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("cell.toml");
+        let archive = dir.path().join("archived.toml");
+        std::fs::write(&path, FULL_MULTI_BOARD_TOML).unwrap();
+        let (_, mut first, first_revision) =
+            open_project_revision(&path, &mut SourceMap::new()).unwrap();
+        let (_, mut second, second_revision) =
+            open_project_revision(&path, &mut SourceMap::new()).unwrap();
+        first.meta.name = "First session".to_owned();
+        second.meta.name = "Second session".to_owned();
+
+        let saved = save_project_checked(&path, &first, Some(&first_revision), |bytes| {
+            std::fs::write(&archive, bytes).map_err(|error| project_io(&archive, error))
+        })
+        .unwrap();
+        assert_eq!(
+            std::fs::read(&archive).unwrap(),
+            FULL_MULTI_BOARD_TOML.as_bytes()
+        );
+        assert!(matches!(
+            save_project_checked(&path, &second, Some(&second_revision), |_| panic!(
+                "conflict must precede backup"
+            )),
+            Err(ProjectError::RevisionConflict(_))
+        ));
+        assert_eq!(read_project_revision(&path).unwrap(), Some(saved));
+        assert_eq!(second.meta.name, "Second session");
+        assert_eq!(
+            load_project_path(&path, &mut SourceMap::new())
+                .unwrap()
+                .1
+                .meta
+                .name,
+            "First session"
+        );
+    }
+
+    #[test]
+    fn checked_save_preserves_the_destination_on_backup_failure_or_late_edit() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("cell.toml");
+        std::fs::write(&path, FULL_MULTI_BOARD_TOML).unwrap();
+        let (_, project, revision) = open_project_revision(&path, &mut SourceMap::new()).unwrap();
+        let failed = save_project_checked(&path, &project, Some(&revision), |_| {
+            Err(project_io(&path, std::io::Error::other("backup failed")))
+        });
+        assert!(matches!(failed, Err(ProjectError::Io { .. })));
+        assert_eq!(
+            read_project_revision(&path).unwrap().as_ref(),
+            Some(&revision)
+        );
+
+        let external =
+            FULL_MULTI_BOARD_TOML.replace("Uno-PLC-Conveyor-Cell", "UNO-PLC-Conveyor-Cell");
+        assert_eq!(external.len(), FULL_MULTI_BOARD_TOML.len());
+        let raced = save_project_checked(&path, &project, Some(&revision), |_| {
+            let incoming = dir.path().join("incoming.toml");
+            std::fs::write(&incoming, &external)
+                .and_then(|()| std::fs::rename(&incoming, &path))
+                .map_err(|error| project_io(&path, error))
+        });
+        assert!(matches!(raced, Err(ProjectError::RevisionConflict(_))));
+        assert!(matches!(
+            save_project_checked(&path, &project, None, |_| panic!("new file has no backup")),
+            Err(ProjectError::RevisionConflict(_))
+        ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), external);
+    }
+
+    #[test]
     fn asl_oop_v1_toml_roundtrip() {
         let oop_toml = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1", "asl-oop@1"]
 name = "OopRoundtrip"
 

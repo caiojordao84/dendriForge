@@ -1525,7 +1525,12 @@ impl<'a> LadderParser<'a> {
                 pack_hint,
             }
         } else if self.scanner.eat_keyword("CALL").is_some() {
-            let (callee, _) = self.scanner.expect_ident("callee")?;
+            let (mut callee, _) = self.scanner.expect_ident("callee")?;
+            while self.scanner.eat_punct(".") {
+                let (name, _) = self.scanner.expect_ident("callee member")?;
+                callee.push('.');
+                callee.push_str(&name);
+            }
             let _ = self.scanner.expect_punct("(")?;
             let raw_args = self.parse_mixed_arg_list()?;
             let _ = self.scanner.expect_punct(";")?;

@@ -29,7 +29,7 @@
   - **Based integer:** `2#[01_]+`, `8#[0-7_]+`, `16#[0-9A-Fa-f_]+` (e.g., `2#1010`, `16#FF`, `16#0001`)
   - **Typed literal prefix (optional):** `<ScalarType>#<literal>` (e.g., `INT#-10`, `WORD#16#FF00`, `REAL#3.14`)
   - **Floating-point:** `[0-9][0-9_]*\.[0-9][0-9_]*([eE][+-]?[0-9][0-9_]*)?`
-  - **Duration (`TIME`):** `(T|t|TIME|time)#(-)?([0-9]+(d|h|m|s|ms|us))+` normalized to signed microseconds (`i64`, e.g., `T#500us`, `T#200ms`, `T#1s500ms`, `T#2m`)
+  - **Duration (`TIME`).** The case-insensitive prefixes `T#` and `TIME#` use the shared [ASL duration grammar](../architecture/01-asl-ir-and-project-schema.md#42-formal-canonical-expression-grammar-pratt-parser--canonical-printer). Values such as `T#-1.5ms` and `T#1s500ms` normalize to signed microseconds.
   - **String:** Single-quoted `'...'` with IEC `$` escapes (`$$`, `$'`, `$L`/`$N` -> `\n`, `$R` -> `\r`, `$T` -> `\t`, `$P` -> `\x0C`, `$XX` hex byte). Double-quoted `WSTRING` literals are not in `asl-core@1` (see §1.3).
 
 ### 1.2 EBNF Grammar (`asl-core@1`)
@@ -168,7 +168,7 @@ Per the "Reject, Don't Guess" rule (`04` §2), every unsupported construct MUST 
 | Direct `%IX`/`%QX`/`%IW` address not present in board profile | Hard error | `ERR_UNKNOWN_PORT` |
 | Direction mismatch (e.g., `AT %QX0.0` bound to `digital_in`-only port) | Hard error | `ERR_PIN_CAPABILITY_MISMATCH` |
 | Two `AT` declarations binding the same physical port | Hard error | `ERR_HARDWARE_PIN_CONFLICT` |
-| IEC Ed. 3 `METHOD`, `INTERFACE`, `EXTENDS`, `IMPLEMENTS` (deferred to `DEF-004` `asl-oop`) | Preserved verbatim as `Decl::Foreign(F0)` (same-language round-trip lossless) | `ERR_FOREIGN_EXPORT_BLOCKED` on cross-language export without `--allow-foreign` |
+| IEC Ed. 3 `METHOD`, `INTERFACE`, `EXTENDS`, `IMPLEMENTS` | Supported forms use `asl-oop@1` | Validation and projection follow the declared interfaces and capabilities |
 | `POINTER TO`, `REF_TO`, `ADR()`, `^` dereference, vendor pragma `{attribute ...}` | Preserved verbatim as `Decl`/`Stmt`/`Expr::Foreign(F0)` | `ERR_FOREIGN_UNTYPED` if `Expr::Foreign` lacks expected type and no `F1` pack applies |
 | Cyclic `USING` / module import graph | Hard error | `ERR_IMPORT_CYCLE` |
 | Project `requires` lists unknown capability | Hard error | `ERR_UNSUPPORTED_CAPABILITY` |
@@ -177,9 +177,9 @@ Per the "Reject, Don't Guess" rule (`04` §2), every unsupported construct MUST 
 
 ## 2. Per-Board Type Mapping
 
-IEC 61131-3 scalar widths are fixed by the standard and map 1:1 to ASL v2 types independent of `[cpu] int_bits`. `[cpu] int_bits` (`16` on `arduino-uno-r3`, `32` on `plc-1200-open-1214`) affects only cross-language projection to C++ `int` and default integer literal inference when context is unconstrained (defaulting to `DINT` in ST per IEC 61131-3).
+IEC 61131-3 scalar widths are fixed by the standard and map 1:1 to ASL types independent of `[cpu] int_bits`. `[cpu] int_bits` (`16` on `arduino-uno-r3`, `32` on `plc-1200-open-1214`) affects only cross-language projection to C++ `int` and default integer literal inference when context is unconstrained (defaulting to `DINT` in ST per IEC 61131-3).
 
-| IEC 61131-3 ST Type | ASL v2 Type | Width | Semantics & Constraints |
+| IEC 61131-3 ST Type | ASL Type | Width | Semantics & Constraints |
 |---|---|---:|---|
 | `BOOL` | `BOOL` | 1 bit | `TRUE` / `FALSE` |
 | `SINT` / `INT` / `DINT` / `LINT` | `SINT` / `INT` / `DINT` / `LINT` | 8 / 16 / 32 / 64 | Signed two's-complement; wrapping or checked trap per VM config |
@@ -307,7 +307,7 @@ All degradations apply **strictly to the emitted projection** and MUST NEVER mut
   - MCU platform modules (`std.arduino.*`) are NEVER implicitly in scope; referencing `DIGITAL_READ` or `MILLIS` in a pure-PLC ST project raises `ERR_UNRESOLVED_IMPORT` / `ERR_UNRESOLVED_FUNCTION`.
 - **Hash-Locked Packs (`DEF-008`) & Three-Level `Foreign`:**
   - `assets/packs/plc-modbus-tcp.pack.toml` supplies `F1 Declared` signatures for `MB_CLIENT` and `MB_SERVER` (covering Modbus TCP FC1–FC6, FC15, FC16 on `plc-1200-open-1214` `ETH0`).
-  - Unrecognized vendor FBs or Ed. 3 OOP constructs preserve as `Decl`/`Stmt`/`Expr::Foreign(F0)`.
+  - Unsupported vendor extensions preserve as `Decl`/`Stmt`/`Expr::Foreign(F0)` where the frontend can retain them.
   - Cross-language export of any file containing `Foreign` nodes is blocked with `ERR_FOREIGN_EXPORT_BLOCKED` unless `--allow-foreign` (`BoardContext.allow_foreign_export = true`) is set, in which case the emitter outputs a clearly demarcated `(* NOT TRANSLATED [<lang>/<fidelity>]: <text> *)` block. Same-language ST round-trips are never blocked.
 
 ---

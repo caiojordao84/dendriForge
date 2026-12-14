@@ -1,0 +1,14 @@
+Check same-language ASL round-trip and comment conservation for a source file
+
+Usage: dendri roundtrip [OPTIONS] --lang <LANG> <FILE>
+
+Arguments:
+  <FILE>  Path to the input source file
+
+Options:
+      --lang <LANG>              Source language [possible values: cpp, st, ladder, sfc, micropython, rust]
+      --root <ROOT>              Override workspace root directory (otherwise DENDRIFORGE_ROOT or CWD ancestry)
+      --assets-dir <ASSETS_DIR>  Override assets directory (otherwise DENDRIFORGE_ASSETS, <exe_dir>/assets, or <root>/assets)
+      --board <BOARD>            Board profile used for both parsing and emission. Defaults to the source language profile [possible values: arduino-uno-r3, plc-1200-open-1214, esp32-devkitc-v4, raspberry-pi-pico]
+      --st-dialect <ST_DIALECT>  IEC 61131-3 ST comment dialect (`DEF-006`) [default: iec-ed3] [possible values: iec-ed3, rusty, strict-ed2, classic-plc]
+  -h, --help                     Print help

@@ -1377,7 +1377,7 @@ void loop() {
                         id: NodeId::new("n_t0"),
                         name: "T0".to_owned(),
                         from_steps: vec!["S0".to_owned()],
-                        to_steps: vec!["S1".to_owned()],
+                        to_steps: vec!["S0".to_owned()],
                         priority: 0,
                         receptivity: Expr::new(
                             ExprKind::Ident("startBtn".to_owned()),
@@ -1398,7 +1398,9 @@ void loop() {
     assert!(emitted.contains("bool _rail = true;"));
     assert!(emitted.contains("_rail = _rail && startBtn;"));
     assert!(emitted.contains("motorOut = _rail;"));
-    assert!(emitted.contains("if (S0.X)"));
+    assert!(emitted.contains("static bool sfc_step_S0_x = false;"));
+    assert!(emitted.contains("if (sfc_tr_0_fired)"));
+    assert!(emitted.contains("if (sfc_n_curr_motorOut)"));
 }
 
 #[test]
@@ -1447,9 +1449,10 @@ void loop() {
     let catalog = MemoryProfileCatalog::builtin_reference();
 
     let project = Project {
+        hmi: None,
+        source: None,
         meta: ProjectMeta {
-            schema_version: "2.0".to_owned(),
-            asl_version: "2.0".to_owned(),
+            asl_version: dendri_ast::ASL_VERSION.to_owned(),
             requires: vec!["asl-core@1".to_owned()],
             name: "uno_demo".to_owned(),
             author: String::new(),
@@ -1924,9 +1927,10 @@ void loop() {
 
     let catalog = MemoryProfileCatalog::builtin_reference();
     let project = Project {
+        hmi: None,
+        source: None,
         meta: ProjectMeta {
-            schema_version: "2.0".to_owned(),
-            asl_version: "2.0".to_owned(),
+            asl_version: dendri_ast::ASL_VERSION.to_owned(),
             requires: vec!["asl-core@1".to_owned()],
             name: "do_while_demo".to_owned(),
             author: String::new(),
@@ -2426,9 +2430,10 @@ void loop() {
 
     // 3. Validate both boards together through dendri-validate against builtin_reference()
     let proj = Project {
+        hmi: None,
+        source: None,
         meta: ProjectMeta {
-            schema_version: "2.0".to_owned(),
-            asl_version: "2.0".to_owned(),
+            asl_version: dendri_ast::ASL_VERSION.to_owned(),
             requires: vec!["asl-core@1".to_owned()],
             name: "wave2_cpp_boards".to_owned(),
             author: String::new(),
@@ -2545,9 +2550,10 @@ void loop() {
     // Must pass strict `dendri-validate` with `asl-oop@1`
     let catalog = MemoryProfileCatalog::builtin_reference();
     let proj = Project {
+        hmi: None,
+        source: None,
         meta: ProjectMeta {
-            schema_version: "2.0".to_owned(),
-            asl_version: "0.1.0".to_owned(),
+            asl_version: dendri_ast::ASL_VERSION.to_owned(),
             requires: vec!["asl-core@1".to_owned(), "asl-oop@1".to_owned()],
             name: "CppOopTest".to_owned(),
             author: "Test".to_owned(),
@@ -2671,9 +2677,10 @@ void loop() {
 
     // Must validate cleanly with dendri-validate
     let proj = Project {
+        hmi: None,
+        source: None,
         meta: ProjectMeta {
-            schema_version: "2.0".to_owned(),
-            asl_version: "0.1.0".to_owned(),
+            asl_version: dendri_ast::ASL_VERSION.to_owned(),
             requires: vec!["asl-core@1".to_owned(), "asl-oop@1".to_owned()],
             name: "CppPhase3Hal".to_owned(),
             author: "Test".to_owned(),
@@ -2819,9 +2826,10 @@ void loop() {
         collect_foreign_sites(&parsed.value.program)
     );
     let proj = Project {
+        hmi: None,
+        source: None,
         meta: ProjectMeta {
-            schema_version: "2.0".to_owned(),
-            asl_version: "0.1.0".to_owned(),
+            asl_version: dendri_ast::ASL_VERSION.to_owned(),
             requires: vec!["asl-core@1".to_owned(), "asl-oop@1".to_owned()],
             name: "CppPhase4Strings".to_owned(),
             author: "Test".to_owned(),
@@ -2971,9 +2979,10 @@ void loop() {
 
     let catalog = MemoryProfileCatalog::builtin_reference();
     let proj = Project {
+        hmi: None,
+        source: None,
         meta: ProjectMeta {
-            schema_version: "2.0".to_owned(),
-            asl_version: "0.1.0".to_owned(),
+            asl_version: dendri_ast::ASL_VERSION.to_owned(),
             requires: vec!["asl-core@1".to_owned(), "asl-oop@1".to_owned()],
             name: "CppPhase5MultiFile".to_owned(),
             author: "Test".to_owned(),

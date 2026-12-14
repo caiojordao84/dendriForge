@@ -12,6 +12,10 @@ description = "Decoupled multi-domain physical component models (pneumatics, the
 workspace = true
 
 [dependencies]
+dendri-ast.workspace = true
+dendri-sim-kernel.workspace = true
+dendri-vm.workspace = true
+dendri-validate.workspace = true
 dendri-bus = { workspace = true }
 dendri-circuit = { workspace = true }
 libm = { workspace = true }
@@ -19,7 +23,5 @@ serde = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-dendri-ast = { workspace = true }
+dendri-assets = { workspace = true }
 dendri-project = { workspace = true }
-dendri-sim-kernel = { workspace = true }
-dendri-vm = { workspace = true }

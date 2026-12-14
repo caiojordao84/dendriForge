@@ -3,7 +3,7 @@
 //! Shockley Diodes / LEDs / Zeners, island partitioning, floating warnings, fault detection,
 //! and end-to-end T-NUM-5 through the real MNA solver -> round-half-even -> PLC 27648-count codec (`5529`).
 
-use dendri_ast::{ChannelRange, Codec, CodecKind, PullMode, SignalKind};
+use dendri_ast::{AnalogStatus, ChannelRange, Codec, CodecKind, PullMode, SignalKind};
 use dendri_circuit::{
     BoardCircuitSpec, BoardPinSpec, Circuit, CircuitConfig, ComponentSpec, CurrentSourceDcParams,
     DiodeParams, FaultKind, PotentiometerParams, RelayParams, ResistorParams, SpiceCircuitBackend,
@@ -12,6 +12,65 @@ use dendri_circuit::{
 };
 use dendri_sim_kernel::ElectricalBackend;
 use dendri_vm::ElectricalDigitalLevel;
+
+#[test]
+fn contradictory_sources_invalidate_only_dependent_inputs() {
+    let mut backend = SpiceCircuitBackend::new(Circuit::default());
+    let board = |id: &str, pins: &[&str]| BoardCircuitSpec {
+        board_id: id.to_owned(),
+        profile: arduino_uno_r3_electrical(),
+        pins: pins
+            .iter()
+            .map(|&pin| BoardPinSpec {
+                pin: pin.to_owned(),
+                is_output: false,
+                is_analog: pin.starts_with('A'),
+                is_pwm: false,
+                pull: PullMode::None,
+                analog_range: Some(ChannelRange {
+                    signal: SignalKind::Voltage,
+                    low: 0.0,
+                    high: 5.0,
+                    live_zero: false,
+                    hardware_normalizes_live_zero: false,
+                }),
+            })
+            .collect(),
+    };
+    backend.attach_board(board("uno", &["D2", "A0"])).unwrap();
+    backend.attach_board(board("independent", &["A0"])).unwrap();
+    let circuit = backend.circuit_mut();
+    for (name, value) in [("conflict_1", 1.0), ("conflict_2", 2.0), ("healthy", 3.0)] {
+        circuit
+            .add_component(
+                name,
+                ComponentSpec::VoltageSourceDc(VoltageSourceDcParams::ideal(value)),
+            )
+            .unwrap();
+    }
+    circuit.connect("conflict_1", "NEG", "uno", "GND");
+    circuit.connect("conflict_2", "NEG", "uno", "GND");
+    circuit.connect("healthy", "NEG", "independent", "GND");
+    circuit.connect("conflict_1", "POS", "conflict_2", "POS");
+    circuit.connect("conflict_1", "POS", "uno", "D2");
+    circuit.connect("conflict_1", "POS", "uno", "A0");
+    circuit.connect("healthy", "POS", "independent", "A0");
+    backend.solve_at(0);
+
+    assert_eq!(backend.electrical_failures().len(), 1);
+    assert!(backend.circuit().terminal_voltage("uno", "D2").is_nan());
+    assert_eq!(
+        backend.read_board_digital_in("uno", "D2"),
+        ElectricalDigitalLevel::Indeterminate
+    );
+    assert_eq!(
+        backend.read_board_analog_in("uno", "A0").status,
+        AnalogStatus::Fault
+    );
+    let healthy = backend.read_board_analog_in("independent", "A0");
+    assert_eq!(healthy.status, AnalogStatus::Ok);
+    assert_eq!(healthy.analog, 600_000_000);
+}
 
 #[test]
 fn tier1_voltage_divider_potentiometer_switches_and_breadboard_exact() {

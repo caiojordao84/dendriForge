@@ -4,16 +4,16 @@ use crate::ProjectError;
 use crate::wire::{
     OutBoard, OutBoardProgram, OutComponentInstance, OutDataDecl, OutElifArm, OutLadderCell,
     OutLadderNetwork, OutLadderRung, OutModuleDecl, OutPou, OutProject, OutSfcAction, OutSfcChart,
-    OutSfcStep, OutSfcTransition, OutStmt, OutSwitchCase, OutWire, RawBoard, RawBoardProgram,
-    RawCallArg, RawCasePattern, RawDataDecl, RawLadderCell, RawLadderNetwork, RawLadderRung,
-    RawModuleDecl, RawNamedExpr, RawPou, RawPouBodyKind, RawProject, RawSfcAction, RawSfcChart,
-    RawSfcStep, RawSfcTransition, RawStmt,
+    OutSfcStep, OutSfcTransition, OutSource, OutStmt, OutSwitchCase, OutWire, RawBoard,
+    RawBoardProgram, RawCallArg, RawCasePattern, RawDataDecl, RawLadderCell, RawLadderNetwork,
+    RawLadderRung, RawModuleDecl, RawNamedExpr, RawPou, RawPouBodyKind, RawProject, RawSfcAction,
+    RawSfcChart, RawSfcStep, RawSfcTransition, RawSource, RawStmt,
 };
 use dendri_ast::{
-    Board, BoardProgram, CallArg, CasePattern, ComponentInstance, DataDecl, ElifArm, Expr, LValue,
-    LadderBoxKind, LadderCell, LadderCellKind, LadderNetwork, LadderRung, ModuleDecl, Pou, PouBody,
-    Project, SfcAction, SfcChart, SfcStep, SfcTransition, Stmt, StmtKind, SwitchCase, TypeDecl,
-    Wire,
+    Assumption, Board, BoardProgram, CallArg, CasePattern, Comment, ComponentInstance, DataDecl,
+    ElifArm, Expr, LValue, LadderBoxKind, LadderCell, LadderCellKind, LadderNetwork, LadderRung,
+    ModuleDecl, Pou, PouBody, Project, ProjectMeta, SfcAction, SfcChart, SfcStep, SfcTransition,
+    SourceProgram, Stmt, StmtKind, SwitchCase, TypeDecl, Wire,
 };
 use dendri_expr::{parse_expr, parse_lvalue, print_expr, print_lvalue};
 use dendri_span::{Diagnostic, ErrorCode, FileId, Span};
@@ -103,30 +103,15 @@ pub(crate) fn raw_to_project(
     raw: RawProject,
     file_id: Option<FileId>,
 ) -> Result<Project, ProjectError> {
-    let meta_span = to_span(raw.project.span());
-    let meta = raw.project.into_inner();
-    if meta.schema_version != "2.0" {
-        return Err(diag_err(
-            ErrorCode::ErrUnsupportedVersion,
-            format!(
-                "unsupported project schema_version `{}` (expected \"2.0\")",
-                meta.schema_version
-            ),
-            file_id,
-            meta_span,
-        ));
+    let version_span = to_span(raw.project.asl_version.span());
+    let meta = ProjectMeta::from(raw.project);
+    if let Some(mut diagnostic) = meta.incompatible_version() {
+        diagnostic.file_id = file_id;
+        diagnostic.span = Some(version_span);
+        return Err(ProjectError::Diagnostic(Box::new(diagnostic)));
     }
 
-    let comments = raw
-        .comments
-        .into_iter()
-        .map(|sc| {
-            let span = to_span(sc.span());
-            let mut c = sc.into_inner();
-            c.span = span;
-            c
-        })
-        .collect();
+    let comments = comments_with_spans(raw.comments);
 
     let mut boards = Vec::with_capacity(raw.boards.len());
     for sb in raw.boards {
@@ -168,11 +153,28 @@ pub(crate) fn raw_to_project(
         })
         .collect();
 
+    let hmi = raw
+        .hmi
+        .map(|table| {
+            let span = to_span(table.span());
+            let dashboard = table.into_inner();
+            dashboard
+                .validate()
+                .map_err(|error| diag_err(error.code, error.message, file_id, span))?;
+            Ok::<_, ProjectError>(Box::new(dashboard))
+        })
+        .transpose()?;
+
     Ok(Project {
         meta,
         libraries: raw.libraries,
         packs: raw.packs,
         comments,
+        source: raw
+            .source
+            .map(|source| raw_to_source(source, file_id).map(Box::new))
+            .transpose()?,
+        hmi,
         boards,
         components,
         wires,
@@ -180,28 +182,6 @@ pub(crate) fn raw_to_project(
 }
 
 fn raw_to_board(raw: RawBoard, span: Span, file_id: Option<FileId>) -> Result<Board, ProjectError> {
-    let program = raw_to_program(raw.program, file_id)?;
-    let comments = raw
-        .comments
-        .into_iter()
-        .map(|sc| {
-            let sp = to_span(sc.span());
-            let mut c = sc.into_inner();
-            c.span = sp;
-            c
-        })
-        .collect();
-    let assumptions = raw
-        .assumptions
-        .into_iter()
-        .map(|sa| {
-            let sp = to_span(sa.span());
-            let mut a = sa.into_inner();
-            a.span = sp;
-            a
-        })
-        .collect();
-
     Ok(Board {
         id: raw.id,
         profile: raw.profile,
@@ -209,12 +189,46 @@ fn raw_to_board(raw: RawBoard, span: Span, file_id: Option<FileId>) -> Result<Bo
         execution: raw.execution,
         scan_period_us: raw.scan_period_us,
         layout: raw.layout,
-        program,
-        comments,
-        assumptions,
+        program: raw_to_program(raw.program, file_id)?,
+        comments: comments_with_spans(raw.comments),
+        assumptions: assumptions_with_spans(raw.assumptions),
         presentation: raw.presentation,
         span,
     })
+}
+
+fn raw_to_source(raw: RawSource, file_id: Option<FileId>) -> Result<SourceProgram, ProjectError> {
+    Ok(SourceProgram {
+        authoring_language: raw.authoring_language,
+        program: raw_to_program(raw.program, file_id)?,
+        comments: comments_with_spans(raw.comments),
+        assumptions: assumptions_with_spans(raw.assumptions),
+        presentation: raw.presentation,
+    })
+}
+
+fn comments_with_spans(comments: Vec<Spanned<Comment>>) -> Vec<Comment> {
+    comments
+        .into_iter()
+        .map(|sc| {
+            let sp = to_span(sc.span());
+            let mut c = sc.into_inner();
+            c.span = sp;
+            c
+        })
+        .collect()
+}
+
+fn assumptions_with_spans(assumptions: Vec<Spanned<Assumption>>) -> Vec<Assumption> {
+    assumptions
+        .into_iter()
+        .map(|sa| {
+            let sp = to_span(sa.span());
+            let mut a = sa.into_inner();
+            a.span = sp;
+            a
+        })
+        .collect()
 }
 
 fn raw_to_program(
@@ -917,6 +931,14 @@ pub(crate) fn project_to_raw(project: &Project) -> OutProject {
         libraries: project.libraries.clone(),
         packs: project.packs.clone(),
         comments: project.comments.clone(),
+        source: project.source.as_deref().map(|source| OutSource {
+            authoring_language: source.authoring_language,
+            program: program_to_out(&source.program),
+            comments: source.comments.clone(),
+            assumptions: source.assumptions.clone(),
+            presentation: source.presentation.clone(),
+        }),
+        hmi: project.hmi.clone(),
         boards: project.boards.iter().map(board_to_out).collect(),
         components: project
             .components

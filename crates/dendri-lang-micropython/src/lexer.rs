@@ -24,6 +24,14 @@ pub(crate) enum TokenKind {
     IntLit(i128),
     FloatLit(f64),
     StrLit(String),
+    FormattedStr {
+        template: String,
+        fields: Vec<Span>,
+    },
+    TemplateStr {
+        strings: Vec<String>,
+        fields: Vec<TemplateField>,
+    },
 
     // Keywords
     KwFrom,
@@ -92,6 +100,26 @@ pub(crate) enum TokenKind {
     Le,
     Gt,
     Ge,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct TemplateField {
+    pub expression: Span,
+    pub conversion: Option<char>,
+    pub format_spec: Vec<TemplateFormatPart>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum TemplateFormatPart {
+    Text(String),
+    Field(Span),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StringKind {
+    Plain,
+    Formatted,
+    Template,
 }
 
 /// Single spanned MicroPython token.
@@ -270,20 +298,40 @@ pub(crate) fn lex_micropython(src: &str) -> Result<LexOutput, Vec<Diagnostic>> {
             break;
         };
 
-        // String literal (`"..."`, `'...'`, `"""..."""`, `'''...'''`, optional `f`/`r`/`b` prefix)
-        if ch == '"'
-            || ch == '\''
-            || (matches!(ch, 'r' | 'R' | 'b' | 'B' | 'f' | 'F')
-                && matches!(cur.peek_second(), Some('"' | '\'')))
-        {
-            match lex_string(&mut cur, start) {
-                Ok(val) => {
+        if let Some(prefix) = string_prefix(cur.remaining()) {
+            let _ = cur.eat_str(prefix);
+            let prefix = prefix.to_ascii_lowercase();
+            let kind = match prefix.as_str() {
+                "" | "r" | "u" => StringKind::Plain,
+                "f" | "fr" | "rf" => StringKind::Formatted,
+                "t" | "tr" | "rt" => StringKind::Template,
+                _ => {
+                    diagnostics.push(string_diagnostic(
+                        ErrorCode::ErrUnsupportedCapability,
+                        cur.span_from(start),
+                        "MicroPython bytes need a different ASL value type",
+                    ));
+                    return Err(diagnostics);
+                }
+            };
+            match lex_string(&mut cur, start, prefix.contains('r'), kind) {
+                Ok(kind) => {
                     code_on_line = true;
-                    tokens.push(Token {
-                        kind: TokenKind::StrLit(val),
-                        span: cur.span_from(start),
-                        line,
-                    });
+                    let span = cur.span_from(start);
+                    match (tokens.last_mut(), kind) {
+                        (
+                            Some(Token {
+                                kind: TokenKind::StrLit(previous),
+                                span: previous_span,
+                                ..
+                            }),
+                            TokenKind::StrLit(value),
+                        ) => {
+                            previous.push_str(&value);
+                            *previous_span = previous_span.merge(span);
+                        }
+                        (_, kind) => tokens.push(Token { kind, span, line }),
+                    }
                 }
                 Err(diag) => diagnostics.push(diag),
             }
@@ -291,7 +339,9 @@ pub(crate) fn lex_micropython(src: &str) -> Result<LexOutput, Vec<Diagnostic>> {
         }
 
         // Numeric literal
-        if ch.is_ascii_digit() {
+        if ch.is_ascii_digit()
+            || (ch == '.' && cur.peek_second().is_some_and(|c| c.is_ascii_digit()))
+        {
             match lex_number(&mut cur, start) {
                 Ok(kind) => {
                     code_on_line = true;
@@ -485,67 +535,385 @@ pub(crate) fn lex_micropython(src: &str) -> Result<LexOutput, Vec<Diagnostic>> {
     })
 }
 
-fn lex_string(cur: &mut Cursor<'_>, start: usize) -> Result<String, Diagnostic> {
-    let mut is_raw = false;
-    if let Some(ch) = cur.peek()
-        && matches!(ch, 'r' | 'R' | 'b' | 'B' | 'f' | 'F')
-    {
-        is_raw = matches!(ch, 'r' | 'R');
-        let _ = cur.bump();
-    }
-    let Some(quote) = cur.bump() else {
-        let mut d = Diagnostic::new(ErrorCode::ErrTomlSyntax, "unterminated string literal");
-        d.span = Some(cur.span_from(start));
-        return Err(d);
-    };
-    let triple = if quote == '"' && cur.eat_str("\"\"") {
-        true
+fn string_prefix(source: &str) -> Option<&str> {
+    let quote_offset = source
+        .as_bytes()
+        .iter()
+        .take(3)
+        .position(|byte| matches!(byte, b'"' | b'\''))?;
+    let prefix = source.get(..quote_offset)?;
+    matches!(
+        prefix.to_ascii_lowercase().as_str(),
+        "" | "r" | "u" | "b" | "br" | "rb" | "f" | "fr" | "rf" | "t" | "tr" | "rt"
+    )
+    .then_some(prefix)
+}
+
+fn string_diagnostic(code: ErrorCode, span: Span, message: &'static str) -> Diagnostic {
+    let mut diagnostic = Diagnostic::new(code, message);
+    diagnostic.span = Some(span);
+    diagnostic
+}
+
+fn lex_string(
+    cur: &mut Cursor<'_>,
+    start: usize,
+    raw: bool,
+    kind: StringKind,
+) -> Result<TokenKind, Diagnostic> {
+    let quote = cur.bump().unwrap_or('"');
+    let delimiter = if quote == '"' {
+        if cur.eat_str("\"\"") { "\"\"\"" } else { "\"" }
+    } else if cur.eat_str("''") {
+        "'''"
     } else {
-        quote == '\'' && cur.eat_str("''")
+        "'"
     };
 
     let mut out = String::new();
+    let mut fields = Vec::new();
+    let mut strings = Vec::new();
+    let mut template_fields = Vec::new();
     while !cur.is_eof() {
-        if triple {
-            let end_seq = if quote == '"' { "\"\"\"" } else { "'''" };
-            if cur.eat_str(end_seq) {
-                return Ok(out);
-            }
-        } else if cur.peek() == Some(quote) {
-            let _ = cur.bump();
-            return Ok(out);
-        } else if cur.peek() == Some('\n') || cur.peek() == Some('\r') {
-            break;
-        }
-        let Some(c) = cur.bump() else {
-            break;
-        };
-        if !is_raw && c == '\\' {
-            match cur.bump() {
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                Some('t') => out.push('\t'),
-                Some('\\') => out.push('\\'),
-                Some('\'') => out.push('\''),
-                Some('"') => out.push('"'),
-                Some('0') => out.push('\0'),
-                Some(other) => {
-                    out.push('\\');
-                    out.push(other);
+        if cur.eat_str(delimiter) {
+            return Ok(match kind {
+                StringKind::Formatted => TokenKind::FormattedStr {
+                    template: out,
+                    fields,
+                },
+                StringKind::Template => {
+                    strings.push(out);
+                    TokenKind::TemplateStr {
+                        strings,
+                        fields: template_fields,
+                    }
                 }
-                None => break,
-            }
-        } else {
-            out.push(c);
+                StringKind::Plain => TokenKind::StrLit(out),
+            });
         }
+        if kind != StringKind::Plain && cur.eat_char('{') {
+            if cur.eat_char('{') {
+                out.push('{');
+                if kind == StringKind::Formatted {
+                    out.push('{');
+                }
+            } else if kind == StringKind::Template {
+                let (field, debug_text) = lex_template_field(cur, raw)?;
+                out.push_str(debug_text);
+                strings.push(std::mem::take(&mut out));
+                template_fields.push(field);
+            } else {
+                let (field, spec) = lex_format_field(cur, cur.pos().saturating_sub(1))?;
+                fields.push(field);
+                out.push('{');
+                out.push_str(spec);
+                out.push('}');
+            }
+            continue;
+        }
+        if kind != StringKind::Plain && cur.eat_char('}') {
+            if !cur.eat_char('}') {
+                return Err(string_diagnostic(
+                    ErrorCode::ErrTomlSyntax,
+                    cur.span_from(cur.pos().saturating_sub(1)),
+                    "unmatched closing brace in MicroPython interpolated string",
+                ));
+            }
+            out.push('}');
+            if kind == StringKind::Formatted {
+                out.push('}');
+            }
+            continue;
+        }
+        if matches!(cur.peek(), Some('\n' | '\r')) {
+            if delimiter.len() == 1 {
+                break;
+            }
+            if !cur.eat_str("\r\n") {
+                let _ = cur.bump();
+            }
+            out.push('\n');
+            continue;
+        }
+        let escape_start = cur.pos();
+        let Some(ch) = cur.bump() else { break };
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        if cur.eat_str("\r\n") || cur.eat_char('\n') || cur.eat_char('\r') {
+            if raw {
+                out.push_str("\\\n");
+            }
+            continue;
+        }
+        let before_escape = cur.checkpoint();
+        let Some(escape) = cur.bump() else { break };
+        if kind != StringKind::Plain && matches!(escape, '{' | '}') {
+            // A backslash is text. It does not quote an interpolation brace.
+            out.push('\\');
+            cur.restore(before_escape);
+            continue;
+        }
+        if raw {
+            out.push('\\');
+            out.push(escape);
+            continue;
+        }
+        let decoded = decode_string_escape(cur, escape_start, escape, &mut out)?;
+        if kind == StringKind::Formatted && matches!(decoded, '{' | '}') {
+            out.push(decoded);
+        }
+        out.push(decoded);
     }
 
-    let mut d = Diagnostic::new(
+    Err(string_diagnostic(
         ErrorCode::ErrTomlSyntax,
+        cur.span_from(start),
         "unterminated MicroPython string literal",
-    );
-    d.span = Some(cur.span_from(start));
-    Err(d)
+    ))
+}
+
+fn decode_string_escape(
+    cur: &mut Cursor<'_>,
+    escape_start: usize,
+    escape: char,
+    out: &mut String,
+) -> Result<char, Diagnostic> {
+    let decoded = match escape {
+        'a' => Some('\x07'),
+        'b' => Some('\x08'),
+        'v' => Some('\x0b'),
+        'f' => Some('\x0c'),
+        'n' => Some('\n'),
+        'r' => Some('\r'),
+        't' => Some('\t'),
+        '\\' | '\'' | '"' => Some(escape),
+        'x' => string_code_point(cur, 2),
+        'u' => string_code_point(cur, 4),
+        'U' => string_code_point(cur, 8),
+        '0'..='7' => {
+            let mut value = escape.to_digit(8).unwrap_or_default();
+            for _ in 0..2 {
+                let Some(digit) = cur.peek().and_then(|c| c.to_digit(8)) else {
+                    break;
+                };
+                let _ = cur.bump();
+                value = value * 8 + digit;
+            }
+            char::from_u32(value)
+        }
+        'N' => {
+            return Err(string_diagnostic(
+                ErrorCode::ErrUnsupportedCapability,
+                cur.span_from(escape_start),
+                "MicroPython does not support named Unicode escapes",
+            ));
+        }
+        other => {
+            out.push('\\');
+            Some(other)
+        }
+    };
+    decoded.ok_or_else(|| {
+        string_diagnostic(
+            ErrorCode::ErrTomlSyntax,
+            cur.span_from(escape_start),
+            "invalid MicroPython string escape",
+        )
+    })
+}
+
+fn lex_template_field<'a>(
+    cur: &mut Cursor<'a>,
+    raw: bool,
+) -> Result<(TemplateField, &'a str), Diagnostic> {
+    let start = cur.pos();
+    let expression = lex_template_expression(cur, start)?;
+    let mut debug_text = "";
+    if cur.eat_char('=') {
+        cur.skip_horizontal_whitespace();
+        debug_text = cur.slice_from(start);
+    }
+
+    let conversion = if cur.eat_char('!') {
+        match cur.bump() {
+            Some(c @ ('s' | 'r')) => Some(c),
+            _ => {
+                return Err(string_diagnostic(
+                    ErrorCode::ErrTomlSyntax,
+                    cur.span_from(start),
+                    "MicroPython template conversion must be !s or !r",
+                ));
+            }
+        }
+    } else if !debug_text.is_empty() && cur.peek() != Some(':') {
+        Some('r')
+    } else {
+        None
+    };
+
+    let mut format_spec = Vec::new();
+    if cur.eat_char(':') {
+        loop {
+            let mut text = String::new();
+            while let Some(ch) = cur.peek() {
+                if matches!(ch, '{' | '}' | '\r' | '\n') {
+                    break;
+                }
+                let escape_start = cur.pos();
+                let _ = cur.bump();
+                if ch == '\\' && !raw {
+                    let Some(escape) = cur.peek() else { break };
+                    if matches!(escape, '{' | '}') {
+                        text.push(ch);
+                        continue;
+                    }
+                    let _ = cur.bump();
+                    let decoded = decode_string_escape(cur, escape_start, escape, &mut text)?;
+                    text.push(decoded);
+                } else {
+                    text.push(ch);
+                }
+            }
+            if !text.is_empty() {
+                format_spec.push(TemplateFormatPart::Text(text));
+            }
+            if !cur.eat_char('{') {
+                break;
+            }
+            let field = lex_template_expression(cur, cur.pos())?;
+            if !cur.eat_char('}') {
+                return Err(string_diagnostic(
+                    ErrorCode::ErrUnsupportedCapability,
+                    cur.span_from(start),
+                    "nested template format fields must be plain expressions",
+                ));
+            }
+            format_spec.push(TemplateFormatPart::Field(field));
+        }
+    }
+    if !cur.eat_char('}') {
+        return Err(string_diagnostic(
+            ErrorCode::ErrTomlSyntax,
+            cur.span_from(start),
+            "unterminated MicroPython template field",
+        ));
+    }
+    Ok((
+        TemplateField {
+            expression,
+            conversion,
+            format_spec,
+        },
+        debug_text,
+    ))
+}
+
+fn lex_template_expression(cur: &mut Cursor<'_>, start: usize) -> Result<Span, Diagnostic> {
+    let mut delimiters = Vec::new();
+    while let Some(ch) = cur.peek() {
+        if matches!(ch, '\'' | '"') {
+            let _ = lex_string(cur, cur.pos(), false, StringKind::Plain)?;
+            continue;
+        }
+        if delimiters.is_empty() {
+            if ["!=", "==", "<=", ">="]
+                .into_iter()
+                .any(|op| cur.eat_str(op))
+            {
+                continue;
+            }
+            if matches!(ch, '}' | ':' | '!' | '=') {
+                let expression = cur.slice_from(start);
+                if !expression.trim().is_empty() {
+                    return Ok(cur.span_from(start));
+                }
+                break;
+            }
+        }
+        match ch {
+            '(' => delimiters.push(')'),
+            '[' => delimiters.push(']'),
+            '{' => delimiters.push('}'),
+            ')' | ']' | '}' if delimiters.pop() != Some(ch) => break,
+            _ => {}
+        }
+        let _ = cur.bump();
+    }
+    Err(string_diagnostic(
+        ErrorCode::ErrTomlSyntax,
+        cur.span_from(start),
+        "invalid MicroPython template field",
+    ))
+}
+
+fn lex_format_field<'a>(cur: &mut Cursor<'a>, start: usize) -> Result<(Span, &'a str), Diagnostic> {
+    let expr_start = cur.pos();
+    let mut delimiters = Vec::new();
+    let unclosed = |cur: &Cursor<'_>| {
+        string_diagnostic(
+            ErrorCode::ErrTomlSyntax,
+            cur.span_from(start),
+            "unterminated or mismatched MicroPython f-string field",
+        )
+    };
+    while let Some(ch) = cur.peek() {
+        if matches!(ch, '\'' | '"') {
+            let _ = lex_string(cur, cur.pos(), false, StringKind::Plain)?;
+            continue;
+        }
+        if delimiters.is_empty() && matches!(ch, '}' | ':') {
+            let span = cur.span_from(expr_start);
+            if cur.slice_from(expr_start).trim().is_empty() {
+                return Err(string_diagnostic(
+                    ErrorCode::ErrTomlSyntax,
+                    cur.span_from(start),
+                    "empty MicroPython f-string field",
+                ));
+            }
+            let spec = if ch == ':' {
+                cur.eat_while(|c| !matches!(c, '{' | '}' | '\r' | '\n'))
+            } else {
+                ""
+            };
+            if !cur.eat_char('}') {
+                return Err(string_diagnostic(
+                    ErrorCode::ErrUnsupportedCapability,
+                    cur.span_from(start),
+                    "MicroPython f-string requires a static format specifier",
+                ));
+            }
+            return Ok((span, spec));
+        }
+        if delimiters.is_empty() && ch == '!' && !cur.starts_with("!=") {
+            let _ = cur.bump();
+            return Err(string_diagnostic(
+                ErrorCode::ErrUnsupportedCapability,
+                cur.span_from(start),
+                "MicroPython f-string conversion flags have no ASL format mapping",
+            ));
+        }
+        match ch {
+            '(' => delimiters.push(')'),
+            '[' => delimiters.push(']'),
+            '{' => delimiters.push('}'),
+            ')' | ']' | '}' if delimiters.pop() != Some(ch) => return Err(unclosed(cur)),
+            _ => {}
+        }
+        let _ = cur.bump();
+    }
+    Err(unclosed(cur))
+}
+
+fn string_code_point(cur: &mut Cursor<'_>, digits: usize) -> Option<char> {
+    let mut value = 0u32;
+    for _ in 0..digits {
+        let digit = cur.peek()?.to_digit(16)?;
+        let _ = cur.bump();
+        value = value * 16 + digit;
+    }
+    char::from_u32(value)
 }
 
 fn lex_number(cur: &mut Cursor<'_>, start: usize) -> Result<TokenKind, Diagnostic> {
@@ -594,7 +962,7 @@ fn lex_number(cur: &mut Cursor<'_>, start: usize) -> Result<TokenKind, Diagnosti
 
     let int_part = cur.eat_while(|c| c.is_ascii_digit() || c == '_');
     let mut is_float = false;
-    if cur.peek() == Some('.') && cur.peek_second().is_some_and(|c| c.is_ascii_digit()) {
+    if cur.peek() == Some('.') {
         is_float = true;
         let _ = cur.bump();
         let _ = cur.eat_while(|c| c.is_ascii_digit() || c == '_');

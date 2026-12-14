@@ -13,8 +13,7 @@ use dendri_vm::{ElectricalDigitalLevel, Value};
 
 const TRACER_BULLET_TOML: &str = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "Phase3TracerBulletUnoButtonLed"
 

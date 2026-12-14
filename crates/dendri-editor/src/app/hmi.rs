@@ -11,12 +11,15 @@ use super::DendriEditorApp;
 use super::live::ElectricalTelemetry;
 use crate::session::format_virtual_time;
 use crate::theme::{self, MIN_TARGET_PX, RADIUS_SM};
-use dendri_ast::{ASL_ANALOG_FULL_SCALE, HardwareKind, Project};
+use dendri_ast::{
+    ASL_ANALOG_FULL_SCALE, HardwareKind, Project,
+    hmi::{HmiBinding, HmiDashboard, HmiWidget, HmiWidgetKind, physics_signal},
+};
 use dendri_sim_kernel::SimSnapshot;
 use dendri_theme::{Color, ThemePalette};
 use egui::{CornerRadius, Pos2, Rect, Sense, Stroke, Vec2};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::f32::consts::PI;
 use std::sync::Arc;
 
@@ -40,130 +43,18 @@ impl HmiMode {
     }
 }
 
-/// Live data source bound to an HMI widget.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(tag = "source", rename_all = "snake_case")]
-pub(super) enum HmiBinding {
-    /// Digital, PWM, analog, or solved pin voltage on a board.
-    BoardPin {
-        board_id: String,
-        pin: String,
-        tag_label: String,
-        read_voltage: bool,
-    },
-    /// Physical plant telemetry signal (e.g. cylinder stroke, tank level, chamber temperature).
-    PhysicsSignal {
-        component_id: String,
-        signal: String,
-    },
-    /// Electrical power/energized readout for a circuit component instance.
-    ComponentState { component_id: String },
-    /// Project-wide SCADA alarm feed (used by `AlarmList`).
-    SystemAlarms,
-}
-
-impl HmiBinding {
-    #[must_use]
-    pub(super) fn display_label(&self) -> String {
-        match self {
-            Self::BoardPin {
-                board_id,
-                pin,
-                tag_label,
-                read_voltage,
-            } => {
-                let suffix = if *read_voltage { " (V)" } else { "" };
-                if tag_label.is_empty() || tag_label == pin {
-                    format!("{board_id}.{pin}{suffix}")
-                } else {
-                    format!("{board_id}.{pin} ({tag_label}){suffix}")
-                }
-            }
-            Self::PhysicsSignal {
-                component_id,
-                signal,
-            } => format!("{component_id}.{signal}"),
-            Self::ComponentState { component_id } => format!("{component_id} (electrical)"),
-            Self::SystemAlarms => "System Alarms & SPICE Faults".to_owned(),
-        }
-    }
-
-    #[must_use]
-    fn key(&self) -> String {
-        match self {
-            Self::BoardPin {
-                board_id,
-                pin,
-                read_voltage,
-                ..
-            } => format!("pin:{board_id}:{pin}:{read_voltage}"),
-            Self::PhysicsSignal {
-                component_id,
-                signal,
-            } => format!("phys:{component_id}:{signal}"),
-            Self::ComponentState { component_id } => format!("comp:{component_id}"),
-            Self::SystemAlarms => "alarms:system".to_owned(),
-        }
+#[must_use]
+const fn widget_kind_label(kind: &HmiWidgetKind) -> &'static str {
+    match kind {
+        HmiWidgetKind::Gauge { .. } => "Gauge",
+        HmiWidgetKind::NumericDisplay { .. } => "Numeric",
+        HmiWidgetKind::PilotLamp { .. } => "Pilot Lamp",
+        HmiWidgetKind::OperatorButton { .. } => "Button",
+        HmiWidgetKind::SetpointSlider { .. } => "Setpoint",
+        HmiWidgetKind::TrendChart { .. } => "Trend Chart",
+        HmiWidgetKind::AlarmList => "Alarm List",
     }
 }
-
-/// All 7 supported HMI / SCADA / IoT widget families.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub(super) enum HmiWidgetKind {
-    Gauge {
-        min: f64,
-        max: f64,
-        warn_high: Option<f64>,
-        alarm_high: Option<f64>,
-        unit: String,
-    },
-    NumericDisplay {
-        unit: String,
-        decimals: u8,
-        alarm_low: Option<f64>,
-        alarm_high: Option<f64>,
-    },
-    PilotLamp {
-        on_label: String,
-        off_label: String,
-    },
-    OperatorButton {
-        momentary: bool,
-        active_low: bool,
-        #[serde(default)]
-        pressed: bool,
-    },
-    SetpointSlider {
-        min: f64,
-        max: f64,
-        unit: String,
-        #[serde(default)]
-        value: f64,
-    },
-    TrendChart {
-        min: f64,
-        max: f64,
-        unit: String,
-    },
-    AlarmList,
-}
-
-impl HmiWidgetKind {
-    #[must_use]
-    const fn type_name(&self) -> &'static str {
-        match self {
-            Self::Gauge { .. } => "Gauge",
-            Self::NumericDisplay { .. } => "Numeric",
-            Self::PilotLamp { .. } => "Pilot Lamp",
-            Self::OperatorButton { .. } => "Button",
-            Self::SetpointSlider { .. } => "Setpoint",
-            Self::TrendChart { .. } => "Trend Chart",
-            Self::AlarmList => "Alarm List",
-        }
-    }
-}
-
 /// Selectable template kind for adding widgets in Builder mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WidgetPaletteKind {
@@ -198,29 +89,63 @@ impl WidgetPaletteKind {
             Self::AlarmList => "Alarms",
         }
     }
-}
-
-/// One configured widget on an HMI dashboard.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub(super) struct HmiWidget {
-    pub(super) id: String,
-    pub(super) title: String,
-    pub(super) binding: HmiBinding,
-    pub(super) kind: HmiWidgetKind,
-}
-
-/// Serializable HMI dashboard configuration.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub(super) struct HmiDashboard {
-    pub(super) title: String,
-    pub(super) widgets: Vec<HmiWidget>,
-}
-
-impl Default for HmiDashboard {
-    fn default() -> Self {
-        Self {
-            title: "Plant Overview".to_owned(),
-            widgets: Vec::new(),
+    fn widget_template(self, binding: &HmiBinding) -> (String, HmiWidgetKind) {
+        let base_title = binding.display_label();
+        match self {
+            WidgetPaletteKind::Gauge => (
+                format!("{base_title} Gauge"),
+                HmiWidgetKind::Gauge {
+                    min: 0.0,
+                    max: 100.0,
+                    warn_high: Some(75.0),
+                    alarm_high: Some(90.0),
+                    unit: "%".to_owned(),
+                },
+            ),
+            WidgetPaletteKind::NumericDisplay => (
+                format!("{base_title} Readout"),
+                HmiWidgetKind::NumericDisplay {
+                    unit: "V".to_owned(),
+                    decimals: 2,
+                    alarm_low: None,
+                    alarm_high: Some(5.25),
+                },
+            ),
+            WidgetPaletteKind::PilotLamp => (
+                format!("{base_title} Lamp"),
+                HmiWidgetKind::PilotLamp {
+                    on_label: "ON".to_owned(),
+                    off_label: "OFF".to_owned(),
+                },
+            ),
+            WidgetPaletteKind::OperatorButton => (
+                format!("{base_title} Cmd"),
+                HmiWidgetKind::OperatorButton {
+                    momentary: true,
+                    active_low: false,
+                    legacy_pressed: false,
+                },
+            ),
+            WidgetPaletteKind::SetpointSlider => (
+                format!("{base_title} Setpoint"),
+                HmiWidgetKind::SetpointSlider {
+                    min: 0.0,
+                    max: 100.0,
+                    unit: "%".to_owned(),
+                    value: 50.0,
+                },
+            ),
+            WidgetPaletteKind::TrendChart => (
+                format!("{base_title} Trend"),
+                HmiWidgetKind::TrendChart {
+                    min: 0.0,
+                    max: 100.0,
+                    unit: "%".to_owned(),
+                },
+            ),
+            WidgetPaletteKind::AlarmList => {
+                ("Alarms & Faults".to_owned(), HmiWidgetKind::AlarmList)
+            }
         }
     }
 }
@@ -286,9 +211,11 @@ struct SampledValue {
 pub(super) struct HmiApp {
     dashboard: HmiDashboard,
     mode: HmiMode,
-    bound_epoch: u64,
+    bound_document: u64,
     bound_generation: u64,
+    bound_custom: bool,
     available_bindings: Vec<HmiBinding>,
+    binding_issues: BTreeMap<String, String>,
     selected_widget: Option<usize>,
     add_kind: WidgetPaletteKind,
     add_binding_idx: usize,
@@ -296,6 +223,8 @@ pub(super) struct HmiApp {
     telemetry: Option<Arc<ElectricalTelemetry>>,
     trends: BTreeMap<String, VecDeque<(u64, f64)>>,
     alarms: BTreeMap<String, AlarmEntry>,
+    pressed_buttons: BTreeSet<String>,
+    setpoint_values: BTreeMap<String, f64>,
     next_widget_seq: u32,
     pending_actuations: Vec<HmiActuation>,
     toml_draft: String,
@@ -308,9 +237,11 @@ impl HmiApp {
         Self {
             dashboard: HmiDashboard::default(),
             mode: HmiMode::Runtime,
-            bound_epoch: u64::MAX,
+            bound_document: u64::MAX,
             bound_generation: u64::MAX,
+            bound_custom: false,
             available_bindings: Vec::new(),
+            binding_issues: BTreeMap::new(),
             selected_widget: None,
             add_kind: WidgetPaletteKind::Gauge,
             add_binding_idx: 0,
@@ -318,6 +249,8 @@ impl HmiApp {
             telemetry: None,
             trends: BTreeMap::new(),
             alarms: BTreeMap::new(),
+            pressed_buttons: BTreeSet::new(),
+            setpoint_values: BTreeMap::new(),
             next_widget_seq: 1,
             pending_actuations: Vec::new(),
             toml_draft: String::new(),
@@ -325,24 +258,103 @@ impl HmiApp {
         }
     }
 
-    pub(super) fn sync_project(&mut self, epoch: u64, generation: u64, project: Option<&Project>) {
-        if self.bound_epoch == epoch && self.bound_generation == generation {
+    pub(super) fn sync_project(
+        &mut self,
+        document: u64,
+        generation: u64,
+        project: Option<&Project>,
+    ) {
+        if self.bound_document == document && self.bound_generation == generation {
             return;
         }
-        let epoch_changed = self.bound_epoch != epoch;
-        self.bound_epoch = epoch;
+        let document_changed = self.bound_document != document;
+        self.bound_document = document;
         self.bound_generation = generation;
-        self.available_bindings = project.map(discover_bindings).unwrap_or_default();
-        if self.add_binding_idx >= self.available_bindings.len() {
+        if document_changed {
+            self.clear_live();
+            self.selected_widget = None;
+            self.toml_draft.clear();
+            self.toml_status = None;
+        }
+        let bindings = project.map(discover_bindings).unwrap_or_default();
+        let bindings_changed = bindings != self.available_bindings;
+        self.available_bindings = bindings;
+        if document_changed || bindings_changed {
             self.add_binding_idx = 0;
         }
-        if epoch_changed {
-            self.snapshot = None;
-            self.telemetry = None;
-            self.trends.clear();
-            self.alarms.clear();
+        let previous = self.dashboard.clone();
+        if let Some(saved) = project.and_then(|project| project.hmi.as_deref()) {
+            if &self.dashboard != saved {
+                let selected_id = self
+                    .selected_widget
+                    .and_then(|index| self.dashboard.widgets.get(index).map(|widget| &widget.id));
+                self.selected_widget = selected_id
+                    .and_then(|id| saved.widgets.iter().position(|widget| &widget.id == id));
+                self.dashboard = saved.clone();
+            }
+            self.bound_custom = true;
+        } else if document_changed
+            || self.bound_custom
+            || bindings_changed
+            || project.is_some_and(|project| {
+                self.dashboard.title != format!("{} — HMI", project.meta.name)
+            })
+        {
             self.auto_build_from_project(project);
+            self.bound_custom = false;
         }
+        self.refresh_binding_issues(project);
+        self.reconcile_controls(&previous);
+    }
+
+    fn refresh_binding_issues(&mut self, project: Option<&Project>) {
+        self.binding_issues.clear();
+        if let Some(project) = project {
+            self.binding_issues
+                .extend(self.dashboard.widgets.iter().filter_map(|widget| {
+                    widget
+                        .binding
+                        .issue_for(project, &widget.kind)
+                        .map(|issue| (widget.id.clone(), issue))
+                }));
+        }
+    }
+
+    fn reconcile_controls(&mut self, previous: &HmiDashboard) {
+        let current = &self.dashboard.widgets;
+        let issues = &self.binding_issues;
+        self.pressed_buttons.retain(|id| {
+            let Some(old) = previous.widgets.iter().find(|widget| &widget.id == id) else {
+                return false;
+            };
+            if !issues.contains_key(id)
+                && current.iter().any(|widget| {
+                    widget.id == *id
+                        && widget.binding.key() == old.binding.key()
+                        && widget.kind == old.kind
+                })
+            {
+                return true;
+            }
+            if let HmiBinding::BoardPin { board_id, pin, .. } = &old.binding {
+                self.pending_actuations.push(HmiActuation::ClearDigital {
+                    board_id: board_id.clone(),
+                    pin: pin.clone(),
+                });
+            }
+            false
+        });
+        self.setpoint_values.retain(|id, _| {
+            !issues.contains_key(id)
+                && current.iter().any(|widget| {
+                    widget.id == *id
+                        && matches!(widget.kind, HmiWidgetKind::SetpointSlider { .. })
+                        && previous
+                            .widgets
+                            .iter()
+                            .any(|old| old.id == *id && widget.binding.key() == old.binding.key())
+                })
+        });
     }
 
     /// Auto-generates a ready-to-run HMI dashboard from the project's boards, I/O tags,
@@ -386,7 +398,7 @@ impl HmiApp {
                             HmiWidgetKind::OperatorButton {
                                 momentary: true,
                                 active_low: matches!(hw.pull, dendri_ast::PullMode::PullUp),
-                                pressed: false,
+                                legacy_pressed: false,
                             },
                         );
                     }
@@ -604,6 +616,9 @@ impl HmiApp {
         self.telemetry = None;
         self.trends.clear();
         self.alarms.clear();
+        self.pending_actuations.clear();
+        self.pressed_buttons.clear();
+        self.setpoint_values.clear();
     }
 
     #[must_use]
@@ -649,16 +664,22 @@ impl HmiApp {
     }
 
     /// Loads a dashboard configuration from TOML.
-    pub(super) fn load_toml_str(&mut self, src: &str) -> Result<(), toml::de::Error> {
-        let parsed: HmiDashboard = toml::from_str(src)?;
+    pub(super) fn load_toml_str(&mut self, src: &str) -> Result<(), String> {
+        let parsed: HmiDashboard = toml::from_str(src).map_err(|error| error.to_string())?;
+        parsed.validate().map_err(|error| error.to_string())?;
         self.dashboard = parsed;
         self.selected_widget = None;
         Ok(())
     }
 
     fn push_widget(&mut self, title: String, binding: HmiBinding, kind: HmiWidgetKind) {
-        let id = format!("w_{}", self.next_widget_seq);
-        self.next_widget_seq = self.next_widget_seq.saturating_add(1);
+        let Some((seq, id)) = (self.next_widget_seq..=u32::MAX)
+            .map(|seq| (seq, format!("w_{seq}")))
+            .find(|(_, id)| self.dashboard.widgets.iter().all(|widget| &widget.id != id))
+        else {
+            return;
+        };
+        self.next_widget_seq = seq.saturating_add(1);
         self.dashboard.widgets.push(HmiWidget {
             id,
             title,
@@ -667,74 +688,10 @@ impl HmiApp {
         });
     }
 
-    fn add_widget_from_builder(&mut self) {
-        let binding = if matches!(self.add_kind, WidgetPaletteKind::AlarmList) {
-            HmiBinding::SystemAlarms
-        } else {
-            self.available_bindings
-                .get(self.add_binding_idx)
-                .cloned()
-                .unwrap_or(HmiBinding::SystemAlarms)
-        };
-        let base_title = binding.display_label();
-        let (title, kind) = match self.add_kind {
-            WidgetPaletteKind::Gauge => (
-                format!("{base_title} Gauge"),
-                HmiWidgetKind::Gauge {
-                    min: 0.0,
-                    max: 100.0,
-                    warn_high: Some(75.0),
-                    alarm_high: Some(90.0),
-                    unit: "%".to_owned(),
-                },
-            ),
-            WidgetPaletteKind::NumericDisplay => (
-                format!("{base_title} Readout"),
-                HmiWidgetKind::NumericDisplay {
-                    unit: "V".to_owned(),
-                    decimals: 2,
-                    alarm_low: None,
-                    alarm_high: Some(5.25),
-                },
-            ),
-            WidgetPaletteKind::PilotLamp => (
-                format!("{base_title} Lamp"),
-                HmiWidgetKind::PilotLamp {
-                    on_label: "ON".to_owned(),
-                    off_label: "OFF".to_owned(),
-                },
-            ),
-            WidgetPaletteKind::OperatorButton => (
-                format!("{base_title} Cmd"),
-                HmiWidgetKind::OperatorButton {
-                    momentary: true,
-                    active_low: false,
-                    pressed: false,
-                },
-            ),
-            WidgetPaletteKind::SetpointSlider => (
-                format!("{base_title} Setpoint"),
-                HmiWidgetKind::SetpointSlider {
-                    min: 0.0,
-                    max: 100.0,
-                    unit: "%".to_owned(),
-                    value: 50.0,
-                },
-            ),
-            WidgetPaletteKind::TrendChart => (
-                format!("{base_title} Trend"),
-                HmiWidgetKind::TrendChart {
-                    min: 0.0,
-                    max: 100.0,
-                    unit: "%".to_owned(),
-                },
-            ),
-            WidgetPaletteKind::AlarmList => {
-                ("Alarms & Faults".to_owned(), HmiWidgetKind::AlarmList)
-            }
-        };
+    fn add_widget_from_builder(&mut self, binding: HmiBinding) {
+        let (title, kind) = self.add_kind.widget_template(&binding);
         self.push_widget(title, binding, kind);
-        self.selected_widget = Some(self.dashboard.widgets.len().saturating_sub(1));
+        self.selected_widget = self.dashboard.widgets.len().checked_sub(1);
     }
 
     fn remove_widget(&mut self, index: usize) {
@@ -837,10 +794,12 @@ impl HmiApp {
                 component_id,
                 signal,
             } => {
+                let (signal, scale) = physics_signal(signal);
                 if let Some(tel) = &self.telemetry
                     && let Some(signals) = tel.physics.get(component_id)
-                    && let Some(&val) = signals.get(signal)
+                    && let Some(&value) = signals.get(signal)
                 {
+                    let val = value * scale;
                     return SampledValue {
                         numeric: val,
                         digital: val > 0.5,
@@ -880,6 +839,9 @@ impl HmiApp {
         let mut triggered_alarms: Vec<(String, String, String, AlarmSeverity)> = Vec::new();
 
         for widget in &self.dashboard.widgets {
+            if self.binding_issues.contains_key(&widget.id) {
+                continue;
+            }
             let sample = self.sample_binding(&widget.binding);
             match &widget.kind {
                 HmiWidgetKind::TrendChart { .. } if sample.valid => {
@@ -991,6 +953,7 @@ impl HmiApp {
                     existing.raised_us = now_us;
                 }
                 existing.active = true;
+                existing.source = source;
                 existing.message = message;
                 existing.severity = severity;
             } else {
@@ -1011,7 +974,7 @@ impl HmiApp {
     }
 
     fn press_operator_button(&mut self, index: usize, down: bool) {
-        let Some(widget) = self.dashboard.widgets.get_mut(index) else {
+        let Some(widget) = self.dashboard.widgets.get(index) else {
             return;
         };
         let HmiBinding::BoardPin { board_id, pin, .. } = &widget.binding else {
@@ -1020,64 +983,53 @@ impl HmiApp {
         let HmiWidgetKind::OperatorButton {
             momentary,
             active_low,
-            pressed,
-        } = &mut widget.kind
+            ..
+        } = &widget.kind
         else {
             return;
         };
-        if *momentary {
-            if *pressed == down {
-                return;
-            }
-            *pressed = down;
-            if down {
-                self.pending_actuations.push(HmiActuation::SetDigital {
-                    board_id: board_id.clone(),
-                    pin: pin.clone(),
-                    high: !*active_low,
-                });
-            } else {
-                self.pending_actuations.push(HmiActuation::ClearDigital {
-                    board_id: board_id.clone(),
-                    pin: pin.clone(),
-                });
-            }
-        } else if down {
-            *pressed = !*pressed;
-            if *pressed {
-                self.pending_actuations.push(HmiActuation::SetDigital {
-                    board_id: board_id.clone(),
-                    pin: pin.clone(),
-                    high: !*active_low,
-                });
-            } else {
-                self.pending_actuations.push(HmiActuation::ClearDigital {
-                    board_id: board_id.clone(),
-                    pin: pin.clone(),
-                });
-            }
+        if self.binding_issues.contains_key(&widget.id) {
+            return;
         }
+
+        let was_pressed = self.pressed_buttons.contains(&widget.id);
+        let pressed = if *momentary { down } else { was_pressed ^ down };
+        if pressed == was_pressed {
+            return;
+        }
+        let actuation = if pressed {
+            self.pressed_buttons.insert(widget.id.clone());
+            HmiActuation::SetDigital {
+                board_id: board_id.clone(),
+                pin: pin.clone(),
+                high: !*active_low,
+            }
+        } else {
+            self.pressed_buttons.remove(&widget.id);
+            HmiActuation::ClearDigital {
+                board_id: board_id.clone(),
+                pin: pin.clone(),
+            }
+        };
+        self.pending_actuations.push(actuation);
     }
 
     fn set_setpoint_value(&mut self, index: usize, value: f64) {
-        let Some(widget) = self.dashboard.widgets.get_mut(index) else {
+        let Some(widget) = self.dashboard.widgets.get(index) else {
             return;
         };
         let HmiBinding::BoardPin { board_id, pin, .. } = &widget.binding else {
             return;
         };
-        let HmiWidgetKind::SetpointSlider {
-            min,
-            max,
-            value: stored,
-            ..
-        } = &mut widget.kind
-        else {
+        let HmiWidgetKind::SetpointSlider { min, max, .. } = &widget.kind else {
             return;
         };
-        let span = (*max - *min).abs().max(1e-6);
+        if self.binding_issues.contains_key(&widget.id) || !value.is_finite() {
+            return;
+        }
+        let span = (*max - *min).max(1e-6);
         let clamped = value.clamp(*min, *max);
-        *stored = clamped;
+        self.setpoint_values.insert(widget.id.clone(), clamped);
         let normalized = ((clamped - *min) / span).clamp(0.0, 1.0);
         self.pending_actuations.push(HmiActuation::SetAnalog {
             board_id: board_id.clone(),
@@ -1138,10 +1090,11 @@ fn discover_bindings(project: &Project) -> Vec<HmiBinding> {
 
 impl DendriEditorApp {
     pub(super) fn sync_hmi(&mut self) {
-        let epoch = self.session.epoch();
+        let document = self.session.document_id();
         let generation = self.session.project_generation();
         self.hmi
-            .sync_project(epoch, generation, self.session.project());
+            .sync_project(document, generation, self.session.project());
+        self.send_hmi_actuations();
         self.publish_hmi_status();
     }
 
@@ -1152,6 +1105,7 @@ impl DendriEditorApp {
 
     pub(super) fn paint_hmi(&mut self, ui: &mut egui::Ui) {
         self.sync_hmi();
+        let mut previous = None;
         let colors = theme::palette_of(ui.ctx());
         let outline = theme::outline_color(&colors);
         let full = ui.max_rect();
@@ -1180,9 +1134,11 @@ impl DendriEditorApp {
                 {
                     self.hmi.mode = HmiMode::Builder;
                 }
-                if toolbar_btn(ui, "Auto-bind project", &colors).clicked() {
-                    let project = self.session.project().cloned();
-                    self.hmi.auto_build_from_project(project.as_ref());
+                if toolbar_btn(ui, "Auto-bind project", &colors).clicked()
+                    && let Some(project) = self.session.project()
+                {
+                    previous = Some(self.hmi.dashboard.clone());
+                    self.hmi.auto_build_from_project(Some(project));
                 }
                 if toolbar_btn(ui, "Acknowledge all", &colors).clicked() {
                     self.hmi.acknowledge_all();
@@ -1232,12 +1188,45 @@ impl DendriEditorApp {
             (body_rect, None)
         };
 
+        if builder_rect.is_some() && previous.is_none() {
+            previous = Some(self.hmi.dashboard.clone());
+        }
         self.paint_hmi_grid(ui, grid_rect, &colors, outline);
         if let Some(side_rect) = builder_rect {
             self.paint_hmi_builder(ui, side_rect, &colors, outline);
         }
 
-        // Flush any live operator actuations immediately to `LiveSim`.
+        if let Some(previous) = previous
+            && self.hmi.dashboard != previous
+        {
+            self.commit_hmi_layout(previous);
+        }
+        self.send_hmi_actuations();
+        let _ = ui.allocate_rect(full, Sense::hover());
+        self.publish_hmi_status();
+    }
+
+    fn commit_hmi_layout(&mut self, previous: HmiDashboard) {
+        let selected = self.hmi.selected_widget;
+        if let Err(error) = self.hmi.dashboard.validate() {
+            self.hmi.dashboard = previous;
+            self.hmi.selected_widget =
+                selected.filter(|&index| index < self.hmi.dashboard.widgets.len());
+            self.hmi.toml_status = Some(error.to_string());
+            return;
+        }
+        if self.session.project().is_none() {
+            self.hmi.dashboard = previous;
+            self.hmi.selected_widget = None;
+            self.hmi.toml_status = Some("Open a project to save the dashboard".to_owned());
+            return;
+        }
+        self.hmi.refresh_binding_issues(self.session.project());
+        self.hmi.reconcile_controls(&previous);
+        self.session.update_hmi(self.hmi.dashboard.clone());
+    }
+
+    fn send_hmi_actuations(&mut self) {
         for act in self.hmi.take_actuations() {
             match act {
                 HmiActuation::SetDigital {
@@ -1255,8 +1244,6 @@ impl DendriEditorApp {
                 } => self.live.set_external_analog(&board_id, &pin, normalized),
             }
         }
-        let _ = ui.allocate_rect(full, Sense::hover());
-        self.publish_hmi_status();
     }
 
     fn paint_hmi_grid(
@@ -1354,9 +1341,9 @@ impl DendriEditorApp {
                                                         }
                                                     } else {
                                                         ui.label(
-                                                            egui::RichText::new(
-                                                                widget.kind.type_name(),
-                                                            )
+                                                            egui::RichText::new(widget_kind_label(
+                                                                &widget.kind,
+                                                            ))
                                                             .size(10.0)
                                                             .color(theme::to_color32(
                                                                 colors.text_muted,
@@ -1374,6 +1361,14 @@ impl DendriEditorApp {
                                         );
                                         ui.add_space(6.0);
 
+                                        if let Some(issue) = self.hmi.binding_issues.get(&widget.id)
+                                        {
+                                            ui.colored_label(
+                                                theme::to_color32(colors.status_paused),
+                                                issue,
+                                            );
+                                            return;
+                                        }
                                         match &widget.kind {
                                             HmiWidgetKind::Gauge {
                                                 min,
@@ -1417,24 +1412,22 @@ impl DendriEditorApp {
                                                     ui, sample, on_label, off_label, colors,
                                                 );
                                             }
-                                            HmiWidgetKind::OperatorButton {
-                                                momentary,
-                                                pressed,
-                                                ..
-                                            } => {
+                                            HmiWidgetKind::OperatorButton { momentary, .. } => {
+                                                let pressed =
+                                                    self.hmi.pressed_buttons.contains(&widget.id);
                                                 let caption = if *momentary {
-                                                    if *pressed { "HOLDING" } else { "PRESS" }
-                                                } else if *pressed {
+                                                    if pressed { "HOLDING" } else { "PRESS" }
+                                                } else if pressed {
                                                     "LATCHED ON"
                                                 } else {
                                                     "TOGGLE OFF"
                                                 };
-                                                let fill = if *pressed {
+                                                let fill = if pressed {
                                                     colors.accent_sky
                                                 } else {
                                                     colors.bg_low
                                                 };
-                                                let fg = if *pressed {
+                                                let fg = if pressed {
                                                     colors.bg_main
                                                 } else {
                                                     colors.text_heading
@@ -1461,11 +1454,10 @@ impl DendriEditorApp {
                                                     )
                                                 });
                                                 if *momentary {
-                                                    if btn.is_pointer_button_down_on() && !*pressed
-                                                    {
+                                                    if btn.is_pointer_button_down_on() && !pressed {
                                                         button_events.push((w_idx, true));
                                                     } else if !btn.is_pointer_button_down_on()
-                                                        && *pressed
+                                                        && pressed
                                                     {
                                                         button_events.push((w_idx, false));
                                                     }
@@ -1479,7 +1471,13 @@ impl DendriEditorApp {
                                                 unit,
                                                 value,
                                             } => {
-                                                let mut val = *value;
+                                                let mut val = self
+                                                    .hmi
+                                                    .setpoint_values
+                                                    .get(&widget.id)
+                                                    .copied()
+                                                    .unwrap_or(*value)
+                                                    .clamp(*min, *max);
                                                 ui.horizontal(|ui| {
                                                     let res = ui.add(
                                                         egui::Slider::new(&mut val, *min..=*max)
@@ -1569,32 +1567,39 @@ impl DendriEditorApp {
                         }
                     });
                     ui.add_space(6.0);
-                    if !self.hmi.available_bindings.is_empty()
-                        && !matches!(self.hmi.add_kind, WidgetPaletteKind::AlarmList)
+                    let (_, kind) = self.hmi.add_kind.widget_template(&HmiBinding::SystemAlarms);
+                    let project = self.session.project();
+                    let compatible: Vec<_> = self.hmi.available_bindings.iter().enumerate()
+                        .filter(|(_, binding)| project.is_some_and(|project| binding.issue_for(project, &kind).is_none()))
+                        .collect();
+                    if !compatible.iter().any(|(index, _)| *index == self.hmi.add_binding_idx)
+                        && let Some((index, _)) = compatible.first()
                     {
-                        let current_label = self
-                            .hmi
-                            .available_bindings
-                            .get(self.hmi.add_binding_idx)
-                            .map(HmiBinding::display_label)
-                            .unwrap_or_else(|| "Select tag".to_owned());
+                        self.hmi.add_binding_idx = *index;
+                    }
+                    let mut selected = compatible.iter()
+                        .find(|(index, _)| *index == self.hmi.add_binding_idx)
+                        .map(|(_, binding)| *binding);
+                    if !matches!(self.hmi.add_kind, WidgetPaletteKind::AlarmList) {
+                        let current_label = selected.map(HmiBinding::display_label).unwrap_or_else(|| "No compatible tags".to_owned());
                         egui::ComboBox::from_label("Tag")
                             .selected_text(current_label)
                             .show_ui(ui, |ui| {
-                                for (i, binding) in
-                                    self.hmi.available_bindings.iter().enumerate()
-                                {
-                                    ui.selectable_value(
-                                        &mut self.hmi.add_binding_idx,
-                                        i,
+                                for (index, binding) in compatible {
+                                    if ui.selectable_label(
+                                        self.hmi.add_binding_idx == index,
                                         binding.display_label(),
-                                    );
+                                    ).clicked() {
+                                        self.hmi.add_binding_idx = index;
+                                        selected = Some(binding);
+                                    }
                                 }
                             });
                     }
                     ui.add_space(4.0);
-                    if toolbar_btn(ui, "Add widget", colors).clicked() {
-                        self.hmi.add_widget_from_builder();
+                    let add = ui.add_enabled_ui(selected.is_some(), |ui| toolbar_btn(ui, "Add widget", colors));
+                    if add.inner.clicked() && let Some(binding) = selected.cloned() {
+                        self.hmi.add_widget_from_builder(binding);
                     }
                     ui.add_space(10.0);
                     ui.separator();
@@ -1615,6 +1620,25 @@ impl DendriEditorApp {
                             ui.text_edit_singleline(&mut widget.title)
                                 .labelled_by(lbl.id);
                         });
+                        if let Some(project) = self.session.project() {
+                            egui::ComboBox::from_label("Widget binding")
+                                .selected_text(widget.binding.display_label())
+                                .show_ui(ui, |ui| {
+                                    for binding in &self.hmi.available_bindings {
+                                        if binding.issue_for(project, &widget.kind).is_none()
+                                            && ui.selectable_label(
+                                                widget.binding.key() == binding.key(),
+                                                binding.display_label(),
+                                            ).clicked()
+                                        {
+                                            widget.binding = binding.clone();
+                                        }
+                                    }
+                                });
+                            if let Some(issue) = widget.binding.issue_for(project, &widget.kind) {
+                                ui.colored_label(theme::to_color32(colors.status_paused), format!("Binding unavailable: {issue}"));
+                            }
+                        }
                         match &mut widget.kind {
                             HmiWidgetKind::Gauge {
                                 min,
@@ -2122,12 +2146,10 @@ mod tests {
     use crate::prefs::Preferences;
     use dendri_project::load_project_str;
     use dendri_sim_kernel::BoardSnapshot;
-    use std::collections::BTreeSet;
 
     const PLANT_PROJECT: &str = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "Pump Station HMI"
 
@@ -2265,6 +2287,8 @@ profile = "fluid-tank"
         let mut hmi = HmiApp::new();
         hmi.sync_project(1, 1, Some(&project));
 
+        let configured = hmi.to_toml_string().expect("serialize dashboard");
+
         let btn_idx = hmi
             .dashboard
             .widgets
@@ -2304,6 +2328,7 @@ profile = "fluid-tank"
                 normalized: 0.75,
             }]
         );
+        assert_eq!(hmi.to_toml_string().unwrap(), configured);
     }
 
     #[test]
@@ -2314,7 +2339,7 @@ profile = "fluid-tank"
         let before = hmi.dashboard.widgets.len();
 
         hmi.add_kind = WidgetPaletteKind::NumericDisplay;
-        hmi.add_widget_from_builder();
+        hmi.add_widget_from_builder(hmi.available_bindings[0].clone());
         assert_eq!(hmi.dashboard.widgets.len(), before + 1);
 
         let last = hmi.dashboard.widgets.len() - 1;
@@ -2358,6 +2383,98 @@ profile = "fluid-tank"
             .session
             .status_text(Some(crate::session::AppKind::Hmi));
         assert!(status.summary.contains("Builder"), "{status:?}");
-        let _ = BTreeSet::<String>::new();
+    }
+
+    #[test]
+    fn builder_saves_undoes_and_repairs_a_dashboard_in_the_project() {
+        use egui_kittest::kittest::Queryable;
+
+        let starter = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/templates/uno-button-led.toml");
+        let temp = tempfile::tempdir().unwrap();
+        let saved = temp.path().join("dashboard.toml");
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1280.0, 800.0))
+            .build_eframe(|_cc| {
+                let mut app =
+                    DendriEditorApp::with_preferences(Preferences::default(), None, false);
+                app.session.open_path(&starter).unwrap();
+                app.perform(Action::OpenHmi);
+                app
+            });
+        let _ = harness.run_ok();
+        let count = harness.state().hmi.dashboard.widgets.len();
+        let generation = harness.state().session.simulation_generation();
+        harness.get_by_label("Builder").click();
+        let _ = harness.run_ok();
+        assert!(harness.state().session.project().unwrap().hmi.is_none());
+        assert!(!harness.state().session.is_dirty());
+        harness.get_by_label("Add widget").click();
+        let _ = harness.run_ok();
+
+        let app = harness.state_mut();
+        let custom = app.session.project().unwrap().hmi.clone().unwrap();
+        assert_eq!(custom.widgets.len(), count + 1);
+        assert!(app.hmi.binding_issues.is_empty());
+        assert!(app.session.is_dirty());
+        app.live_undo();
+        app.sync_hmi();
+        assert!(app.session.project().unwrap().hmi.is_none());
+        assert_eq!(app.hmi.dashboard.widgets.len(), count);
+        app.live_redo();
+        app.sync_hmi();
+        assert_eq!(&app.hmi.dashboard, custom.as_ref());
+        assert_eq!(app.session.simulation_generation(), generation);
+        app.session.save_as(&saved, |_, _| Ok(())).unwrap();
+        let saved_toml = std::fs::read_to_string(&saved).unwrap();
+        assert!(saved_toml.contains("[hmi]\nversion = 1"));
+        app.session.open_path(&saved).unwrap();
+        app.sync_hmi();
+        assert_eq!(&app.hmi.dashboard, custom.as_ref());
+
+        let mut project = app.session.project().unwrap().clone();
+        project.wires[0].id = "rewired_input".to_owned();
+        app.session.install_project(project);
+        app.sync_hmi();
+        assert_eq!(&app.hmi.dashboard, custom.as_ref());
+        app.live_undo();
+        app.sync_hmi();
+        assert_eq!(&app.hmi.dashboard, custom.as_ref());
+
+        let mut project = app.session.project().unwrap().clone();
+        project.boards[0]
+            .program
+            .hardware
+            .retain(|tag| tag.pin != "D2");
+        app.session.install_project(project);
+        app.hmi.selected_widget = Some(count);
+        let _ = harness.run_ok();
+        assert_eq!(&harness.state().hmi.dashboard, custom.as_ref());
+        assert!(
+            harness
+                .query_by_label("Binding unavailable: I/O tag `uno.D2` was not found")
+                .is_some()
+        );
+        harness.get_by_label("Widget binding").click();
+        let _ = harness.run_ok();
+        harness
+            .get_by_role(egui::accesskit::Role::ListBox)
+            .get_by_label("uno.D13 (LED) (V)")
+            .click();
+        let _ = harness.run_ok();
+
+        let app = harness.state_mut();
+        let rebound = &app.session.project().unwrap().hmi.as_ref().unwrap().widgets[count];
+        assert_eq!(rebound.id, custom.widgets[count].id);
+        assert_eq!(rebound.binding.display_label(), "uno.D13 (LED) (V)");
+        assert!(!app.hmi.binding_issues.contains_key(&rebound.id));
+        app.live_undo();
+        app.sync_hmi();
+        assert_eq!(&app.hmi.dashboard, custom.as_ref());
+        assert!(
+            app.hmi
+                .binding_issues
+                .contains_key(&custom.widgets[count].id)
+        );
     }
 }

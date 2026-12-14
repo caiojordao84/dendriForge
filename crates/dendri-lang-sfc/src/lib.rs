@@ -23,7 +23,8 @@ mod validate;
 
 pub use conformance::feature_matrix_entries;
 pub use projection::{
-    DEFAULT_SCAN_DT_US, MAX_STABILITY_ITERS, project_chart_state_decls, project_chart_to_statements,
+    DEFAULT_SCAN_DT_US, MAX_STABILITY_ITERS, lower_charts_for_text_export,
+    project_chart_state_decls, project_chart_to_statements,
 };
 
 use dendri_ast::{CommentEncoding, CommentStyle};

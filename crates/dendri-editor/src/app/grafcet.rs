@@ -109,13 +109,7 @@ impl Grafcet {
             self.selected = None;
             return;
         };
-        let Some(board_id) = board_id else {
-            self.project = Some(project);
-            self.doc = None;
-            self.selected = None;
-            return;
-        };
-        self.doc = BoardDoc::from_project(&project, board_id);
+        self.doc = BoardDoc::from_project_target(&project, board_id);
         self.project = Some(project);
         self.selected = selected.filter(|id| self.contains(id));
     }
@@ -133,7 +127,10 @@ impl Grafcet {
     }
 
     pub(super) fn board_id(&self) -> Option<&str> {
-        self.doc.as_ref().map(|doc| doc.board.id.as_str())
+        self.doc
+            .as_ref()
+            .filter(|doc| !doc.is_source())
+            .map(|doc| doc.board.id.as_str())
     }
 
     /// Visible rows. `active` maps a chart name to the step names the snapshot marks active.
@@ -269,15 +266,29 @@ impl Grafcet {
                 self.notice = Some(message.clone());
                 return Err(message);
             };
-            let Some(index) = chart_index(&doc.board, self.selected.as_deref()) else {
-                let message = "No grafcet chart".to_owned();
-                self.notice = Some(message.clone());
-                return Err(message);
-            };
-            let Some(pou) = doc.board.program.pous.get(index).cloned() else {
-                let message = "No grafcet chart".to_owned();
-                self.notice = Some(message.clone());
-                return Err(message);
+            let existing = chart_index(&doc.board, self.selected.as_deref())
+                .and_then(|index| doc.board.program.pous.get(index))
+                .cloned();
+            let pou = match existing {
+                Some(pou) => pou,
+                None if doc.is_source() && matches!(change, Change::Initial) => {
+                    super::first_visual_pou(
+                        &doc.board,
+                        fresh_id(&doc.board, &mut self.next_id),
+                        dendri_ast::AuthoringLanguage::Sfc,
+                        "Sequence",
+                        PouBody::Chart(SfcChart {
+                            steps: Vec::new(),
+                            transitions: Vec::new(),
+                            evolve_to_stability: false,
+                        }),
+                    )
+                }
+                None => {
+                    let message = "No grafcet chart".to_owned();
+                    self.notice = Some(message.clone());
+                    return Err(message);
+                }
             };
             let fresh = fresh_id(&doc.board, &mut self.next_id);
             match edited_pou(pou, change, fresh, self.selected.as_deref()) {
@@ -295,16 +306,16 @@ impl Grafcet {
             };
             let ctx = context_for(&doc.board);
             match SyncEngine::new().upsert_pou(doc, pou, &ctx, &catalog) {
-                Ok(_) => Ok(doc.board.clone()),
+                Ok(_) => Ok(()),
                 Err(err) => Err(err.to_string()),
             }
         };
         match saved {
-            Ok(board) => {
+            Ok(()) => {
                 if let Some(project) = self.project.as_mut()
-                    && let Some(slot) = project.boards.iter_mut().find(|item| item.id == board.id)
+                    && let Some(doc) = self.doc.as_ref()
                 {
-                    *slot = board;
+                    doc.write_back_to_project(project);
                 }
                 self.selected = next_selection.filter(|id| self.contains(id));
                 self.updated = true;
@@ -396,7 +407,7 @@ impl DendriEditorApp {
         let board_gen = self.session.board_generation();
         if self.grafcet.bound_generation != generation || self.grafcet.bound_board_gen != board_gen
         {
-            let board = self.session.focused_board_id().map(str::to_owned);
+            let board = self.session.authoring_board_id().map(str::to_owned);
             let project = self.session.project().cloned();
             self.grafcet
                 .attach_with_board_gen(generation, board_gen, project, board.as_deref());
@@ -1928,9 +1939,10 @@ END_SFC_CHART
             span: Span::default(),
         };
         Project {
+            hmi: None,
+            source: None,
             meta: ProjectMeta {
-                schema_version: "2.0".to_owned(),
-                asl_version: "0.1.0".to_owned(),
+                asl_version: dendri_ast::ASL_VERSION.to_owned(),
                 requires: vec!["asl-core@1".to_owned()],
                 name: "chart".to_owned(),
                 author: String::new(),

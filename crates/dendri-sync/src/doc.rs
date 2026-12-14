@@ -4,7 +4,7 @@
 use crate::command::{UndoRedoOutcome, UndoStack};
 use dendri_ast::{
     Board, BoardPresentation, HardwareBinding, LibraryLock, PackLock, PouKind, Project,
-    ProjectMeta, TypeDecl,
+    ProjectMeta, SourceProgram, TypeDecl,
 };
 use dendri_frontend_core::LanguageId;
 use dendri_project::{ProjectError, load_project_str};
@@ -60,6 +60,7 @@ impl DirtyViewBuffer {
 /// - `undo_stack`: unified multi-domain [`UndoStack`] recording atomic [`crate::BoardTransaction`] snapshots.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BoardDoc {
+    source: bool,
     pub revision: u64,
     pub board: Board,
     pub dirty_buffers: BTreeMap<String, DirtyViewBuffer>,
@@ -75,6 +76,7 @@ impl BoardDoc {
     #[must_use]
     pub fn new(board: Board) -> Self {
         Self {
+            source: false,
             revision: 0,
             board,
             dirty_buffers: BTreeMap::new(),
@@ -88,6 +90,7 @@ impl BoardDoc {
     #[must_use]
     pub fn with_max_undo_depth(board: Board, max_depth: usize) -> Self {
         Self {
+            source: false,
             revision: 0,
             board,
             dirty_buffers: BTreeMap::new(),
@@ -102,6 +105,7 @@ impl BoardDoc {
     pub fn from_project(project: &Project, board_id: &str) -> Option<Self> {
         let board = project.boards.iter().find(|b| b.id == board_id)?.clone();
         Some(Self {
+            source: false,
             revision: 0,
             board,
             dirty_buffers: BTreeMap::new(),
@@ -109,6 +113,36 @@ impl BoardDoc {
             libraries: project.libraries.clone(),
             packs: project.packs.clone(),
         })
+    }
+
+    /// Opens the project-level source or an empty source document for first-time editing.
+    #[must_use]
+    pub fn from_source(project: &Project) -> Self {
+        let board = project.source.as_deref().map_or_else(
+            || SourceProgram::default().to_document_board(),
+            SourceProgram::to_document_board,
+        );
+        Self {
+            source: true,
+            libraries: project.libraries.clone(),
+            packs: project.packs.clone(),
+            ..Self::new(board)
+        }
+    }
+
+    /// Opens a selected board, or the project-level source when working without a board.
+    #[must_use]
+    pub fn from_project_target(project: &Project, board_id: Option<&str>) -> Option<Self> {
+        match board_id {
+            Some(id) => Self::from_project(project, id),
+            None => Some(Self::from_source(project)),
+        }
+    }
+
+    /// Whether this document edits project-level source.
+    #[must_use]
+    pub const fn is_source(&self) -> bool {
+        self.source
     }
 
     /// Loads a `.toml` project via `dendri-project` and extracts the [`BoardDoc`] for `board_id`.
@@ -126,7 +160,10 @@ impl BoardDoc {
     ///
     /// Returns `true` if a board with matching `id` was found and updated.
     pub fn write_back_to_project(&self, project: &mut Project) -> bool {
-        if let Some(slot) = project.boards.iter_mut().find(|b| b.id == self.board.id) {
+        if self.source {
+            project.source = Some(Box::new(SourceProgram::from_document_board(&self.board)));
+            true
+        } else if let Some(slot) = project.boards.iter_mut().find(|b| b.id == self.board.id) {
             *slot = self.board.clone();
             true
         } else {
@@ -137,7 +174,11 @@ impl BoardDoc {
     /// Builds a single-board [`Project`] wrapper suitable for static semantic validation via `dendri-validate`.
     #[must_use]
     pub fn to_validation_project(&self) -> Project {
-        build_validation_project(&self.board, &self.libraries, &self.packs)
+        self.validation_project_for(&self.board)
+    }
+
+    pub(crate) fn validation_project_for(&self, candidate: &Board) -> Project {
+        build_validation_project(candidate, self.source, &self.libraries, &self.packs)
     }
 
     /// Runs full `dendri-validate` static semantic checks on the committed `self.board`.
@@ -268,8 +309,9 @@ impl BoardDoc {
 }
 
 /// Wraps a candidate [`Board`] with library/pack locks into a minimal [`Project`] for `dendri-validate`.
-pub(crate) fn build_validation_project(
+fn build_validation_project(
     board: &Board,
+    source: bool,
     libraries: &[LibraryLock],
     packs: &[PackLock],
 ) -> Project {
@@ -295,9 +337,10 @@ pub(crate) fn build_validation_project(
         requires.push("asl-oop@1".to_owned());
     }
     Project {
+        hmi: None,
+        source: source.then(|| Box::new(SourceProgram::from_document_board(board))),
         meta: ProjectMeta {
-            schema_version: "2.0".to_owned(),
-            asl_version: "0.1.0".to_owned(),
+            asl_version: dendri_ast::ASL_VERSION.to_owned(),
             requires,
             name: format!("sync_{}", board.id),
             author: String::new(),
@@ -306,7 +349,11 @@ pub(crate) fn build_validation_project(
         libraries: libraries.to_vec(),
         packs: packs.to_vec(),
         comments: Vec::new(),
-        boards: vec![board.clone()],
+        boards: if source {
+            Vec::new()
+        } else {
+            vec![board.clone()]
+        },
         components: Vec::new(),
         wires: Vec::new(),
     }

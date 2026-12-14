@@ -751,6 +751,8 @@ fn infer_expr_type(
                 BinaryOp::Mul
                 | BinaryOp::Div
                 | BinaryOp::Mod
+                | BinaryOp::FloorDiv
+                | BinaryOp::FloorMod
                 | BinaryOp::Add
                 | BinaryOp::Sub
                 | BinaryOp::Shl

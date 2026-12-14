@@ -11,9 +11,13 @@ description = "Headless pure-Rust SPICE-class Modified Nodal Analysis (MNA) mixe
 [lints]
 workspace = true
 
+[features]
+performance-benchmarks = []
+
 [dependencies]
 dendri-ast = { workspace = true }
 dendri-sim-kernel = { workspace = true }
+dendri-validate = { workspace = true }
 dendri-vm = { workspace = true }
 libm = { workspace = true }
 serde = { workspace = true }

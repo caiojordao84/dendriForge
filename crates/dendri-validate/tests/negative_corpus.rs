@@ -150,11 +150,30 @@ fn every_single_frozen_error_code_has_a_real_producer_fixture() {
 }
 
 #[test]
+fn both_validation_gates_require_a_supported_asl_version() {
+    let source = include_str!("../../../assets/templates/uno-button-led.toml");
+    let mut project = load_project_str(source, None).unwrap();
+    let catalog = MemoryProfileCatalog::builtin_reference();
+    let options = ValidateOptions::default();
+    let (_, validated) = dendri_validate::validate_for_execution(&project, &catalog, &options);
+    assert!(validated.is_some());
+
+    project.meta.asl_version = "0.1.1".to_owned();
+    let expected = project.meta.incompatible_version().unwrap();
+    let diagnostics = validate_project(&project, &catalog, &options);
+    let (execution, validated) =
+        dendri_validate::validate_for_execution(&project, &catalog, &options);
+    assert_eq!(expected.code, ErrorCode::ErrUnsupportedVersion);
+    assert!(diagnostics.all().contains(&expected));
+    assert!(execution.all().contains(&expected));
+    assert!(validated.is_none());
+}
+
+#[test]
 fn utf8_serial_uart_strings_never_trigger_display_charset_error() {
     let toml = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "UartUtf8Ok"
 
@@ -201,8 +220,7 @@ fn c5_comment_field_and_unknown_key_negative_checks() {
     // 1. Forbidden token_ordinal on non-inner placement
     let extra_ordinal = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "C5"
 
@@ -237,8 +255,7 @@ origin = { language = "cpp", style = "line" }
     // 2. Non-node comment with placement = "leading" (only header/body allowed)
     let bad_proj_placement = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "C5"
 
@@ -260,8 +277,7 @@ origin = { language = "asl", style = "visual" }
     // 3. Unknown key inside [[comments]] rejected by deny_unknown_fields
     let unknown_comment_key = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "C5"
 
@@ -303,8 +319,7 @@ fn allow_foreign_flag_permits_cross_language_export_cleanly() {
 fn clean_valid_multi_board_project_passes_with_zero_diagnostics() {
     let toml = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "CleanCell"
 

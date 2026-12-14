@@ -23,7 +23,7 @@ use dendri_circuit::{
 };
 use dendri_project::load_project_str;
 use dendri_sim_kernel::{ElectricalBackend, InputTimeline, KernelConfig, SimKernel};
-use dendri_vm::Value;
+use dendri_vm::{ElectricalDigitalLevel, Value};
 
 /// Independent closed-form Newton oracle for a series resistor + Shockley diode driven by `v_src`:
 /// `V_src = (R_series + R_s) * I + N * V_T * ln(I / I_s + 1)`
@@ -44,11 +44,60 @@ fn shockley_series_current_oracle(v_src: f64, r_series: f64, led: &DiodeParams) 
 }
 
 #[test]
+fn starter_uno_button_led_follows_actuation_within_two_milliseconds() {
+    let template = include_str!("../../../assets/templates/uno-button-led.toml");
+    let project = load_project_str(template, None).unwrap();
+    let mut timeline = InputTimeline::new();
+    timeline.push_digital(10_000, "pb_btn", "ACTUATE", ElectricalDigitalLevel::High);
+    timeline.push_digital(30_000, "pb_btn", "ACTUATE", ElectricalDigitalLevel::Low);
+    let backend = SpiceCircuitBackend::from_project_headless(&project).unwrap();
+    let mut kernel = SimKernel::with_backend(
+        &project,
+        KernelConfig::default(),
+        timeline,
+        Box::new(backend),
+    )
+    .unwrap();
+    let mut probes = SpiceCircuitBackend::from_project_headless(&project).unwrap();
+    let uno = arduino_uno_r3_electrical();
+    let expected_current = shockley_series_current_oracle(
+        uno.logic_high_v,
+        uno.pin_r_out_ohm + 330.0,
+        &DiodeParams::led_red(),
+    );
+
+    for (time_us, on) in [
+        (9_999, false),
+        (12_000, true),
+        (29_999, true),
+        (32_000, false),
+    ] {
+        kernel.run_until(time_us).unwrap();
+        let snapshot = kernel.snapshot();
+        let d13 = snapshot.boards["uno"].digital_outputs["D13"];
+        assert_eq!(d13, on, "D13 at {time_us} µs");
+        probes.set_board_digital_out("uno", "D13", d13);
+        probes.solve_at(time_us);
+        let current = probes.circuit().component_current("led_status");
+        let led = probes.circuit().visual_state("led_status");
+        if on {
+            assert!((current - expected_current).abs() / expected_current < 0.001);
+            assert!(led.luminosity > 0.3);
+        } else {
+            assert!(current.abs() < 1e-6);
+            assert!(led.luminosity < 1e-3);
+        }
+        assert!(!led.burned);
+        assert!(probes.all_faults().is_empty());
+        assert_eq!(kernel.electrical_failures().count(), 0);
+    }
+}
+
+#[test]
 fn scenario1_maker_kit_uno_tactile_pullup_resistor_led_matches_shockley_oracle() {
     let toml = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "CoreKitMakerTactileLed"
 
@@ -200,8 +249,7 @@ signal = "ground"
 fn scenario2_plc_start_stop_seal_in_with_composite_24v_pilot_lamp() {
     let toml = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "CoreKitPlcStartStopPilotLamp"
 
@@ -411,8 +459,7 @@ fn scenario3_maker_uno_potentiometer_matches_voltage_divider_and_adc_oracle() {
         let toml = format!(
             r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "CoreKitPotentiometerAdc"
 
@@ -534,8 +581,7 @@ fn scenario4_plc_4_20ma_pressure_loop_with_500_ohm_shunt_matches_27648_oracle() 
         let toml = format!(
             r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "CoreKitPlcPressure4to20mA"
 

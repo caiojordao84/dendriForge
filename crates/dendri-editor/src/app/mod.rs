@@ -4,6 +4,7 @@ mod chrome;
 mod code;
 mod console;
 mod copilot;
+mod copilot_transport;
 mod files;
 mod grafcet;
 mod highlight;
@@ -39,12 +40,95 @@ enum Boot {
 }
 
 enum FileRequest {
+    New,
     Open,
     Save,
     SaveAs,
     Import,
     ImportFolder,
     PickTemplate,
+}
+
+enum ProjectSwitch {
+    New,
+    Open(PathBuf),
+    Reload,
+    ImportFolder(PathBuf),
+    Quit,
+}
+
+#[derive(Clone, Copy)]
+enum SimulationStart {
+    Play,
+    Step,
+}
+
+struct BoardPicker {
+    start: Option<SimulationStart>,
+    use_project_code: bool,
+    error: Option<String>,
+}
+
+fn first_visual_pou(
+    board: &dendri_ast::Board,
+    id: dendri_ast::NodeId,
+    preferred_view: dendri_ast::AuthoringLanguage,
+    name: &str,
+    body: dendri_ast::PouBody,
+) -> dendri_ast::Pou {
+    use dendri_ast::{ObKind, Pou, PouKind};
+    let pous = board.program.pous.iter().chain(
+        board
+            .program
+            .modules
+            .iter()
+            .flat_map(|module| module.pous.iter()),
+    );
+    let has_main = pous
+        .clone()
+        .any(|pou| matches!(pou.kind, PouKind::Ob { ob: ObKind::Main }));
+    let (name, kind) = if has_main
+        || pous
+            .clone()
+            .any(|pou| pou.name.eq_ignore_ascii_case("OB_MAIN"))
+    {
+        let names = pous
+            .map(|pou| pou.name.to_ascii_lowercase())
+            .collect::<BTreeSet<_>>();
+        let name = std::iter::once(name.to_owned())
+            .chain((2..).map(|suffix| format!("{name}_{suffix}")))
+            .find(|candidate| !names.contains(&candidate.to_ascii_lowercase()))
+            .unwrap_or_else(|| format!("{name}_{}", id.as_str()));
+        (name, PouKind::Fb)
+    } else {
+        ("OB_MAIN".to_owned(), PouKind::Ob { ob: ObKind::Main })
+    };
+    Pou {
+        id,
+        name,
+        kind,
+        preferred_view: Some(preferred_view),
+        params: Vec::new(),
+        locals: Vec::new(),
+        body,
+        span: dendri_span::Span::default(),
+    }
+}
+
+fn record_save_backup(
+    path: &Path,
+    bytes: &[u8],
+    keep: u32,
+) -> Result<(), dendri_project::ProjectError> {
+    let failed = |message| dendri_project::ProjectError::Io {
+        path: path.display().to_string(),
+        source: std::io::Error::other(message),
+    };
+    let data_dir = platform_data_dir()
+        .ok_or_else(|| failed("project backup directory is unavailable".to_owned()))?;
+    dendri_files::record_backup(&data_dir, &path.display().to_string(), bytes, keep)
+        .map(|_| ())
+        .map_err(|error| failed(format!("could not back up previous revision: {error}")))
 }
 
 /// Native workstation shell. Geometry comes from [`Shell`]; this type draws it.
@@ -60,6 +144,9 @@ pub struct DendriEditorApp {
     last_title: String,
     last_bounds: Option<(i32, i32)>,
     pending: Option<FileRequest>,
+    pending_switch: Option<ProjectSwitch>,
+    board_picker: Option<BoardPicker>,
+    closing: bool,
     simulation: simulation::Simulation,
     live: live::LiveSim,
     code: code::CodeStudio,
@@ -141,6 +228,9 @@ impl DendriEditorApp {
             last_title: String::new(),
             last_bounds: None,
             pending: None,
+            pending_switch: None,
+            board_picker: None,
+            closing: false,
             simulation: simulation::Simulation::new(),
             live: live::LiveSim::new(),
             code: code::CodeStudio::new(),
@@ -435,7 +525,15 @@ impl eframe::App for DendriEditorApp {
         if let Some(toast) = self.files.take_toast() {
             self.push_toast(&toast);
         }
-        self.handle_keys(ui.ctx());
+        let close_requested = ui.ctx().input(|input| input.viewport().close_requested());
+        if close_requested && !self.closing && self.has_unsaved_work(true) {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.pending_switch = Some(ProjectSwitch::Quit);
+        }
+        if self.pending_switch.is_none() && self.board_picker.is_none() {
+            self.handle_keys(ui.ctx());
+        }
         if let Boot::Failed(err) = &self.boot {
             ui.label(format!("The window manager did not start: {err}"));
             return;
@@ -446,6 +544,10 @@ impl eframe::App for DendriEditorApp {
         self.workspace(ui);
         self.publish_title(ui.ctx());
         self.run_pending();
+        self.confirm_project_switch(ui.ctx());
+        if self.pending_switch.is_none() {
+            self.pick_simulation_board(ui.ctx());
+        }
     }
 }
 
@@ -568,6 +670,7 @@ impl DendriEditorApp {
 
     fn perform(&mut self, action: Action) {
         match action {
+            Action::New => self.pending = Some(FileRequest::New),
             Action::Open => self.pending = Some(FileRequest::Open),
             Action::Save => self.pending = Some(FileRequest::Save),
             Action::SaveAs => self.pending = Some(FileRequest::SaveAs),
@@ -927,7 +1030,7 @@ impl DendriEditorApp {
         if let Some(ctx) = ctx {
             self.live.set_repaint(ctx.clone());
         }
-        let generation = self.session.project_generation();
+        let generation = self.session.simulation_generation();
         if self.live.generation() != generation {
             let had_prior = self.live.generation() != u64::MAX;
             let running = self.session.run_state() == crate::session::RunState::Running;
@@ -976,14 +1079,39 @@ impl DendriEditorApp {
         }
     }
 
-    fn live_play(&mut self) {
-        if self.session.project().is_none() {
+    fn request_simulation_start(&mut self, start: SimulationStart) {
+        let Some(project) = self.session.project() else {
             self.notice = Some("no open project".to_owned());
             return;
+        };
+        let running_project_code =
+            self.session.authoring_board_id().is_none() && project.source.is_some();
+        if running_project_code || (project.boards.is_empty() && project.components.is_empty()) {
+            self.open_board_picker(Some(start));
+        } else {
+            self.start_simulation(start);
         }
-        self.session.play();
-        self.poll_live(None);
-        self.live.play();
+    }
+
+    fn start_simulation(&mut self, start: SimulationStart) {
+        self.notice = None;
+        match start {
+            SimulationStart::Play => {
+                self.session.play();
+                self.poll_live(None);
+                self.live.play();
+            }
+            SimulationStart::Step => {
+                self.session.step();
+                self.session.pause();
+                self.poll_live(None);
+                self.live.step();
+            }
+        }
+    }
+
+    fn live_play(&mut self) {
+        self.request_simulation_start(SimulationStart::Play);
     }
 
     fn live_pause(&mut self) {
@@ -997,14 +1125,7 @@ impl DendriEditorApp {
     }
 
     fn live_step(&mut self) {
-        if self.session.project().is_none() {
-            self.notice = Some("no open project".to_owned());
-            return;
-        }
-        self.session.step();
-        self.session.pause();
-        self.poll_live(None);
-        self.live.step();
+        self.request_simulation_start(SimulationStart::Step);
     }
 
     fn live_reset(&mut self) {
@@ -1026,26 +1147,17 @@ impl DendriEditorApp {
             return;
         };
         match request {
+            FileRequest::New => self.request_project_switch(ProjectSwitch::New),
             FileRequest::Open => {
                 if let Some(path) = pick_open() {
-                    let result = self.session.open_path(&path);
-                    self.note_open(result);
+                    self.request_project_switch(ProjectSwitch::Open(path));
                 }
             }
             FileRequest::Save => {
-                if self.session.path().is_some() {
-                    let result = self.session.save();
-                    self.note_session(result);
-                } else if let Some(path) = pick_save(&self.session.suggested_file_name()) {
-                    let result = self.session.save_as(&path);
-                    self.note_session(result);
-                }
+                self.save_active_project(false);
             }
             FileRequest::SaveAs => {
-                if let Some(path) = pick_save(&self.session.suggested_file_name()) {
-                    let result = self.session.save_as(&path);
-                    self.note_session(result);
-                }
+                self.save_active_project(true);
             }
             FileRequest::Import => {
                 if let Some(path) = pick_source() {
@@ -1054,7 +1166,7 @@ impl DendriEditorApp {
             }
             FileRequest::ImportFolder => {
                 if let Some(dir) = pick_folder() {
-                    let _ = self.import_folder(&dir);
+                    self.request_project_switch(ProjectSwitch::ImportFolder(dir));
                 }
             }
             FileRequest::PickTemplate => {
@@ -1062,6 +1174,91 @@ impl DendriEditorApp {
                     self.files.set_template(path);
                     let _ = self.files.new_from_held_template(true);
                 }
+            }
+        }
+    }
+
+    fn save_active_project(&mut self, save_as: bool) -> bool {
+        let backups = self.prefs.backup_count;
+        let archive = |path: &Path, bytes: &[u8]| record_save_backup(path, bytes, backups);
+        let result = if !save_as && self.session.path().is_some() {
+            self.session.save(archive)
+        } else if let Some(path) = pick_save(&self.session.suggested_file_name()) {
+            self.session.save_as(&path, archive)
+        } else {
+            return false;
+        };
+        let saved = result.is_ok();
+        self.note_session(result);
+        // Move the draft identity before any subsequent transition to a different project.
+        if saved {
+            self.sync_code();
+        }
+        saved
+    }
+
+    fn has_unsaved_work(&self, quitting: bool) -> bool {
+        self.session.is_dirty() || self.code.has_pending_drafts(quitting)
+    }
+
+    fn request_project_switch(&mut self, request: ProjectSwitch) {
+        if self.has_unsaved_work(false) {
+            self.pending_switch = Some(request);
+        } else {
+            self.switch_project(request);
+        }
+    }
+
+    fn switch_project(&mut self, request: ProjectSwitch) {
+        self.board_picker = None;
+        match request {
+            ProjectSwitch::New => {
+                self.session.new_project();
+                self.files.acknowledge(None);
+                self.notice = None;
+                self.push_toast("New project");
+            }
+            ProjectSwitch::Open(path) => {
+                let result = self.session.open_path(&path);
+                self.note_open(result);
+            }
+            ProjectSwitch::Reload => {
+                let _ = self.reload_disk();
+            }
+            ProjectSwitch::ImportFolder(path) => {
+                let _ = self.import_folder(&path);
+            }
+            ProjectSwitch::Quit => self.closing = true,
+        }
+    }
+
+    fn confirm_project_switch(&mut self, ctx: &egui::Context) {
+        if self.pending_switch.is_none() {
+            return;
+        }
+        let result = egui::Modal::new(egui::Id::unique("confirm_project_switch")).show(ctx, |ui| {
+            ui.heading("Unsaved work");
+            if matches!(self.pending_switch, Some(ProjectSwitch::Quit)) {
+                ui.label("Closing the application discards unsaved edits and code drafts.");
+            } else {
+                ui.label("Switching projects discards unsaved project edits. Drafts for saved projects can be reopened in this session.");
+            }
+            ui.horizontal(|ui| {
+                let cancel = ui.button("Cancel").clicked();
+                let save = ui.button("Save project and continue").clicked();
+                let discard = ui.button("Continue without saving").clicked();
+                (cancel, save, discard)
+            }).inner
+        });
+        let (cancel, save, discard) = result.inner;
+        if cancel || result.should_close() {
+            self.pending_switch = None;
+        } else if (discard || (save && self.save_active_project(false)))
+            && let Some(request) = self.pending_switch.take()
+        {
+            self.switch_project(request);
+            if self.closing {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
     }
@@ -1100,20 +1297,6 @@ impl DendriEditorApp {
         }
     }
 
-    fn record_save_backup(&self, path: Option<&std::path::Path>) {
-        let Some(path) = path else {
-            return;
-        };
-        let Some(data_dir) = platform_data_dir() else {
-            return;
-        };
-        let Ok(bytes) = std::fs::read(path) else {
-            return;
-        };
-        let key = path.display().to_string();
-        let _ = dendri_files::record_backup(&data_dir, &key, &bytes, self.prefs.backup_count);
-    }
-
     fn note_open(&mut self, result: Result<(), SessionError>) {
         match result {
             Ok(()) => {
@@ -1134,10 +1317,21 @@ impl DendriEditorApp {
                 self.notice = None;
                 let path = self.session.path().map(std::path::Path::to_path_buf);
                 self.files.acknowledge(path.as_deref());
-                self.record_save_backup(path.as_deref());
                 self.push_toast("Saved");
             }
-            Err(err) => self.notice = Some(err.to_string()),
+            Err(err) => {
+                if let SessionError::Project(dendri_project::ProjectError::RevisionConflict(target)) =
+                    &err
+                    && self.session.path().is_some_and(|path| {
+                        path == Path::new(target)
+                            || std::fs::canonicalize(path)
+                                .is_ok_and(|path| path == Path::new(target))
+                    })
+                {
+                    self.files.mark_conflict(&err.to_string());
+                }
+                self.notice = Some(err.to_string());
+            }
         }
     }
 
@@ -1221,6 +1415,7 @@ fn egui_key(key: Key) -> egui::Key {
         Key::E => egui::Key::E,
         Key::F => egui::Key::F,
         Key::M => egui::Key::M,
+        Key::N => egui::Key::N,
         Key::O => egui::Key::O,
         Key::Q => egui::Key::Q,
         Key::S => egui::Key::S,
@@ -1266,7 +1461,7 @@ pub(super) fn px_delta(value: f32) -> i32 {
 }
 
 impl Key {
-    const ALL: [Self; 36] = [
+    const ALL: [Self; 37] = [
         Self::Digit1,
         Self::Digit2,
         Self::Digit3,
@@ -1281,6 +1476,7 @@ impl Key {
         Self::E,
         Self::F,
         Self::M,
+        Self::N,
         Self::O,
         Self::Q,
         Self::S,
@@ -1315,6 +1511,126 @@ mod tests {
 
     fn app() -> DendriEditorApp {
         DendriEditorApp::with_preferences(Preferences::default(), None, false)
+    }
+
+    #[test]
+    fn new_blank_project_works_from_shortcut_file_menu_and_files() {
+        use egui_kittest::kittest::Queryable;
+
+        let template = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/templates/uno-button-led.toml");
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1280.0, 800.0))
+            .build_eframe(|_cc| {
+                let mut app = app();
+                app.session.open_path(&template).unwrap();
+                let mut edited = app.session.project().unwrap().clone();
+                edited.meta.name = "Unsaved name".to_owned();
+                app.session.install_project(edited);
+                app
+            });
+        let assert_blank = |app: &DendriEditorApp| {
+            let project = app.session.project().unwrap();
+            assert!(
+                project.boards.is_empty()
+                    && project.components.is_empty()
+                    && project.wires.is_empty()
+            );
+            assert!(app.session.path().is_none());
+            assert!(app.session.board_profile().is_none());
+        };
+        let _ = harness.run_ok();
+        let shortcut = egui::Modifiers {
+            command: true,
+            ctrl: true,
+            ..Default::default()
+        };
+        harness.key_press_modifiers(shortcut, egui::Key::N);
+        let _ = harness.run_ok();
+        harness.get_by_label("Cancel").click();
+        let _ = harness.run_ok();
+        assert_eq!(harness.state().session.project_name(), "Unsaved name");
+        assert!(harness.state().session.is_dirty());
+        harness.key_press_modifiers(shortcut, egui::Key::N);
+        let _ = harness.run_ok();
+        harness.get_by_label("Continue without saving").click();
+        let _ = harness.run_ok();
+        assert_blank(harness.state());
+
+        harness.state_mut().session.open_path(&template).unwrap();
+        let _ = harness.run_ok();
+        harness.get_by_label("File").click();
+        let _ = harness.run_ok();
+        assert!(harness.query_by_label("New from Template…").is_some());
+        harness.get_by_label("New").click();
+        let _ = harness.run_ok();
+        assert_blank(harness.state());
+
+        let editor = harness.state_mut();
+        editor.session.open_path(&template).unwrap();
+        editor.perform(Action::OpenFiles);
+        let _ = harness.run_ok();
+        harness.get_by_label("New").click();
+        let _ = harness.run_ok();
+        assert_blank(harness.state());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blank.toml");
+        harness
+            .state_mut()
+            .session
+            .save_as(&path, |_, _| unreachable!())
+            .unwrap();
+        let mut reopened = app();
+        reopened.session.open_path(&path).unwrap();
+        assert_eq!(
+            harness.state().session.project(),
+            reopened.session.project()
+        );
+    }
+
+    #[test]
+    fn play_blocks_unsafe_parameters_and_keeps_the_open_project_editable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("invalid.toml");
+        let template = include_str!("../../../../assets/templates/esp32-micropython-blink.toml");
+        for invalid in ["220 Ohm", "-1"] {
+            let text = template.replace(r#"r_ohm = "220""#, &format!(r#"r_ohm = "{invalid}""#));
+            std::fs::write(&path, text).unwrap();
+            let mut app = app();
+            app.session.open_path(&path).expect("schema still opens");
+            app.perform(Action::Play);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while app.notice.is_none() && Instant::now() < deadline {
+                app.poll_live(None);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                app.notice
+                    .as_deref()
+                    .is_some_and(|s| s.contains("ERR_TYPE_MISMATCH") && s.contains("r_ohm"))
+            );
+            assert_eq!(app.session.run_state(), crate::session::RunState::Paused);
+            assert_eq!(app.session.status_text(None).clock, "00:00:00.000");
+            let mut repaired = app.session.project().unwrap().clone();
+            repaired
+                .components
+                .iter_mut()
+                .find(|c| c.profile == "resistor")
+                .unwrap()
+                .params
+                .insert("r_ohm".to_owned(), "220".to_owned());
+            app.session.install_project(repaired);
+            assert!(app.session.is_dirty());
+            app.perform(Action::Step);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while app.session.status_text(None).clock == "00:00:00.000" && Instant::now() < deadline
+            {
+                app.poll_live(None);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_ne!(app.session.status_text(None).clock, "00:00:00.000");
+            assert!(app.notice.is_none(), "{:?}", app.notice);
+        }
     }
 
     #[test]
@@ -1781,8 +2097,7 @@ mod tests {
     fn switching_focused_board_updates_code_ladder_and_grafcet() {
         let fixture = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "MultiBoard"
 
@@ -1926,9 +2241,21 @@ scan_period_us = 10000
             sym_hdr.right() < src_hdr.left(),
             "Symbol outline overlapped C++ source: sym={sym_hdr:?} src={src_hdr:?}"
         );
+        let source = harness.state().code.editor_text();
+        let viewport = harness
+            .output()
+            .shapes
+            .iter()
+            .find_map(|clipped| {
+                if let egui::Shape::Text(text) = &clipped.shape {
+                    return (text.galley.text() == source).then_some(clipped.clip_rect);
+                }
+                None
+            })
+            .expect("clipped source buffer");
         assert!(
-            diag_tab.top() > src_hdr.bottom() + 40.0,
-            "Diagnostics did not sit below editor: src={src_hdr:?} diag={diag_tab:?}"
+            diag_tab.top() >= viewport.bottom() - 0.5,
+            "Diagnostics overlap the visible editor: viewport={viewport:?} diag={diag_tab:?}"
         );
     }
 

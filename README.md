@@ -2,9 +2,7 @@
 
 **A deterministic, 100% pure-Rust embedded & industrial automation simulation platform and desktop workstation OS unifying MCUs, PLCs, six textual/visual languages, SPICE-class electrical co-simulation, multi-domain physics, HMI/SCADA dashboards, and validated AI assistance under ASL (Abstract Syntax Language).**
 
-`dendriForge` is built around **ASL** in a dual role:
-1. **Foundation Stone:** Single strictly-typed executable intermediate representation (IR) driving the deterministic multi-board VM, static validator, and single-file `.toml` project format.
-2. **Rosetta Stone:** Lossless bidirectional bridge across embedded and industrial paradigms — **C++ (Arduino subset)**, **IEC 61131-3 Structured Text (ST)**, **Ladder Diagram (LD)**, **GRAFCET / SFC**, **MicroPython**, and **Rust (Dendri HAL)**, plus `asl-oop@1` interfaces/methods/traits.
+ASL is the typed representation used by the project format, static validator and simulator. The six frontends cover subsets of C++ (Arduino), IEC Structured Text, Ladder Diagram, GRAFCET/SFC, MicroPython and Rust (Dendri HAL).
 
 ---
 
@@ -23,6 +21,16 @@ cargo run -q -p dendri-cli -- sim assets/templates/esp32-micropython-blink.toml 
 cargo run -q -p dendri-cli -- sim assets/templates/pico-rust-adc-pwm.toml --spice --duration-ms 50
 ```
 
+On first launch, **Uno button LED** opens with the circuit wired. In Simulation, select **Play** and click the pushbutton on the bench to light the D13 LED. Click it again to release the button.
+
+### Compatibility
+
+`dendri translate --help` and `dendri roundtrip --help` list the six language values. `--board` sets the profile used for both parsing and emission. When omitted, the source language selects Uno for C++, the open PLC for ST, Ladder and SFC, or ESP32 for MicroPython and Rust.
+
+`roundtrip` checks the same-language ASL and comment contract. Translation depends on whether the target frontend can represent each construct. Ladder and SFC accept conservative lifts, and their projections to text have frontend-specific limits. Same-language export preserves supported `Foreign` nodes. For cross-language export, `--allow-foreign` emits explicit markers where translation is unavailable. See the [language feature matrix](docs/lbc/feature-matrix.md).
+
+Projects declare `asl_version = "0.0.1"` and list capabilities such as `asl-core@1` and `asl-oop@1` in `requires`. The loader checks the ASL version on open, and the validator checks the version and capabilities before execution. See the [version and migration policy](docs/architecture/01-asl-ir-and-project-schema.md#64-project-version-acceptance-and-migration).
+
 ---
 
 ## Normative Architecture Specifications (`docs/architecture/` & `docs/ui/`)
@@ -32,7 +40,7 @@ All design decisions, formal schemas, contracts, and phased gates live in author
 | Document | Scope |
 |---|---|
 | [`00-overview-and-adrs.md`](docs/architecture/00-overview-and-adrs.md) | Product vision, Guiding Principles (`P1–P6`), 7 Engineering Invariants, ADR-001..ADR-030 |
-| [`01-asl-ir-and-project-schema.md`](docs/architecture/01-asl-ir-and-project-schema.md) | ASL v2 type system, `M = 10⁹` numeric contract, OBs/POUs (`Network`/`Chart`), `asl-oop@1`, modules/packs/`Foreign`, verbatim comments, Pratt expressions & 45 frozen diagnostic codes |
+| [`01-asl-ir-and-project-schema.md`](docs/architecture/01-asl-ir-and-project-schema.md) | ASL type system, `M = 10⁹` numeric contract, OBs/POUs (`Network`/`Chart`), `asl-oop@1`, modules/packs/`Foreign`, verbatim comments, Pratt expressions & 45 frozen diagnostic codes |
 | [`02-simulation-and-electrical-engine.md`](docs/architecture/02-simulation-and-electrical-engine.md) | Cycle-based microsecond kernel, SPICE-class event + transient MNA solver, physical-topology bus fabric & pluggable physics |
 | [`03-asset-and-profile-contract.md`](docs/architecture/03-asset-and-profile-contract.md) | 48×48 px grid, 8 px semantic `<g id="df-pins">`, original IEC 60617-style dual-view SVGs, provenance, sanitization & `dendri asset-check` |
 | [`04-frontends-visual-and-sync.md`](docs/architecture/04-frontends-visual-and-sync.md) | Pure-Rust frontend core (zero C FFI), Language Binding Contracts (LBCs), structural Ladder/GRAFCET, `dendri-sync` & Horizon Appendix |
@@ -50,14 +58,14 @@ The active milestone is tracked in [`docs/milestone.toml`](docs/milestone.toml) 
 - `crates/dendri-theme` — Pure-Rust **A11Y Slate** Dark & Light palettes (`ThemeMode::{System, Dark, Light}`), 12 semantic `df-pin-*` classes, and automated WCAG 2.1 contrast verification (`AAA >= 7:1`).
 - `crates/dendri-stdlib` — Domain-split standard library (`std.iec.*` vs `std.arduino.*`, `std.plc.*`, `std.mpy.*`, `std.rust.*`) and live validated `assets/standards.toml` registry.
 
-### Layer 1 — ASL v2 IR, Expressions, Project Schema & Validator
-- `crates/dendri-ast` — Canonical typed ASL v2 IR (`PouBody::{Statements, Network, Chart}`, fixed-width types, `asl-oop@1` interfaces/implements/methods, `M = 10⁹` numeric `Codec` & `ChannelBand`, verbatim comments, assumptions, modules/packs/3-level `Foreign`, multi-board `Project`).
+### Layer 1 — ASL IR, Expressions, Project Schema & Validator
+- `crates/dendri-ast` — Canonical typed ASL IR (`PouBody::{Statements, Network, Chart}`, fixed-width types, `asl-oop@1` interfaces/implements/methods, `M = 10⁹` numeric `Codec` & `ChannelBand`, verbatim comments, assumptions, modules/packs/3-level `Foreign`, multi-board `Project`).
 - `crates/dendri-expr` — Official 11-level Pratt expression parser & lossless canonical printer (`proptest`-verified `parse(print(e)) == e`).
 - `crates/dendri-project` — Strict single-file v2 `.toml` loader (`#[serde(deny_unknown_fields)]`), canonical serializer, and atomic disk persistence (`write temp -> sync -> rename`).
 - `crates/dendri-validate` — Full static typechecker, codec/band/comment/module/capability/`asl-oop@1`/OB/ISR/wiring validator with all **45 / 45 frozen `ErrorCode` variants live**.
 
 ### Layer 2 — Deterministic Multi-Board VM, Co-Simulation Kernel & SPICE-Class MNA Solver
-- `crates/dendri-vm` — Cycle-accurate ASL v2 virtual machine (`fiber_cycles`/`clock_hz` in exact 128-bit arithmetic, `libm` transcendentals, ordered `BTreeMap` state, `INDETERMINATE` policy, lexical frames, polymorphic `asl-oop@1` dispatch, IEC 61131-3 FBs `TON`/`TOF`/`TP`/`CTU`/`CTD`/`CTUD`/`R_TRIG`/`F_TRIG`/`SR`/`RS`, OBs `OB100`/`OB1`/`OB30`/`OB40`/`OB50`, load-time `Network`/`Chart` lowering, cooperative `WAIT_TIME` yield/resume, certified default codecs).
+- `crates/dendri-vm` — Cycle-accurate ASL virtual machine (`fiber_cycles`/`clock_hz` in exact 128-bit arithmetic, `libm` transcendentals, ordered `BTreeMap` state, `INDETERMINATE` policy, lexical frames, polymorphic `asl-oop@1` dispatch, IEC 61131-3 FBs `TON`/`TOF`/`TP`/`CTU`/`CTD`/`CTUD`/`R_TRIG`/`F_TRIG`/`SR`/`RS`, OBs `OB100`/`OB1`/`OB30`/`OB40`/`OB50`, load-time `Network`/`Chart` lowering, cooperative `WAIT_TIME` yield/resume, certified default codecs).
 - `crates/dendri-sim-kernel` — Deterministic microsecond (`u64 time_us`) discrete-event orchestrator supporting heterogeneous multi-board co-simulation (`Cooperative` + `PlcScan`), pluggable `ElectricalBackend`, `InputTimeline` replay, and decoupled `SimWorker` thread.
 - `crates/dendri-circuit` — Headless pure-Rust SPICE-class MNA mixed-signal electrical solver (DC/AC/Transient, Shockley diodes/LEDs/Zeners, BJT/MOSFET/Optocoupler/IGBT/SCR/TRIAC/SSR/H-Bridge, AVR PWM `DEF-001`, analytical accuracy `< 0.1%`).
 - `crates/dendri-bus` — Physical-topology virtual bus fabric (`UartBus`, `I2cBus`, `SpiBus`, `ModbusNetwork` TCP `FC1..=FC6`, `FC15`, `FC16`).

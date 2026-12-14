@@ -15,24 +15,43 @@
 - **Horizon (Non-Normative):** Robotic languages (`asl-motion`, `DEF-005`) and long-tail languages are **outside normative scope** (see [Appendix A](#appendix-a--non-normative-horizon-notes)). ASL MUST NOT foreclose them: versioned `requires` capability modules and the non-exhaustive `ExecutionKind` enum preserve forward extensibility.
 
 ### 1.2 Pure-Rust Frontend Infrastructure (`dendri-frontend-core`, Zero C `tree-sitter` FFI)
-1. **100% Pure Rust Toolchain & Portability:** Zero C compiler / FFI build glue across Linux, Windows, macOS, or future WASM targets; complete control over UTF-8 safety, byte spans, and syntax error recovery.
-2. **Zero Copy-Paste Duplication:** All language crates build on one shared infrastructure crate **`dendri-frontend-core`**:
-   - Zero-copy UTF-8-safe `Cursor` / `Lexer` primitives with exact byte `Span { start, end }` tracking.
-   - Reusable, table-driven **Pratt Expression Parser** engine parameterized by operator precedence, associativity, and literal syntax.
-   - Shared **Symbol, Module & I/O Tag Resolver**, **Diagnostic Builder**, **Canonical Formatter**, and **Comment Renderer/Matcher** utilities.
-   - Unified plugin trait:
-     ```rust
-     pub trait LanguageFrontend: Send + Sync {
-         fn id(&self) -> LanguageId;
-         fn paradigm(&self) -> Paradigm; // Textual | Ladder | Grafcet
-         fn parse(&self, src: &str, ctx: &BoardContext) -> FrontendResult<AslModule>;
-         fn emit(&self, module: &AslModule, ctx: &BoardContext) -> FrontendResult<String>;
-         fn render_comment(&self, text: &str, placement: CommentPlacement) -> RenderedComment;
-         fn matches_comment(&self, rendered: &str, stored_text: &str) -> bool;
-         fn capabilities(&self) -> LanguageCapabilities;
-     }
-     ```
-3. **Strict Crate Isolation:** Each language lives in its own crate (`dendri-lang-cpp`, `dendri-lang-st`, `dendri-lang-ladder`, `dendri-lang-sfc`; later `dendri-lang-micropython`, `dendri-lang-rust`) implementing `LanguageFrontend` against `dendri-frontend-core` + `dendri-ast`.
+The frontends are pure Rust. They share UTF-8 cursors, byte spans, diagnostics,
+comment handling and board-specific mappings through `dendri-frontend-core`.
+Each frontend owns its source grammar. The actual plugin methods for translation are:
+
+```rust
+fn parse(&self, src: &str, ctx: &BoardContext) -> FrontendResult<BoardProgramBundle>;
+fn emit(&self, bundle: &BoardProgramBundle, ctx: &BoardContext) -> FrontendResult<String>;
+```
+
+`BoardProgramBundle` carries a typed board program, comments, assumptions and
+presentation metadata. `dendri-sync` merges edits and validates the resulting
+project. `dendri-project` loads and writes the ASL 0.0.1 TOML representation.
+`dendri-vm` lowers ASL statements, networks and charts to VM instructions when
+execution is requested. Text generation and ASL validation can run without
+launching a simulation. The independent `dendri-diff` gates exercise selected
+outputs with native toolchains.
+
+### 1.3 Lexical and semantic boundaries
+
+| Input | Lexing to ASL | Current coverage boundary |
+|---|---|---|
+| ASL 0.0.1 | The TOML decoder reads project fields and statement, network and chart structure. `dendri-expr` tokenizes expression and lvalue fields, then a Pratt parser produces AST nodes. | The canonical grammar defines the accepted identifiers, literals and operators. Typed validation owns symbol resolution and execution constraints. |
+| Arduino C++ | Tokenizer with source spans and comments, C++ syntax tree, then separate semantic lowering. | The LBC covers the Arduino subset and selected directives. Full macro expansion, wide strings and user-defined literal suffixes remain outside the verified contract. |
+| Structured Text | IEC lexer with typed literals, direct addresses and comment dialects, followed by parsing and semantic lowering. | The LBC covers the supported IEC subset. Date, time-of-day and wide strings are outside the current ASL mapping. |
+| Ladder | Context-sensitive scanner for contacts, coils and routes, with the canonical ASL lexer and parser for embedded expressions and lvalues. | The grammar covers dendriForge's textual notation for networks and preserved structured POUs. |
+| GRAFCET / SFC | Dedicated chart lexer and parser with chart validation and embedded expressions. | The LBC covers dendriForge's textual chart notation. TIME values and canonical double-quoted strings share their decoders with ASL. |
+| MicroPython | Newline and indentation tokens, Python literals and contextual parsing/lowering to ASL. | Text strings, supported f-string formatting and structured template strings have typed mappings. Bytes and unsupported f-string formatting produce capability diagnostics. |
+| Rust HAL | Contextual tokenization of Rust source followed by parsing and lowering of HAL constructs. | The LBC covers a HAL subset. Raw text strings and borrowed string slices have a mapping. General lifetimes, macros and arbitrary Rust types remain outside the verified contract. |
+
+Lexical coverage is measured against each source dialect. An accepted token can
+still require a parser or semantic mapping before it becomes executable ASL.
+Options for constructs outside the mapping are source-preserving `Foreign` nodes
+or diagnostics with source spans. An emitter's output must be checked for semantic
+equivalence on re-import. Native compilation and execution provide separate
+evidence for the cases they exercise. See the [cross-language contract
+tests](../../crates/dendri-sync/tests/cross_language_contracts.rs) and the
+[generated feature matrix](../lbc/feature-matrix.md).
 
 ---
 
@@ -67,9 +86,9 @@ ASL is the single executable truth (Principle P2). Every frontend crate **MUST**
 ## 3. Organization Blocks (OBs), Multi-POU Structure, Modules & `Foreign` (ADR-018, ADR-028)
 
 ### 3.1 Organization Block & POU Semantic Bridging
-To guarantee that NO construct is silently lost when moving between MCU and industrial PLC paradigms, ASL v2 uses an IEC 61131-3 / Industrial PLC OB & POU hierarchy:
+To guarantee that NO construct is silently lost when moving between MCU and industrial PLC paradigms, ASL uses an IEC 61131-3 / Industrial PLC OB & POU hierarchy:
 
-| Embedded / MCU Concept | ASL v2 Canonical POU / OB | Industrial PLC / Ladder / GRAFCET View |
+| Embedded / MCU Concept | ASL Canonical POU / OB | Industrial PLC / Ladder / GRAFCET View |
 |---|---|---|
 | `void setup()` | `OB_STARTUP` (`OB100`) | Startup Ladder `Network` / Init ST POU |
 | `void loop()` | `OB_MAIN` (`OB1`) | Main Ladder `Network` (calling secondary/tertiary POUs) or top-level GRAFCET `Chart` |
@@ -90,7 +109,7 @@ To guarantee that NO construct is silently lost when moving between MCU and indu
 | IEC 61131-3 ST | Multiple POUs and user libraries ⇄ modules; `FB`/`FC` types map 1:1; only `std.iec.*` is in scope unless a platform module is explicitly imported (`ERR_UNRESOLVED_IMPORT` otherwise) |
 | Ladder / GRAFCET | `FB`/`FC` boxes reference library blocks; macro-steps reference sub-charts |
 
-- **C++ Classes & Methods:** Flat `STRUCT` is supported in `asl-core@1`. C++ `class`/`struct` **with methods** lifts to `Foreign (F0)` unless declared by a pack, until `asl-oop` (IEC 61131-3 3rd-edition FB methods & interfaces, `DEF-004`) opens at the Wave 2 gate.
+- **C++ classes and methods.** Flat structs use `asl-core@1`. Supported classes with inheritance, interface implementations and methods use `asl-oop@1`. The C++ binding contract and feature matrix describe the tested subset.
 
 ### 3.3 Three-Level `Foreign` Nodes, Packs & Cross-Language Export
 `VendorExtension` is permanently removed. Unsupported or vendor-specific constructs preserve cleanly at all three AST levels (`Decl::Foreign`, `Stmt::Foreign`, `Expr::Foreign` — [`01-asl-ir-and-project-schema.md`](./01-asl-ir-and-project-schema.md#62-packs--three-level-foreign-nodes-replacing-vendorextension)):

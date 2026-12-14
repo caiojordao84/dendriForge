@@ -25,11 +25,13 @@
 //!    exact `P`/`P1`/`P0` edge detection.
 
 use dendri_ast::{
-    ActionQualifier, BinaryOp, CallArg, CasePattern, DataDecl, ElifArm, Expr, ExprKind, LValue,
-    Literal, NodeId, ScalarType, SfcChart, SfcTransition, Stmt, StmtKind, StorageScope, SwitchCase,
-    TypeRef, UnaryOp,
+    ActionQualifier, BinaryOp, CallArg, CasePattern, CommentAnchor, DataDecl, ElifArm, Expr,
+    ExprKind, LValue, Literal, NodeId, PouBody, PouKind, ScalarType, SfcChart, SfcTransition, Stmt,
+    StmtKind, StorageScope, SwitchCase, TypeRef, UnaryOp,
 };
-use dendri_span::Span;
+use dendri_frontend_core::{BoardContext, BoardProgramBundle, LanguageId};
+use dendri_span::{Diagnostic, ErrorCode, Span};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Deterministic stability-evolution iteration cap matching `dendri-vm` `VmConfig::max_sfc_stability_steps`.
@@ -37,6 +39,125 @@ pub const MAX_STABILITY_ITERS: i128 = 64;
 
 /// Default scan delta-time (`10ms`) initialized on `sfc_scan_dt` in [`project_chart_state_decls`].
 pub const DEFAULT_SCAN_DT_US: i64 = 10_000;
+
+/// Lowers supported charts for executable text export. Each call of the lowered POU represents
+/// one scan at the configured period. Synthetic scan state stays local to the exported POU.
+pub fn lower_charts_for_text_export<'a>(
+    bundle: &'a BoardProgramBundle,
+    ctx: &BoardContext,
+    target: LanguageId,
+) -> Result<Cow<'a, BoardProgramBundle>, Vec<Diagnostic>> {
+    let iter_pous = |program: &'a dendri_ast::BoardProgram| {
+        program
+            .pous
+            .iter()
+            .chain(program.modules.iter().flat_map(|module| module.pous.iter()))
+    };
+    if !iter_pous(&bundle.program).any(|pou| matches!(pou.body, PouBody::Chart(_))) {
+        return Ok(Cow::Borrowed(bundle));
+    }
+    let mut projected = bundle.clone();
+    let mut anchors = BTreeMap::new();
+    let mut visible: BTreeSet<_> = bundle
+        .program
+        .data
+        .iter()
+        .map(|decl| decl.name.to_ascii_lowercase())
+        .chain(
+            bundle
+                .program
+                .hardware
+                .iter()
+                .map(|binding| binding.label.to_ascii_lowercase()),
+        )
+        .collect();
+    for pou in iter_pous(&bundle.program) {
+        visible.extend(pou.locals.iter().map(|decl| decl.name.to_ascii_lowercase()));
+        visible.extend(pou.params.iter().map(|decl| decl.name.to_ascii_lowercase()));
+    }
+    for module in &bundle.program.modules {
+        visible.extend(
+            module
+                .data
+                .iter()
+                .map(|decl| decl.name.to_ascii_lowercase()),
+        );
+    }
+    let scan_period = ctx.scan_period_us.unwrap_or(DEFAULT_SCAN_DT_US as u64);
+    for pou in projected.program.pous.iter_mut().chain(
+        projected
+            .program
+            .modules
+            .iter_mut()
+            .flat_map(|module| module.pous.iter_mut()),
+    ) {
+        let PouBody::Chart(chart) = &pou.body else {
+            continue;
+        };
+        let reject = |reason: &str| {
+            vec![
+                Diagnostic::new(
+                    ErrorCode::ErrUnsupportedCapability,
+                    format!(
+                        "cannot export SFC POU `{}` as executable text: {reason}",
+                        pou.name
+                    ),
+                )
+                .with_board_id(&ctx.board_id),
+            ]
+        };
+        if chart.steps.iter().any(|step| step.macro_chart.is_some()) {
+            return Err(reject(
+                "enclosed macro-step state is not supported by this projection",
+            ));
+        }
+        let requires_return_or_automatic_locals = match &pou.kind {
+            PouKind::Fc { return_type } => {
+                target != LanguageId::Cpp || *return_type != TypeRef::Void
+            }
+            PouKind::Method { .. } => true,
+            PouKind::Ob { .. } | PouKind::Fb => false,
+        };
+        if requires_return_or_automatic_locals {
+            return Err(reject("caller does not provide persistent scan state"));
+        }
+        let scan_period =
+            i64::try_from(scan_period).map_err(|_| reject("scan period exceeds the TIME range"))?;
+        if scan_period == 0 {
+            return Err(reject("scan period must be positive"));
+        }
+        let mut state = project_chart_state_decls(chart);
+        for declaration in &mut state {
+            if visible.contains(&declaration.name.to_ascii_lowercase()) {
+                return Err(reject(
+                    "user declarations conflict with generated scan state",
+                ));
+            }
+            if declaration.name == "sfc_scan_dt" {
+                declaration.initial = Some(time_lit(scan_period));
+            }
+        }
+        for step in &chart.steps {
+            anchors.insert(step.id.clone(), pou.id.clone());
+            for action in &step.actions {
+                anchors.insert(action.id.clone(), pou.id.clone());
+            }
+        }
+        for transition in &chart.transitions {
+            anchors.insert(transition.id.clone(), pou.id.clone());
+        }
+        pou.locals.extend(state);
+        pou.body = PouBody::Statements(project_chart_to_statements(chart));
+    }
+    for comment in &mut projected.comments {
+        if let CommentAnchor::Node { id } = &mut comment.anchor
+            && let Some(owner) = anchors.get(id)
+        {
+            *id = owner.clone();
+        }
+    }
+    Ok(Cow::Owned(projected))
+}
 
 /// Projects a structural [`SfcChart`] into pure ASL statements implementing exact IEC 60848
 /// Rule 5 two-phase evolution, deterministic OR priority, AND divergence/convergence barriers,

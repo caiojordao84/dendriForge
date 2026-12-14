@@ -10,6 +10,7 @@
 
 pub mod comment;
 pub mod expr;
+pub mod hmi;
 pub mod ident;
 pub mod numeric;
 pub mod project;
@@ -28,10 +29,11 @@ pub use numeric::{
     SignalKind, composed_clamped_rational, gcd_u64, lcm_u128,
 };
 pub use project::{
-    Assumption, AssumptionPolicy, AuthoringLanguage, Board, BoardLayout, BoardPresentation,
-    BoardProgram, ComponentInstance, EolStyle, ExecutionKind, ForeignFidelity, HardwareBinding,
-    HardwareKind, InterruptEdge, LibraryLock, ModuleDecl, ObKind, PackLock, ParamDecl,
-    ParamDirection, Pou, PouBody, PouKind, Project, ProjectMeta, PullMode, Wire, WireSignal,
+    ASL_VERSION, Assumption, AssumptionPolicy, AuthoringLanguage, Board, BoardLayout,
+    BoardPresentation, BoardProgram, ComponentInstance, EolStyle, ExecutionKind, ForeignFidelity,
+    HardwareBinding, HardwareKind, InterruptEdge, LibraryLock, ModuleDecl, ObKind, PackLock,
+    ParamDecl, ParamDirection, Pou, PouBody, PouKind, Project, ProjectMeta, PullMode,
+    SourceProgram, Wire, WireSignal,
 };
 pub use stmt::{CasePattern, ElifArm, Stmt, StmtKind, SwitchCase};
 pub use types::{

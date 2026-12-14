@@ -21,6 +21,27 @@ pub mod numeric_emit;
 pub mod pratt;
 pub mod traits;
 
+/// Blocks native emission on backends without a structured TEMPLATE representation.
+pub fn check_template_export(
+    program: &dendri_ast::BoardProgram,
+    target: LanguageId,
+    ctx: &BoardContext,
+) -> Result<(), Vec<dendri_span::Diagnostic>> {
+    if let Some(span) = program.template_type_span() {
+        let mut diagnostic = dendri_span::Diagnostic::new(
+            dendri_span::ErrorCode::ErrUnsupportedCapability,
+            format!(
+                "{} export does not support structured ASL TEMPLATE values",
+                target.as_str()
+            ),
+        )
+        .with_board_id(&ctx.board_id);
+        diagnostic.span = Some(span);
+        return Err(vec![diagnostic]);
+    }
+    Ok(())
+}
+
 pub use comments::{
     RawComment, ascii_fold, contains_bidi_control, cpp_phase2_spliced, escape_bidi_controls,
     escape_c_block_delimiters, escape_st_paren_delimiters, has_balanced_c_block_delimiters,

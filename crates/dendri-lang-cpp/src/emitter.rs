@@ -16,12 +16,12 @@ use crate::types::{
     scalar_to_cpp_type, type_ref_to_cpp_type_name,
 };
 use dendri_ast::{
-    AccessModifier, ActionQualifier, BinaryOp, CallArg, CasePattern, Codec, CodecError, CodecKind,
-    Comment, CommentAnchor, CommentPlacement as AstCommentPlacement, CommentStyle, DataDecl, Expr,
-    ExprKind, ForeignFidelity, HardwareBinding, HardwareKind, InterruptEdge, LValue, LadderBoxKind,
+    AccessModifier, BinaryOp, CallArg, CasePattern, Codec, CodecError, CodecKind, Comment,
+    CommentAnchor, CommentPlacement as AstCommentPlacement, CommentStyle, DataDecl, Expr, ExprKind,
+    ForeignFidelity, HardwareBinding, HardwareKind, InterruptEdge, LValue, LadderBoxKind,
     LadderCell, LadderCellKind, LadderCoilKind, LadderCompareOp, LadderContactKind, LadderNetwork,
-    Literal, NodeId, ObKind, Pou, PouBody, PouKind, PullMode, SfcChart, Stmt, StmtKind,
-    StorageScope, SwitchCase, TypeDecl, UnaryOp,
+    Literal, NodeId, ObKind, Pou, PouBody, PouKind, PullMode, ScalarType, Stmt, StmtKind,
+    StorageScope, SwitchCase, TypeDecl, TypeRef, UnaryOp,
 };
 use dendri_frontend_core::comments::{
     relocate_inner_comments, render_comment_for_language, restore_eol,
@@ -34,7 +34,7 @@ use dendri_frontend_core::numeric_emit::ReducedRationalPlan;
 use dendri_frontend_core::{
     BoardContext, BoardProgramBundle, CommentPlacement, FrontendOutput, FrontendResult, LanguageId,
 };
-use dendri_span::{Diagnostic, Span};
+use dendri_span::{Diagnostic, ErrorCode, Span};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Emits a self-contained C++ reduced-rational conversion expression from `src` codec to `dst` codec
@@ -80,14 +80,26 @@ pub fn emit_fixed_adc_read_cpp(
 /// Emits canonical idiomatic Arduino C++ from a [`BoardProgramBundle`].
 pub(crate) fn emit_cpp(bundle: &BoardProgramBundle, ctx: &BoardContext) -> FrontendResult<String> {
     // 1. Enforce cross-language Foreign export gate (same-language `"cpp"` is NEVER blocked!)
+    dendri_frontend_core::check_template_export(&bundle.program, LanguageId::Cpp, ctx)?;
     check_program_foreign_export(&bundle.program, LanguageId::Cpp, ctx)?;
+
+    let projected = dendri_lang_sfc::lower_charts_for_text_export(bundle, ctx, LanguageId::Cpp)?;
+    let chart_local_start: BTreeMap<_, _> = bundle
+        .program
+        .pous
+        .iter()
+        .filter(|pou| matches!(pou.body, PouBody::Chart(_)))
+        .map(|pou| (pou.id.clone(), pou.locals.len()))
+        .collect();
+    let lowered_chart = matches!(projected, std::borrow::Cow::Owned(_));
+    let bundle = projected.as_ref();
 
     // 2. Relocate cross-language Inner comments (`INFO_COMMENT_RELOCATED`)
     let (projected_comments, reloc_diags) =
         relocate_inner_comments(&bundle.comments, LanguageId::Cpp, Some(&ctx.board_id));
 
     let mut emitter = Emitter::new(bundle, &projected_comments, ctx, reloc_diags);
-    emitter.emit_program()?;
+    emitter.emit_program(lowered_chart, &chart_local_start)?;
 
     let final_text = restore_eol(&emitter.out, bundle.presentation.eol_style);
     Ok(FrontendOutput::with_diagnostics(
@@ -320,7 +332,11 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    fn emit_program(&mut self) -> Result<(), Vec<Diagnostic>> {
+    fn emit_program(
+        &mut self,
+        lowered_chart: bool,
+        chart_local_start: &BTreeMap<NodeId, usize>,
+    ) -> Result<(), Vec<Diagnostic>> {
         let prog = &self.bundle.program;
 
         // 1. Board header comments
@@ -342,13 +358,18 @@ impl<'a> Emitter<'a> {
                 emitted_any_include = true;
             }
         }
+        if lowered_chart && emitted_includes.insert("#include <stdint.h>".to_owned()) {
+            self.out.push_str("#include <stdint.h>\n");
+            emitted_any_include = true;
+        }
         // Derived projection from structural Ladder/SFC POUs with board hardware emits
         // `pinMode` / `digitalRead` / `digitalWrite`, which require `#include <Arduino.h>`.
         let has_derived_visual_hw = !prog.hardware.is_empty()
-            && prog
-                .pous
-                .iter()
-                .any(|p| matches!(p.body, PouBody::Network(_) | PouBody::Chart(_)));
+            && (lowered_chart
+                || prog
+                    .pous
+                    .iter()
+                    .any(|p| matches!(p.body, PouBody::Network(_))));
         if has_derived_visual_hw && emitted_includes.insert("#include <Arduino.h>".to_owned()) {
             self.out.push_str("#include <Arduino.h>\n");
             emitted_any_include = true;
@@ -543,7 +564,7 @@ impl<'a> Emitter<'a> {
         // 5. Global data declarations
         let mut emitted_any_data = false;
         for decl in &prog.data {
-            self.emit_data_decl(decl, 0, true)?;
+            self.emit_data_decl(decl, 0, true, false)?;
             emitted_any_data = true;
         }
         if emitted_any_data {
@@ -568,7 +589,9 @@ impl<'a> Emitter<'a> {
             )
         });
         let needs_synthesized_setup = !has_startup
-            && (has_hw_int || self.has_hardware_needing_setup(&prog.hardware, &prog.pous));
+            && (has_hw_int
+                || !chart_local_start.is_empty()
+                || self.has_hardware_needing_setup(&prog.hardware, &prog.pous));
 
         if needs_synthesized_setup {
             self.out.push_str("void setup() {\n");
@@ -590,7 +613,7 @@ impl<'a> Emitter<'a> {
             if emitted_any_pou {
                 self.out.push('\n');
             }
-            self.emit_pou(pou)?;
+            self.emit_pou(pou, chart_local_start.get(&pou.id).copied())?;
             emitted_any_pou = true;
         }
 
@@ -819,17 +842,24 @@ impl<'a> Emitter<'a> {
         decl: &DataDecl,
         indent: usize,
         is_global: bool,
+        chart_state: bool,
     ) -> Result<(), Vec<Diagnostic>> {
         self.emit_leading_comments(&decl.id, indent);
         self.push_indent(indent);
+        if chart_state {
+            self.out.push_str("[[maybe_unused]] ");
+        }
 
         // Local `StorageScope::Var` emits as `static` so scope round-trips losslessly!
         if !is_global && decl.scope == StorageScope::Var {
             self.out.push_str("static ");
         }
 
-        let declarator =
-            format_cpp_var_declarator(&decl.ty, &decl.name, Some(decl.scope), self.ctx);
+        let declarator = if chart_state && decl.ty == TypeRef::scalar(ScalarType::Time) {
+            format!("int64_t {}", decl.name)
+        } else {
+            format_cpp_var_declarator(&decl.ty, &decl.name, Some(decl.scope), self.ctx)
+        };
         self.out.push_str(&declarator);
 
         if let Some(init) = &decl.initial {
@@ -914,7 +944,7 @@ impl<'a> Emitter<'a> {
                     self.emit_trailing_comments(&local.id, 1);
                 } else {
                     // Class member fields never carry `static` storage class in C++
-                    self.emit_data_decl(local, 1, true)?;
+                    self.emit_data_decl(local, 1, true, false)?;
                 }
             }
             if has_fb_body {
@@ -930,8 +960,8 @@ impl<'a> Emitter<'a> {
                         let rail_var = self.choose_ladder_rail_name(fb);
                         self.emit_ladder_projection(net, &rail_var, 2)?;
                     }
-                    PouBody::Chart(chart) => {
-                        self.emit_chart_projection(chart, 2)?;
+                    PouBody::Chart(_) => {
+                        return Err(self.unlowered_chart(&fb.name));
                     }
                 }
                 self.push_indent(1);
@@ -997,7 +1027,7 @@ impl<'a> Emitter<'a> {
             ));
 
             for local in &method_pou.locals {
-                self.emit_data_decl(local, 2, false)?;
+                self.emit_data_decl(local, 2, false, false)?;
             }
             match &method_pou.body {
                 PouBody::Statements(stmts) => {
@@ -1009,8 +1039,8 @@ impl<'a> Emitter<'a> {
                     let rail_var = self.choose_ladder_rail_name(method_pou);
                     self.emit_ladder_projection(net, &rail_var, 2)?;
                 }
-                PouBody::Chart(chart) => {
-                    self.emit_chart_projection(chart, 2)?;
+                PouBody::Chart(_) => {
+                    return Err(self.unlowered_chart(&method_pou.name));
                 }
             }
             self.emit_dangling_comments(&method_pou.id, 2);
@@ -1032,7 +1062,11 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
-    fn emit_pou(&mut self, pou: &Pou) -> Result<(), Vec<Diagnostic>> {
+    fn emit_pou(
+        &mut self,
+        pou: &Pou,
+        chart_local_start: Option<usize>,
+    ) -> Result<(), Vec<Diagnostic>> {
         self.emit_leading_comments(&pou.id, 0);
 
         let (ret_str, fn_name) = match &pou.kind {
@@ -1079,8 +1113,13 @@ impl<'a> Emitter<'a> {
         }
 
         // Emit local variable declarations
-        for local in &pou.locals {
-            self.emit_data_decl(local, 1, false)?;
+        for (index, local) in pou.locals.iter().enumerate() {
+            self.emit_data_decl(
+                local,
+                1,
+                false,
+                chart_local_start.is_some_and(|start| index >= start),
+            )?;
         }
 
         // Emit POU body
@@ -1094,8 +1133,8 @@ impl<'a> Emitter<'a> {
                 let rail_var = self.choose_ladder_rail_name(pou);
                 self.emit_ladder_projection(net, &rail_var, 1)?;
             }
-            PouBody::Chart(chart) => {
-                self.emit_chart_projection(chart, 1)?;
+            PouBody::Chart(_) => {
+                return Err(self.unlowered_chart(&pou.name));
             }
         }
 
@@ -1938,6 +1977,14 @@ impl<'a> Emitter<'a> {
                     BinaryOp::Mul => "*",
                     BinaryOp::Div => "/",
                     BinaryOp::Mod => "%",
+                    BinaryOp::FloorDiv | BinaryOp::FloorMod => {
+                        let lowered = dendri_frontend_core::numeric_emit::lower_floor_operator(*op, left, right)
+                            .ok_or_else(|| vec![Diagnostic::new(
+                                ErrorCode::ErrUnsupportedCapability,
+                                "cannot lower floor arithmetic with operands that may have side effects".to_owned(),
+                            ).with_board_id(&self.ctx.board_id)])?;
+                        return self.format_expr(&lowered);
+                    }
                     BinaryOp::Add => "+",
                     BinaryOp::Sub => "-",
                     BinaryOp::Shl => "<<",
@@ -2416,67 +2463,14 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
-    /// Derived readable C++ projection for cross-view GRAFCET / SFC (`PouBody::Chart`).
-    fn emit_chart_projection(
-        &mut self,
-        chart: &SfcChart,
-        indent: usize,
-    ) -> Result<(), Vec<Diagnostic>> {
-        for step in &chart.steps {
-            self.emit_leading_comments(&step.id, indent);
-            self.push_indent(indent);
-            self.out.push_str(&format!("if ({}.X) {{\n", step.name));
-            for action in &step.actions {
-                self.emit_leading_comments(&action.id, indent.saturating_add(1));
-                if let Some(target) = &action.target {
-                    let t = self.format_lvalue(target)?;
-                    self.push_indent(indent.saturating_add(1));
-                    let val = match action.qualifier {
-                        ActionQualifier::R => "false",
-                        ActionQualifier::N
-                        | ActionQualifier::S
-                        | ActionQualifier::L
-                        | ActionQualifier::D
-                        | ActionQualifier::P
-                        | ActionQualifier::P1
-                        | ActionQualifier::P0 => "true",
-                    };
-                    self.out.push_str(&format!("{t} = {val};\n"));
-                }
-                for s in &action.body {
-                    self.emit_stmt(s, indent.saturating_add(1))?;
-                }
-            }
-            self.push_indent(indent);
-            self.out.push_str("}\n");
-        }
-        for tr in &chart.transitions {
-            self.emit_leading_comments(&tr.id, indent);
-            let rec = self.format_expr(&tr.receptivity)?;
-            self.push_indent(indent);
-            let from_cond = if tr.from_steps.is_empty() {
-                "true".to_owned()
-            } else {
-                tr.from_steps
-                    .iter()
-                    .map(|s| format!("{s}.X"))
-                    .collect::<Vec<_>>()
-                    .join(" && ")
-            };
-            self.out
-                .push_str(&format!("if (({from_cond}) && ({rec})) {{\n"));
-            for from in &tr.from_steps {
-                self.push_indent(indent.saturating_add(1));
-                self.out.push_str(&format!("{from}.X = false;\n"));
-            }
-            for to in &tr.to_steps {
-                self.push_indent(indent.saturating_add(1));
-                self.out.push_str(&format!("{to}.X = true;\n"));
-            }
-            self.push_indent(indent);
-            self.out.push_str("}\n");
-        }
-        Ok(())
+    fn unlowered_chart(&self, name: &str) -> Vec<Diagnostic> {
+        vec![
+            Diagnostic::new(
+                ErrorCode::ErrUnsupportedCapability,
+                format!("cannot emit unlowered SFC POU {name}"),
+            )
+            .with_board_id(&self.ctx.board_id),
+        ]
     }
 }
 
@@ -2553,7 +2547,12 @@ fn escape_cpp_string(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            '\0' => out.push_str("\\0"),
+            c if c.is_control() => {
+                let mut utf8 = [0; 4];
+                for byte in c.encode_utf8(&mut utf8).bytes() {
+                    out.push_str(&format!("\\{byte:03o}"));
+                }
+            }
             other => out.push(other),
         }
     }

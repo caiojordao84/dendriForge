@@ -108,9 +108,10 @@ fn wrap_board(
         requires.push("asl-oop@1".to_owned());
     }
     Project {
+        hmi: None,
+        source: None,
         meta: ProjectMeta {
-            schema_version: "2.0".to_owned(),
-            asl_version: "0.1.0".to_owned(),
+            asl_version: dendri_ast::ASL_VERSION.to_owned(),
             requires,
             name: format!("Contract_{board_id}"),
             author: String::new(),
@@ -1435,7 +1436,7 @@ VAR
     Stop AT %IX0.1 : BOOL;
     Motor AT %QX0.0 : BOOL;
 END_VAR
-RUNG 0 (r_seal): BRANCH @(0, 0) { | | Start @(0, 0) || | | Motor @(1, 0) } -- |/| Stop @(0, 1) -- ( ) Motor @(0, 2);
+RUNG 0 (r_seal): BRANCH @(0, 0) { |	| Start @(0, 0) || | | Motor @(1, 0) } -- |/| Stop @(0, 1) -- (	) Motor @(0, 2);
 END_NETWORK
 "#;
     let ladder_bundle = ladder_fe
@@ -5575,4 +5576,746 @@ while True:
             || cfg_mpy_undone.contains("CRIT_HIGH = 10"),
         "expected undo to restore CRIT_HIGH = 10:\n{cfg_mpy_undone}"
     );
+}
+
+#[test]
+fn lexical_time_contract_survives_asl_storage_and_visual_projection() {
+    let ctx = BoardContext::plc_1200_open_1214("literal_time");
+    let st = StFrontend::new();
+    let ladder = LadderFrontend::new();
+    let src = "\
+VAR_GLOBAL
+    interval : TIME := TIME#-1.5mS;
+    minimum : TIME := T#-9223372036854775808us;
+END_VAR
+PROGRAM OB_MAIN
+    interval := interval + T#100us;
+END_PROGRAM
+";
+    let bundle = st
+        .parse(src, &ctx)
+        .expect("parse signed ST durations")
+        .value;
+    let project = wrap_board(
+        "literal_time",
+        "plc-1200-open-1214",
+        AuthoringLanguage::St,
+        ExecutionKind::PlcScan,
+        Some(10_000),
+        &bundle,
+    );
+    let toml = dendri_project::to_toml_string(&project).expect("serialize ASL");
+    assert!(toml.contains("T#-1500us"));
+    let reopened = dendri_project::load_project_str(&toml, None).expect("reload ASL");
+    assert_valid(&reopened, "reopened ASL");
+
+    let ladder_text = ladder.emit(&bundle, &ctx).expect("emit Ladder").value;
+    let ladder_bundle = ladder
+        .parse(&ladder_text, &ctx)
+        .expect("re-parse Ladder")
+        .value;
+    let visual = wrap_board(
+        "literal_time",
+        "plc-1200-open-1214",
+        AuthoringLanguage::Ladder,
+        ExecutionKind::PlcScan,
+        Some(10_000),
+        &ladder_bundle,
+    );
+    assert_valid(&visual, "reparsed Ladder");
+    for board in [&reopened.boards[0], &visual.boards[0]] {
+        let mut io = MemoryBoardIo::default();
+        let mut vm = build_vm(board, &ctx).expect("compile board");
+        vm.boot(&mut io).expect("boot board");
+        assert_eq!(vm.get_global("interval"), Some(&Value::TimeUs(-1_500)));
+        assert_eq!(vm.get_global("minimum"), Some(&Value::TimeUs(i64::MIN)));
+        step_board(&mut vm, board, &mut io);
+        assert_eq!(vm.get_global("interval"), Some(&Value::TimeUs(-1_400)));
+    }
+
+    let sfc = SfcFrontend::new();
+    let chart = "\
+CHART OB_MAIN
+    INITIAL_STEP Idle:
+    END_STEP
+    STEP Running:
+    END_STEP
+    TRANSITION T1 FROM Idle TO Running := Idle.T >= TIME#-1.5mS;
+    END_TRANSITION
+END_CHART
+";
+    let chart = sfc
+        .parse(chart, &ctx)
+        .expect("parse GRAFCET duration")
+        .value;
+    let emitted = sfc.emit(&chart, &ctx).expect("emit GRAFCET");
+    assert!(emitted.value.contains("T#-1500us"));
+    sfc.parse(&emitted.value, &ctx)
+        .expect("reload GRAFCET duration");
+}
+
+#[test]
+fn lexical_text_contract_preserves_values_across_frontends() {
+    let ctx = BoardContext::raspberry_pi_pico("literal_text");
+    let cpp = CppFrontend::new();
+    let rust = RustFrontend::new();
+    let mpy = MicropythonFrontend::new();
+    let st = StFrontend::new();
+    let ladder = LadderFrontend::new();
+    let sfc = SfcFrontend::new();
+    let cases: [(&dyn LanguageFrontend, AuthoringLanguage, &str, &str); 3] = [
+        (
+            &cpp,
+            AuthoringLanguage::Cpp,
+            r##"const char* label = R"tag(text ")" // )tag";
+const char* escaped = "caf\xc3\xa9\012";
+void setup() {}
+void loop() {}
+"##,
+            "text \")\" // ",
+        ),
+        (
+            &rust,
+            AuthoringLanguage::Rust,
+            r##"const label: &str = r#"text ")" // "#;
+const escaped: &str = "caf\u{e9}\x0a";
+fn setup() {}
+fn loop_() {}
+"##,
+            "text \")\" // ",
+        ),
+        (
+            &mpy,
+            AuthoringLanguage::Micropython,
+            r#"label = r'text \" // ' u'joined'
+escaped = 'caf\u00e9\012'
+"#,
+            "text \\\" // joined",
+        ),
+    ];
+    let verify = |board: &Board, expected: &str| {
+        let mut vm = build_vm(board, &ctx).expect("compile program");
+        vm.boot(&mut MemoryBoardIo::default())
+            .expect("boot program");
+        assert!(
+            matches!(vm.get_global("label"), Some(Value::String { text, .. }) if text == expected)
+        );
+        assert!(
+            matches!(vm.get_global("escaped"), Some(Value::String { text, .. }) if text == "café\n")
+        );
+    };
+    for (frontend, authoring, source, expected) in cases {
+        let imported = frontend
+            .parse(source, &ctx)
+            .expect("parse native text")
+            .value;
+        let project = wrap_board(
+            "literal_text",
+            "raspberry-pi-pico",
+            authoring,
+            ExecutionKind::Cooperative,
+            None,
+            &imported,
+        );
+        let toml = dendri_project::to_toml_string(&project).expect("serialize ASL");
+        let project = dendri_project::load_project_str(&toml, None).expect("load ASL");
+        assert_valid(&project, "reopened text project");
+        verify(&project.boards[0], expected);
+
+        for (target, authoring) in [
+            (&cpp as &dyn LanguageFrontend, AuthoringLanguage::Cpp),
+            (&rust as &dyn LanguageFrontend, AuthoringLanguage::Rust),
+            (
+                &mpy as &dyn LanguageFrontend,
+                AuthoringLanguage::Micropython,
+            ),
+            (&st as &dyn LanguageFrontend, AuthoringLanguage::St),
+            (&ladder as &dyn LanguageFrontend, AuthoringLanguage::Ladder),
+            (&sfc as &dyn LanguageFrontend, AuthoringLanguage::Sfc),
+        ] {
+            let emitted = target.emit(&imported, &ctx).expect("generate native text");
+            let parsed = target.parse(&emitted.value, &ctx).unwrap_or_else(|e| {
+                panic!(
+                    "{:?} re-parse failed:\n{}\n{e:#?}",
+                    target.id(),
+                    emitted.value
+                )
+            });
+            let translated = wrap_board(
+                "literal_text",
+                "raspberry-pi-pico",
+                authoring,
+                ExecutionKind::Cooperative,
+                None,
+                &parsed.value,
+            );
+            assert_valid(&translated, "translated text project");
+            verify(&translated.boards[0], expected);
+        }
+    }
+}
+
+#[test]
+fn lexical_unsupported_literals_report_spans_instead_of_changing_values() {
+    let ctx = BoardContext::raspberry_pi_pico("literal_error");
+    let mpy = MicropythonFrontend::new();
+    for prefix in ["b", "Br", "rB"] {
+        let source = format!("text = {prefix}\"{{value}}\"\n");
+        let errors = mpy.parse(&source, &ctx).expect_err("no ASL mapping");
+        assert!(errors.iter().any(|diag| {
+            diag.code == ErrorCode::ErrUnsupportedCapability
+                && diag.span.and_then(|span| span.slice(&source)) == Some(prefix)
+        }));
+    }
+    let source = r#"const MSG: &str = "pré\q";"#;
+    let errors = RustFrontend::new()
+        .parse(source, &ctx)
+        .expect_err("invalid escape");
+    assert!(
+        errors
+            .iter()
+            .any(|diag| { diag.span.and_then(|span| span.slice(source)) == Some(r"\q") })
+    );
+}
+
+#[test]
+fn attached_ultrasonic_script_roundtrips_via_asl_and_target_frontends() {
+    let source = include_str!("fixtures/ultrasonic_indicators.py");
+    let ctx = BoardContext::raspberry_pi_pico("ultrasonic");
+    let micropython = MicropythonFrontend::new();
+    let cpp = CppFrontend::new();
+    let st = StFrontend::new();
+    let rust = RustFrontend::new();
+    let ladder = LadderFrontend::new();
+    let sfc = SfcFrontend::new();
+    let imported = micropython
+        .parse(source, &ctx)
+        .expect("parse attached script")
+        .value;
+    assert!(collect_foreign_sites(&imported.program).is_empty());
+    let original = wrap_board(
+        "ultrasonic",
+        "raspberry-pi-pico",
+        AuthoringLanguage::Micropython,
+        ExecutionKind::Cooperative,
+        None,
+        &imported,
+    );
+    let encoded = dendri_project::to_toml_string(&original).expect("write ASL");
+    let decoded = dendri_project::load_project_str(&encoded, None).expect("read ASL");
+    assert_valid(&decoded, "attached script after ASL reload");
+    let board = &decoded.boards[0];
+    let bundle = BoardProgramBundle::from_board(board);
+
+    let run = |board: &Board| {
+        let mut io = MemoryBoardIo::default();
+        io.set_pulse_in_us("GP13", 2_000);
+        io.set_pulse_in_us("GP12", -1);
+        let mut vm = build_vm(board, &ctx).expect("compile sonar program");
+        vm.boot(&mut io).expect("boot sonar program");
+        for now in [0, 40_000, 40_020, 40_040, 80_000, 80_020, 80_040] {
+            vm.sync_to_time_us(now);
+            step_board(&mut vm, board, &mut io);
+        }
+        let distances = vm.get_global("distancia").cloned().expect("distance array");
+        let text: String = io
+            .uart_tx_log
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .collect();
+        (distances, io.digital_outputs, io.pwm_outputs, text)
+    };
+    let expected = run(board);
+    assert!(
+        matches!(&expected.0, Value::Array(values) if values.first() == Some(&Value::Dint(34)))
+    );
+    assert_eq!(expected.1.get("GP5"), Some(&true), "red LED for sensor 1");
+    assert!(expected.2.get("GP26").is_some_and(|&duty| duty > 0));
+    assert!(
+        expected
+            .3
+            .contains("S1: 34cm | ZONA DE PARAGEM! Trave imediatamente.")
+    );
+    assert!(
+        expected
+            .3
+            .contains("S2: sem eco | Sem obstáculos próximos.")
+    );
+
+    for (frontend, authoring) in [
+        (
+            &micropython as &dyn LanguageFrontend,
+            AuthoringLanguage::Micropython,
+        ),
+        (&cpp as &dyn LanguageFrontend, AuthoringLanguage::Cpp),
+        (&st as &dyn LanguageFrontend, AuthoringLanguage::St),
+        (&rust as &dyn LanguageFrontend, AuthoringLanguage::Rust),
+        (&ladder as &dyn LanguageFrontend, AuthoringLanguage::Ladder),
+        (&sfc as &dyn LanguageFrontend, AuthoringLanguage::Sfc),
+    ] {
+        let emitted = frontend
+            .emit(&bundle, &ctx)
+            .expect("generate destination source")
+            .value;
+        let reparsed = frontend
+            .parse(&emitted, &ctx)
+            .unwrap_or_else(|diagnostics| {
+                panic!("{authoring:?} re-import failed: {diagnostics:#?}")
+            })
+            .value;
+        assert!(
+            collect_foreign_sites(&reparsed.program).is_empty(),
+            "{authoring:?} produced opaque constructs"
+        );
+        let project = wrap_board(
+            "ultrasonic",
+            "raspberry-pi-pico",
+            authoring,
+            ExecutionKind::Cooperative,
+            None,
+            &reparsed,
+        );
+        let encoded = dendri_project::to_toml_string(&project).expect("write translated ASL");
+        let project =
+            dendri_project::load_project_str(&encoded, None).expect("reload translated ASL");
+        assert_valid(&project, &format!("translated {authoring:?}"));
+        assert_eq!(
+            run(&project.boards[0]),
+            expected,
+            "{authoring:?} simulation trace"
+        );
+        if authoring == AuthoringLanguage::Cpp {
+            let cpp_asl = BoardProgramBundle::from_board(&project.boards[0]);
+            let emitted = micropython
+                .emit(&cpp_asl, &ctx)
+                .expect("C++ ASL to MicroPython");
+            let reparsed = micropython
+                .parse(&emitted.value, &ctx)
+                .expect("re-import back into ASL");
+            let project = wrap_board(
+                "ultrasonic",
+                "raspberry-pi-pico",
+                AuthoringLanguage::Micropython,
+                ExecutionKind::Cooperative,
+                None,
+                &reparsed.value,
+            );
+            assert_valid(&project, "C++ to MicroPython");
+            assert_eq!(
+                run(&project.boards[0]),
+                expected,
+                "C++ to MicroPython trace"
+            );
+        }
+    }
+}
+
+#[test]
+fn micropython_interpolation_preserves_raw_braces_types_and_formatting_through_asl() {
+    let source = r#"
+from machine import Pin
+name = "olá"
+enabled = True
+message = f"{name} {enabled}"
+numbers = [7]
+def loop():
+    print(rf"\n{{{numbers[0]:>3}}}" f" {message}")
+"#;
+    let ctx = BoardContext::raspberry_pi_pico("interpolation");
+    let mpy = MicropythonFrontend::new();
+    let cpp = CppFrontend::new();
+    let imported = mpy.parse(source, &ctx).expect("parse f-strings").value;
+    let project = wrap_board(
+        "interpolation",
+        "raspberry-pi-pico",
+        AuthoringLanguage::Micropython,
+        ExecutionKind::Cooperative,
+        None,
+        &imported,
+    );
+    let encoded = dendri_project::to_toml_string(&project).expect("write ASL");
+    let project = dendri_project::load_project_str(&encoded, None).expect("read ASL");
+    let board = &project.boards[0];
+    let cpp_text = cpp
+        .emit(&BoardProgramBundle::from_board(board), &ctx)
+        .expect("emit C++")
+        .value;
+    let cpp_bundle = cpp.parse(&cpp_text, &ctx).expect("re-import C++").value;
+    let cpp_project = wrap_board(
+        "interpolation",
+        "raspberry-pi-pico",
+        AuthoringLanguage::Cpp,
+        ExecutionKind::Cooperative,
+        None,
+        &cpp_bundle,
+    );
+    for project in [&project, &cpp_project] {
+        assert_valid(project, "interpolated strings");
+        let board = &project.boards[0];
+        let mut io = MemoryBoardIo::default();
+        let mut vm = build_vm(board, &ctx).expect("compile interpolated string");
+        vm.boot(&mut io).expect("boot program");
+        step_board(&mut vm, board, &mut io);
+        let text: String = io
+            .uart_tx_log
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(text, "\\n{  7} olá True\n");
+    }
+}
+
+#[test]
+fn micropython_normalized_io_preserves_its_source_range_on_uno() {
+    let source = "from machine import Pin, ADC, PWM\ninput = ADC(Pin(14))\noutput = PWM(Pin(9))\nsample = 0\n\ndef loop():\n    global sample\n    sample = input.read_u16()\n    output.duty_u16(sample)\n";
+    let context = BoardContext::arduino_uno_r3("normalized_io");
+    let frontend = MicropythonFrontend::new();
+    let bundle = frontend
+        .parse(source, &context)
+        .expect("parse normalized I/O")
+        .value;
+    let project = wrap_board(
+        "normalized_io",
+        "arduino-uno-r3",
+        AuthoringLanguage::Micropython,
+        ExecutionKind::Cooperative,
+        None,
+        &bundle,
+    );
+    assert_valid(&project, "normalized MicroPython I/O on Uno");
+    let board = &project.boards[0];
+    let mut vm = build_vm(board, &context).expect("compile");
+    let mut io = MemoryBoardIo::default();
+    io.set_analog_in("A0", 500_000_000, AnalogStatus::Ok);
+    step_board(&mut vm, board, &mut io);
+    assert_eq!(vm.get_global("sample"), Some(&Value::Dint(32_768)));
+    assert_eq!(io.pwm_outputs.get("D9"), Some(&500_007_630));
+}
+
+#[test]
+fn micropython_template_values_survive_asl_toml_and_capture_once() {
+    let source = r#"
+seed: int = 41
+width: int = 5
+snapshot = t""
+debug = t"{seed=}"
+escaped = t"{seed:\t}"
+raw_spec = tr"{seed:\t}"
+nullable = t"{None}"
+
+def capture() -> int:
+    global seed
+    seed = seed + 1
+    return seed
+
+def loop() -> None:
+    global snapshot, width
+    snapshot = tr"pre\n{{{capture()!s:>{width}d}}}post" + t" done"
+    width = width + 1
+"#;
+    let ctx = BoardContext::esp32_devkitc_v4("templates");
+    let frontend = MicropythonFrontend::new();
+    let bundle = frontend.parse(source, &ctx).expect("parse t-strings").value;
+    assert!(collect_foreign_sites(&bundle.program).is_empty());
+    let project = wrap_board(
+        "templates",
+        "esp32-devkitc-v4",
+        AuthoringLanguage::Micropython,
+        ExecutionKind::Cooperative,
+        None,
+        &bundle,
+    );
+    let toml = dendri_project::to_toml_string(&project).expect("persist TEMPLATE");
+    assert!(toml.contains("TEMPLATE_INTERPOLATION("));
+    let project = dendri_project::load_project_str(&toml, None).expect("reopen ASL TOML");
+    assert_valid(&project, "template round-trip");
+    let board = &project.boards[0];
+    let reloaded = BoardProgramBundle {
+        program: board.program.clone(),
+        ..bundle
+    };
+
+    let emitted = frontend.emit(&reloaded, &ctx).expect("emit template").value;
+    let reimported = frontend
+        .parse(&emitted, &ctx)
+        .expect("reimport template")
+        .value;
+    dendri_frontend_core::assert_lossless_asl(&reloaded.program, &reimported.program)
+        .expect("preserve typed template construction and source metadata");
+
+    for program in [&board.program, &reimported.program] {
+        let board = Board {
+            program: program.clone(),
+            ..board.clone()
+        };
+        let mut vm = BoardVm::new(&board, VmConfig::default()).expect("VM");
+        let mut io = MemoryBoardIo::default();
+        vm.step_cooperative(1_000, &mut io)
+            .expect("capture template");
+        assert_eq!(vm.get_global("seed"), Some(&Value::Dint(42)));
+        assert_eq!(vm.get_global("width"), Some(&Value::Dint(6)));
+        assert_eq!(
+            vm.get_global("snapshot"),
+            Some(&Value::Template {
+                strings: vec![r"pre\n{".to_owned(), "}post done".to_owned()],
+                interpolations: vec![dendri_vm::TemplateInterpolation {
+                    value: Value::Dint(42),
+                    expression: "capture()".to_owned(),
+                    conversion: Some('s'),
+                    format_spec: ">5d".to_owned(),
+                }],
+            })
+        );
+        let Some(Value::Template {
+            strings,
+            interpolations,
+        }) = vm.get_global("debug")
+        else {
+            panic!("debug value is a template");
+        };
+        assert_eq!(strings, &["seed=", ""]);
+        assert_eq!(interpolations[0].value, Value::Dint(41));
+        assert_eq!(interpolations[0].conversion, Some('r'));
+        for (name, expected_spec) in [("escaped", "\t"), ("raw_spec", r"\t")] {
+            let Some(Value::Template { interpolations, .. }) = vm.get_global(name) else {
+                panic!("{name} must be a template");
+            };
+            assert_eq!(interpolations[0].format_spec, expected_spec);
+        }
+        let Some(Value::Template { interpolations, .. }) = vm.get_global("nullable") else {
+            panic!("nullable must be a template");
+        };
+        assert_eq!(interpolations[0].value, Value::Void);
+    }
+
+    let native_targets: [&dyn LanguageFrontend; 3] = [
+        &CppFrontend::new(),
+        &StFrontend::new(),
+        &RustFrontend::new(),
+    ];
+    for target in native_targets {
+        let errors = target
+            .emit(&reloaded, &ctx)
+            .expect_err("structured template needs a target representation");
+        assert!(
+            errors
+                .iter()
+                .any(|diag| diag.code == ErrorCode::ErrUnsupportedCapability)
+        );
+    }
+}
+
+fn assert_st_001_andon_trace(bundle: &BoardProgramBundle, lang: AuthoringLanguage, label: &str) {
+    let trace =
+        std::fs::read_to_string(repo_root().join("docs/scripts/st/ST-001/trace.csv")).unwrap();
+    assert!(collect_foreign_sites(&bundle.program).is_empty(), "{label}");
+    let project = wrap_board(
+        "andon",
+        "plc-1200-open-1214",
+        lang,
+        ExecutionKind::PlcScan,
+        Some(10_000),
+        bundle,
+    );
+    let encoded = dendri_project::to_toml_string(&project).unwrap();
+    let reopened = dendri_project::load_project_str(&encoded, None).unwrap();
+    assert_eq!(encoded, dendri_project::to_toml_string(&reopened).unwrap());
+    assert_valid(&reopened, label);
+
+    let board = &reopened.boards[0];
+    let mut io = MemoryBoardIo::default();
+    let mut vm = BoardVm::new(board, VmConfig::default()).unwrap();
+    let mut previous_case = "";
+    let mut previous_time = 0;
+    for line in trace.lines().skip(1) {
+        let columns: Vec<_> = line.split(',').collect();
+        let [scenario, now, request, active_high, on, off, lamp, level] = columns.as_slice() else {
+            panic!("Invalid trace row: {line}");
+        };
+        let now: u64 = now.parse().unwrap();
+        if *scenario != previous_case {
+            io = MemoryBoardIo::default();
+            vm = BoardVm::new(board, VmConfig::default()).unwrap();
+            vm.boot(&mut io).unwrap();
+            previous_case = scenario;
+            previous_time = now;
+        }
+        for (name, value) in [
+            ("AlarmRequest", Value::Bool(*request == "1")),
+            ("ActiveHigh", Value::Bool(*active_high == "1")),
+            ("Now", Value::TimeUs(now.try_into().unwrap())),
+            ("OnTime", Value::TimeUs(on.parse().unwrap())),
+            ("OffTime", Value::TimeUs(off.parse().unwrap())),
+        ] {
+            assert!(vm.set_global(name, value), "{label}: missing {name}");
+        }
+        vm.run_plc_scan(now - previous_time, &mut io).unwrap();
+        for (name, expected) in [("LampOn", *lamp), ("LampLevel", *level)] {
+            assert_eq!(
+                vm.get_global(name),
+                Some(&Value::Bool(expected == "1")),
+                "{label}: {name} at {scenario}/{now} us",
+            );
+        }
+        previous_time = now;
+    }
+}
+
+#[test]
+fn st_001_andon_native_views_match_trace_after_toml_reopen() {
+    use dendri_ast::PouBody;
+
+    let case = repo_root().join("docs/scripts/st/ST-001");
+    let ctx = BoardContext::plc_1200_open_1214("andon");
+    let st = StFrontend::new();
+    let ladder = LadderFrontend::new();
+    let sfc = SfcFrontend::new();
+
+    for (frontend, path) in [
+        (&st as &dyn LanguageFrontend, "st/andon.st"),
+        (&ladder, "ld/andon.ladder"),
+        (&sfc, "sfc/andon.sfc"),
+    ] {
+        let source = std::fs::read_to_string(case.join(path)).unwrap();
+        let bundle = frontend.parse(&source, &ctx).unwrap().value;
+        let main = bundle
+            .program
+            .pous
+            .iter()
+            .find(|pou| pou.name == "OB_MAIN")
+            .unwrap();
+        let lang = frontend.id().to_authoring_language();
+        assert!(
+            match lang {
+                AuthoringLanguage::St => matches!(main.body, PouBody::Statements(_)),
+                AuthoringLanguage::Ladder => matches!(main.body, PouBody::Network(_)),
+                AuthoringLanguage::Sfc => matches!(main.body, PouBody::Chart(_)),
+                _ => false,
+            },
+            "{path}: lost native structure"
+        );
+        assert_st_001_andon_trace(&bundle, lang, path);
+
+        if lang == AuthoringLanguage::Ladder {
+            let generated = st.emit(&bundle, &ctx).unwrap().value;
+            let parsed = st.parse(&generated, &ctx).unwrap().value;
+            assert_st_001_andon_trace(&parsed, AuthoringLanguage::St, "LD -> ST");
+        }
+    }
+}
+
+#[test]
+#[ignore = "the ST re-import loses local SFC step state between VM scans"]
+fn st_001_andon_sfc_projected_as_st_preserves_step_state_on_vm() {
+    let ctx = BoardContext::plc_1200_open_1214("andon");
+    let st = StFrontend::new();
+    let source =
+        std::fs::read_to_string(repo_root().join("docs/scripts/st/ST-001/sfc/andon.sfc")).unwrap();
+    let chart = SfcFrontend::new().parse(&source, &ctx).unwrap().value;
+    let generated = st.emit(&chart, &ctx).unwrap().value;
+    let parsed = st.parse(&generated, &ctx).unwrap().value;
+    assert_st_001_andon_trace(&parsed, AuthoringLanguage::St, "SFC -> ST");
+}
+
+#[test]
+fn st_002_encoder_native_views_match_trace_after_toml_reopen() {
+    use dendri_ast::PouBody;
+
+    let case = repo_root().join("docs/scripts/st/ST-002");
+    let trace = std::fs::read_to_string(case.join("trace.csv")).unwrap();
+    let ctx = BoardContext::plc_1200_open_1214("encoder");
+    let st = StFrontend::new();
+    let ladder = LadderFrontend::new();
+    let sfc = SfcFrontend::new();
+
+    for (frontend, path) in [
+        (&st as &dyn LanguageFrontend, "st/encoder.st"),
+        (&ladder, "ld/encoder.ladder"),
+        (&sfc, "sfc/encoder.sfc"),
+    ] {
+        let source = std::fs::read_to_string(case.join(path)).unwrap();
+        let bundle = frontend.parse(&source, &ctx).unwrap().value;
+        let main = bundle
+            .program
+            .pous
+            .iter()
+            .find(|pou| pou.name == "OB_MAIN")
+            .unwrap();
+        let lang = frontend.id().to_authoring_language();
+        match (lang, &main.body) {
+            (AuthoringLanguage::St, PouBody::Statements(_))
+            | (AuthoringLanguage::Ladder, PouBody::Network(_))
+            | (AuthoringLanguage::Sfc, PouBody::Chart(_)) => {}
+            _ => panic!("{path}: lost native structure"),
+        }
+        let project = wrap_board(
+            "encoder",
+            "plc-1200-open-1214",
+            lang,
+            ExecutionKind::PlcScan,
+            Some(10_000),
+            &bundle,
+        );
+        let encoded = dendri_project::to_toml_string(&project).unwrap();
+        let reopened = dendri_project::load_project_str(&encoded, None).unwrap();
+        assert_eq!(encoded, dendri_project::to_toml_string(&reopened).unwrap());
+        assert_valid(&reopened, path);
+        assert!(collect_foreign_sites(&reopened.boards[0].program).is_empty());
+
+        let mut io = MemoryBoardIo::default();
+        let mut vm = BoardVm::new(&reopened.boards[0], VmConfig::default()).unwrap();
+        let mut previous_case = "";
+        for line in trace.lines().skip(1) {
+            let columns: Vec<_> = line.split(',').collect();
+            let [
+                scenario,
+                scan,
+                a,
+                b,
+                load,
+                preset,
+                publish,
+                position,
+                status,
+                ready,
+                octets @ ..,
+            ] = columns.as_slice()
+            else {
+                panic!("Invalid trace row: {line}");
+            };
+            assert_eq!(octets.len(), 6, "{line}");
+            if *scenario != previous_case {
+                io = MemoryBoardIo::default();
+                vm = BoardVm::new(&reopened.boards[0], VmConfig::default()).unwrap();
+                vm.boot(&mut io).unwrap();
+                previous_case = scenario;
+            }
+            for (name, value) in [
+                ("ChannelA", Value::Bool(*a == "1")),
+                ("ChannelB", Value::Bool(*b == "1")),
+                ("LoadPosition", Value::Bool(*load == "1")),
+                ("Preset", Value::Dint(preset.parse().unwrap())),
+                ("Publish", Value::Bool(*publish == "1")),
+            ] {
+                assert!(vm.set_global(name, value), "{path}: missing {name}");
+            }
+            vm.run_plc_scan(10_000, &mut io).unwrap();
+            let header = [
+                ("Position", Value::Dint(position.parse().unwrap())),
+                ("Status", Value::Uint(status.parse().unwrap())),
+                ("FrameReady", Value::Bool(*ready == "1")),
+            ];
+            let bytes = ["Tx0", "Tx1", "Tx2", "Tx3", "Tx4", "Tx5"]
+                .into_iter()
+                .zip(octets)
+                .map(|(name, byte)| (name, Value::Byte(u8::from_str_radix(byte, 16).unwrap())));
+            for (name, value) in header.into_iter().chain(bytes) {
+                assert_eq!(
+                    vm.get_global(name),
+                    Some(&value),
+                    "{path}: {name} at {scenario}/{scan}",
+                );
+            }
+        }
+    }
 }

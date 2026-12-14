@@ -4,6 +4,7 @@
 //! Guarantee: for every canonical expression `e`,
 //! `parse_expr(&print_expr(&e)) == Ok(e)` (modulo byte spans), verified by `proptest`.
 
+pub mod duration;
 pub mod lexer;
 pub mod parser;
 pub mod printer;
@@ -25,21 +26,19 @@ mod tests {
     }
 
     fn string_literal_strategy() -> impl Strategy<Value = String> {
-        prop::string::string_regex("[a-zA-Z0-9 _.,:/()\\n\\t\"\\\\çãé]{0,20}").unwrap()
+        prop::collection::vec(any::<char>(), 0..=20).prop_map(|chars| chars.into_iter().collect())
     }
 
     fn leaf_expr_strategy() -> impl Strategy<Value = Expr> {
         prop_oneof![
             any::<bool>()
                 .prop_map(|b| Expr::new(ExprKind::Literal(Literal::Bool(b)), Span::default())),
-            (0i128..=1_000_000_000i128)
+            any::<i128>()
                 .prop_map(|n| Expr::new(ExprKind::Literal(Literal::Int(n)), Span::default())),
-            (-10_000i32..=10_000i32).prop_map(|n| {
-                // Use exact binary-clean tenths/quarters so decimal f64 round-trip is exact
-                let f = f64::from(n) / 4.0;
-                Expr::new(ExprKind::Literal(Literal::Float(f.abs())), Span::default())
-            }),
-            (0i64..=10_000_000i64)
+            any::<f64>()
+                .prop_filter("finite float", |f| f.is_finite())
+                .prop_map(|f| Expr::new(ExprKind::Literal(Literal::Float(f)), Span::default())),
+            any::<i64>()
                 .prop_map(|us| Expr::new(ExprKind::Literal(Literal::TimeUs(us)), Span::default())),
             string_literal_strategy()
                 .prop_map(|s| Expr::new(ExprKind::Literal(Literal::String(s)), Span::default())),
@@ -82,6 +81,8 @@ mod tests {
                         Just(BinaryOp::Mul),
                         Just(BinaryOp::Div),
                         Just(BinaryOp::Mod),
+                        Just(BinaryOp::FloorDiv),
+                        Just(BinaryOp::FloorMod),
                         Just(BinaryOp::Add),
                         Just(BinaryOp::Sub),
                         Just(BinaryOp::Shl),
@@ -180,6 +181,55 @@ mod tests {
             let reparsed = parse_expr(&printed)
                 .unwrap_or_else(|err| panic!("failed to reparse `{printed}`: {err}"));
             prop_assert_eq!(reparsed.strip_spans(), expr.strip_spans(), "printed: {}", printed);
+        }
+    }
+
+    #[test]
+    fn signed_literals_and_explicit_negation_roundtrip() {
+        for literal in [
+            Literal::Int(i128::MIN),
+            Literal::Int(i128::MAX),
+            Literal::Float(f64::MIN),
+            Literal::Float(f64::from_bits(1)),
+            Literal::TimeUs(i64::MIN),
+            Literal::TimeUs(i64::MAX),
+        ] {
+            let expr = Expr::new(ExprKind::Literal(literal), Span::default());
+            assert_eq!(parse_expr(&print_expr(&expr)).unwrap().strip_spans(), expr);
+        }
+        let ExprKind::Literal(Literal::Float(zero)) = parse_expr("-0.0").unwrap().kind else {
+            panic!("expected signed float literal");
+        };
+        assert_eq!(zero.to_bits(), (-0.0f64).to_bits());
+        assert!(parse_expr(&i128::MIN.unsigned_abs().to_string()).is_err());
+        assert!(matches!(
+            parse_expr("-(5)").unwrap().kind,
+            ExprKind::Unary { .. }
+        ));
+        assert_eq!(print_expr(&parse_expr("-(5)").unwrap()), "-(5)");
+    }
+
+    #[test]
+    fn shared_duration_keeps_exact_units_and_token_boundaries() {
+        for (src, micros) in [
+            ("T#-1.5mS", -1_500),
+            ("t#+1s_500us", 1_000_500),
+            ("T#0.000001s", 1),
+        ] {
+            assert_eq!(
+                parse_expr(src).unwrap().kind,
+                ExprKind::Literal(Literal::TimeUs(micros))
+            );
+        }
+        assert!(parse_expr("T#0.1us").is_err());
+        assert!(parse_expr("T#9223372036854775808us").is_err());
+        assert_eq!(
+            print_expr(&parse_expr("T#1ms+T#2ms").unwrap()),
+            "T#1ms + T#2ms"
+        );
+        for keyword in ["DIV_FLOOR", "MOD_FLOOR"] {
+            assert!(lexer::is_reserved_keyword(keyword));
+            assert!(parse_lvalue(keyword).is_err());
         }
     }
 

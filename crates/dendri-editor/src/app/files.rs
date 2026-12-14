@@ -258,12 +258,21 @@ impl Files {
 
     pub(super) fn acknowledge(&mut self, path: Option<&Path>) {
         let Some(path) = path else {
+            self.seen = None;
+            self.conflict = false;
+            self.compare = None;
             return;
         };
         if let Ok(print) = dendri_files::fingerprint(path) {
             self.seen = Some((path.to_path_buf(), print));
             self.conflict = false;
         }
+    }
+
+    pub(super) fn mark_conflict(&mut self, message: &str) {
+        self.conflict = true;
+        self.notice = Some(message.to_owned());
+        self.toast = Some(message.to_owned());
     }
 
     pub(super) fn keep_mine(&mut self) {
@@ -599,6 +608,12 @@ impl DendriEditorApp {
                 if theme::toolbar_button(ui, "Open project", false, &colors).clicked() {
                     self.open_selected_project();
                 }
+                if theme::toolbar_button(ui, "New", false, &colors)
+                    .on_hover_text("New blank project (Ctrl+N)")
+                    .clicked()
+                {
+                    self.perform(crate::keymap::Action::New);
+                }
                 if theme::primary_button(ui, "New from template", &colors).clicked() {
                     if self.files.template_ready() {
                         let _ = self.files.new_from_held_template(true);
@@ -617,7 +632,7 @@ impl DendriEditorApp {
                 }
                 if theme::toolbar_button(ui, "Import folder", false, &colors).clicked() {
                     if let Some(dir) = self.files.import_folder_path() {
-                        let _ = self.import_folder(&dir);
+                        self.request_project_switch(super::ProjectSwitch::ImportFolder(dir));
                     } else {
                         self.pending = Some(super::FileRequest::ImportFolder);
                     }
@@ -681,10 +696,13 @@ impl DendriEditorApp {
                             .wrap_mode(egui::TextWrapMode::Extend),
                         );
                         if theme::tinted_button(ui, "Reload disk", colors.accent_sky).clicked() {
-                            let _ = self.reload_disk();
+                            self.request_project_switch(super::ProjectSwitch::Reload);
                         }
                         if theme::toolbar_button(ui, "Keep mine", false, &colors).clicked() {
-                            self.files.keep_mine();
+                            match self.session.accept_disk_revision() {
+                                Ok(()) => self.files.keep_mine(),
+                                Err(error) => self.files.set_notice(&error.to_string()),
+                            }
                         }
                         if theme::toolbar_button(ui, "Compare", false, &colors).clicked() {
                             let _ = self.compare_disk();
@@ -1143,7 +1161,6 @@ impl DendriEditorApp {
             self.files.set_notice("select a project first");
             return;
         };
-        let relative = self.files.selected.clone();
         match dendri_files::open_project(&root, &path) {
             Ok(opened) => {
                 let text = if opened.diagnostics.is_empty() {
@@ -1151,16 +1168,8 @@ impl DendriEditorApp {
                 } else {
                     opened.diagnostics.join("\n")
                 };
-                match self.session.open_path(&path) {
-                    Ok(()) => {
-                        self.files.set_notice(&text);
-                        self.files.acknowledge(Some(&path));
-                        if let Some(relative) = relative.as_deref() {
-                            self.files.note_opened(relative);
-                        }
-                    }
-                    Err(err) => self.files.set_notice(&err.to_string()),
-                }
+                self.request_project_switch(super::ProjectSwitch::Open(path));
+                self.files.set_notice(&text);
             }
             Err(err) => self.files.set_notice(&err.to_string()),
         }
@@ -1218,11 +1227,21 @@ impl DendriEditorApp {
             .project()
             .cloned()
             .ok_or_else(|| "no open project".to_owned())?;
-        let focused_id = self.session.focused_board_id();
-        let board = focused_id
-            .and_then(|id| project.boards.iter().find(|board| board.id == id))
-            .or_else(|| project.boards.first())
-            .ok_or_else(|| "the project has no board".to_owned())?;
+        let source_board;
+        let board = if let Some(id) = self.session.authoring_board_id() {
+            project
+                .boards
+                .iter()
+                .find(|board| board.id == id)
+                .ok_or_else(|| "the selected board is unavailable".to_owned())?
+        } else {
+            source_board = project
+                .source
+                .as_deref()
+                .ok_or_else(|| "write project code before exporting".to_owned())?
+                .to_document_board();
+            &source_board
+        };
         let bundle = BoardProgramBundle::from_board(board);
         let ctx = context_for(board);
         let root = self
@@ -1698,6 +1717,35 @@ pub(super) fn set_assets_dir(path: PathBuf) {
     let _ = ASSETS_DIR.set(path);
 }
 
+pub(super) fn execution_catalog() -> &'static dyn dendri_validate::ProfileCatalog {
+    static CATALOG: std::sync::OnceLock<Box<dyn dendri_validate::ProfileCatalog + Send + Sync>> =
+        std::sync::OnceLock::new();
+    CATALOG
+        .get_or_init(|| {
+            let root = std::env::var_os("DENDRIFORGE_ROOT").map(PathBuf::from);
+            let assets = asset_root().or_else(|| {
+                if let Some(assets) = root.as_deref().map(|root| root.join("assets"))
+                    && assets.join("boards").is_dir()
+                {
+                    return Some(assets);
+                }
+                std::env::current_dir().ok()?.ancestors().find_map(|dir| {
+                    let assets = dir.join("assets");
+                    assets.join("boards").is_dir().then_some(assets)
+                })
+            });
+            let Some(assets) = assets else {
+                return Box::new(dendri_validate::MemoryProfileCatalog::builtin_reference());
+            };
+            let root = root
+                .as_deref()
+                .or_else(|| assets.parent())
+                .unwrap_or(Path::new("."));
+            dendri_assets::execution_catalog(root, &assets)
+        })
+        .as_ref()
+}
+
 static ASSETS_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 pub(super) fn asset_root() -> Option<PathBuf> {
@@ -1726,13 +1774,8 @@ pub(super) fn asset_root() -> Option<PathBuf> {
             return Some(repo);
         }
     }
-    let cwd = std::env::current_dir().ok()?;
-    let candidate = cwd.join("assets");
-    if candidate.is_dir() {
-        Some(candidate)
-    } else {
-        None
-    }
+    let candidate = std::env::current_dir().ok()?.join("assets");
+    candidate.is_dir().then_some(candidate)
 }
 
 fn export_name(name: &str, language: &ExportLang) -> String {
@@ -1837,7 +1880,9 @@ fn collect_folder_sources(
 }
 
 fn context_for(board: &Board) -> BoardContext {
-    BoardContext::for_profile(&board.id, board.profile.as_str())
+    let mut context = BoardContext::for_profile(&board.id, board.profile.as_str());
+    context.scan_period_us = board.scan_period_us;
+    context
 }
 
 fn render_diagnostics(diagnostics: &[dendri_span::Diagnostic]) -> String {
@@ -1881,9 +1926,10 @@ fn project_from_bundle(
         requires.push("asl-oop@1".to_owned());
     }
     Project {
+        hmi: None,
+        source: None,
         meta: ProjectMeta {
-            schema_version: "2.0".to_owned(),
-            asl_version: "0.1.0".to_owned(),
+            asl_version: dendri_ast::ASL_VERSION.to_owned(),
             requires,
             name: name.to_owned(),
             author: String::new(),
@@ -1939,8 +1985,7 @@ mod tests {
     use std::time::Duration;
 
     const CELL: &str = r#"[project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "Cell"
 
@@ -2098,6 +2143,24 @@ void loop() {
         assert!(!status.summary.contains("00:00:"));
         assert_eq!(status.clock, clock);
         assert_eq!(status.clock, format_virtual_time(0));
+    }
+
+    #[test]
+    fn exports_project_code_without_placing_a_board() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = DendriEditorApp::with_preferences(Preferences::default(), None, false);
+        app.session.new_project();
+        app.sync_code();
+        app.code
+            .apply_mpy("def increment(value: int) -> int:\n    return value + 1\n")
+            .unwrap();
+        app.publish_code();
+        app.files.set_root(root.path().to_path_buf());
+        app.files.name = "increment.cpp".to_owned();
+        app.export_language(ExportLang::Cpp).unwrap();
+        let text = std::fs::read_to_string(root.path().join("increment.cpp")).unwrap();
+        assert!(text.contains("increment(") && text.contains("return"));
+        assert!(app.session.project().unwrap().boards.is_empty());
     }
 
     #[test]

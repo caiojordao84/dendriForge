@@ -43,9 +43,10 @@ fn wrap_in_project(
     requires: Vec<String>,
 ) -> Project {
     Project {
+        hmi: None,
+        source: None,
         meta: ProjectMeta {
-            schema_version: "2.0".to_owned(),
-            asl_version: "2.0".to_owned(),
+            asl_version: dendri_ast::ASL_VERSION.to_owned(),
             requires,
             name: "rust-conformance".to_owned(),
             author: "dendriForge".to_owned(),
@@ -1131,9 +1132,10 @@ pub fn main() {
         span: Span::default(),
     };
     let project = Project {
+        hmi: None,
+        source: None,
         meta: ProjectMeta {
-            schema_version: "2.0".to_owned(),
-            asl_version: "0.1.0".to_owned(),
+            asl_version: dendri_ast::ASL_VERSION.to_owned(),
             requires: vec!["asl-core@1".to_owned(), "asl-oop@1".to_owned()],
             name: "RustExtendsSuper".to_owned(),
             author: "Test".to_owned(),
@@ -1272,9 +1274,10 @@ pub fn main() {
         span: Span::default(),
     };
     let project = Project {
+        hmi: None,
+        source: None,
         meta: ProjectMeta {
-            schema_version: "2.0".to_owned(),
-            asl_version: "0.1.0".to_owned(),
+            asl_version: dendri_ast::ASL_VERSION.to_owned(),
             requires: vec!["asl-core@1".to_owned(), "asl-oop@1".to_owned()],
             name: "RustPhase3Hal".to_owned(),
             author: "Test".to_owned(),
@@ -1442,9 +1445,10 @@ pub fn main() {
         span: Span::default(),
     };
     let project = Project {
+        hmi: None,
+        source: None,
         meta: ProjectMeta {
-            schema_version: "2.0".to_owned(),
-            asl_version: "0.1.0".to_owned(),
+            asl_version: dendri_ast::ASL_VERSION.to_owned(),
             requires: vec!["asl-core@1".to_owned(), "asl-oop@1".to_owned()],
             name: "RustPhase4Strings".to_owned(),
             author: "Test".to_owned(),
@@ -1619,9 +1623,10 @@ impl Program {
 
     let catalog = MemoryProfileCatalog::builtin_reference();
     let project = Project {
+        hmi: None,
+        source: None,
         meta: ProjectMeta {
-            schema_version: "2.0".to_owned(),
-            asl_version: "0.1.0".to_owned(),
+            asl_version: dendri_ast::ASL_VERSION.to_owned(),
             requires: vec!["asl-core@1".to_owned(), "asl-oop@1".to_owned()],
             name: "RustPhase5MultiFile".to_owned(),
             author: "Test".to_owned(),

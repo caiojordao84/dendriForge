@@ -33,8 +33,7 @@ fn shockley_series_current_oracle(v_src: f64, r_series: f64, led: &DiodeParams) 
 fn esp32_devkitc_v4_3v3_button_led_adc_and_codecs_match_independent_oracle() {
     let toml_src = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "Esp32ButtonLedAdc"
 
@@ -283,8 +282,7 @@ signal = "analog"
 fn raspberry_pi_pico_3v3_pulldown_adc_and_5v_pin_overvoltage_fault() {
     let toml_src = r#"
 [project]
-schema_version = "2.0"
-asl_version = "0.1.0"
+asl_version = "0.0.1"
 requires = ["asl-core@1"]
 name = "PicoPulldownLedAdc"
 

@@ -3,7 +3,7 @@
 use crate::fb::FbState;
 use crate::io::{AnalogReading, BoardIoInterface, ElectricalDigitalLevel};
 use crate::lower::{CompiledBoard, CompiledSfcChart, Instr, compile_board};
-use crate::value::{Value, eval_binary, eval_stdlib_math, eval_unary};
+use crate::value::{TemplateInterpolation, Value, eval_binary, eval_stdlib_math, eval_unary};
 use crate::{IndeterminatePolicy, RuntimeError, TraceEvent, TraceEventKind, TraceRing, VmConfig};
 use dendri_ast::{
     ASL_ANALOG_FULL_SCALE, ActionQualifier, Assumption, AssumptionPolicy, BinaryOp, Board, CallArg,
@@ -2093,6 +2093,18 @@ impl BoardVm {
         expr_depth: usize,
     ) -> Result<Value, RuntimeError> {
         match callee {
+            "TEMPLATE" => self.eval_template(args, io, expr_depth),
+            "SEL" => {
+                let [guard, when_false, when_true] = args else {
+                    return Err(RuntimeError::TypeError("SEL expects 3 args".to_owned()));
+                };
+                let selected = if self.eval_expr(&guard.value, io, expr_depth)?.as_bool()? {
+                    when_true
+                } else {
+                    when_false
+                };
+                self.eval_expr(&selected.value, io, expr_depth)
+            }
             "DIGITAL_READ" => {
                 self.charge_step(self.config.cost.io_read_cycles)?;
                 let arg = args.first().ok_or_else(|| {
@@ -2794,6 +2806,68 @@ impl BoardVm {
                 }
             }
         }
+    }
+
+    fn eval_template(
+        &mut self,
+        args: &[CallArg],
+        io: &mut dyn BoardIoInterface,
+        depth: usize,
+    ) -> Result<Value, RuntimeError> {
+        if args.len() % 2 != 1 || args.iter().any(|arg| arg.name.is_some()) {
+            return Err(RuntimeError::TypeError(
+                "invalid TEMPLATE arguments".to_owned(),
+            ));
+        }
+        let mut strings = Vec::new();
+        let mut interpolations = Vec::new();
+        for (index, arg) in args.iter().enumerate() {
+            if index % 2 == 0 {
+                strings.push(self.eval_expr(&arg.value, io, depth)?.as_str()?.to_owned());
+                continue;
+            }
+            let Some([value, expression, conversion, format_spec]) =
+                arg.value.template_interpolation_args()
+            else {
+                return Err(RuntimeError::TypeError(
+                    "invalid template interpolation".to_owned(),
+                ));
+            };
+            let value = if value.value.is_template_none() {
+                Value::Void
+            } else {
+                self.eval_expr(&value.value, io, depth)?
+            };
+            let expression = self
+                .eval_expr(&expression.value, io, depth)?
+                .as_str()?
+                .to_owned();
+            let conversion_value = self.eval_expr(&conversion.value, io, depth)?;
+            let conversion = match conversion_value.as_str()? {
+                "" => None,
+                "r" => Some('r'),
+                "s" => Some('s'),
+                _ => {
+                    return Err(RuntimeError::TypeError(
+                        "invalid template conversion".to_owned(),
+                    ));
+                }
+            };
+            let format_spec = self
+                .eval_expr(&format_spec.value, io, depth)?
+                .as_str()?
+                .to_owned();
+            interpolations.push(TemplateInterpolation {
+                value,
+                expression,
+                conversion,
+                format_spec,
+            });
+        }
+        Ok(Value::Template {
+            strings,
+            interpolations,
+        })
     }
 
     fn bind_call_args(
@@ -3520,7 +3594,11 @@ fn format_serial_value(val: &Value) -> String {
         Value::Analog(a) => a.to_string(),
         Value::Duty(d) => d.to_string(),
         Value::Code { value, .. } => value.to_string(),
-        Value::Void | Value::Array(_) | Value::Struct(_) | Value::Fb(_) => String::new(),
+        Value::Void
+        | Value::Template { .. }
+        | Value::Array(_)
+        | Value::Struct(_)
+        | Value::Fb(_) => String::new(),
     }
 }
 

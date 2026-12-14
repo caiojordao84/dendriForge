@@ -3166,6 +3166,12 @@ impl<'a> RustParser<'a> {
             );
         };
         match callee.as_str() {
+            "String::from"
+                if let [argument] = args.as_slice()
+                    && let ExprKind::Literal(Literal::String(text)) = &argument.value.kind =>
+            {
+                Expr::new(ExprKind::Literal(Literal::String(text.clone())), span)
+            }
             "delay_ms" => {
                 self.imports.insert("std.rust.*".to_owned());
                 Expr::new(
@@ -3576,6 +3582,21 @@ impl<'a> RustParser<'a> {
     }
 
     fn parse_type(&mut self) -> TypeRef {
+        if self.eat(&TokenKind::Amp) {
+            if matches!(&self.peek().kind, TokenKind::Lifetime(name) if name == "static") {
+                let _ = self.bump();
+            }
+            let (name, span) = self.expect_ident("borrowed type");
+            if name == "str" {
+                return TypeRef::scalar(ScalarType::String { max_len: 128 });
+            }
+            self.push_err(
+                ErrorCode::ErrUnsupportedCapability,
+                span,
+                "Rust reference types other than string slices have no ASL value mapping",
+            );
+            return TypeRef::Void;
+        }
         if self.eat(&TokenKind::LParen) {
             let _ = self.expect(&TokenKind::RParen, "`)`");
             return TypeRef::Void;
@@ -3790,7 +3811,7 @@ fn default_scalar_literal_for_type(ty: &TypeRef, span: Span) -> Option<Expr> {
             ScalarType::Real | ScalarType::Lreal => {
                 Some(Expr::new(ExprKind::Literal(Literal::Float(0.0)), span))
             }
-            ScalarType::String { .. } => None,
+            ScalarType::String { .. } | ScalarType::Template => None,
             ScalarType::Sint
             | ScalarType::Int
             | ScalarType::Dint

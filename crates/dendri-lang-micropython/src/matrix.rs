@@ -49,7 +49,7 @@ pub fn feature_matrix_entries() -> Vec<FeatureMatrixEntry> {
         ),
         row(
             "OOP (asl-oop@1)",
-            "FB METHOD (PUBLIC/PRIVATE/PROTECTED), THIS, INTERFACE/EXTENDS, IMPLEMENTS",
+            "Function blocks or classes, methods, and interfaces",
             FeatureSupport::Full,
             "mpy_asl_oop_v1_classes_protocols_and_vm_execution",
             "class IFace(Protocol) <-> INTERFACE, class Motor(IFace) <-> FB + IMPLEMENTS + METHOD (self <-> THIS)",
@@ -84,7 +84,7 @@ pub fn feature_matrix_entries() -> Vec<FeatureMatrixEntry> {
         ),
         row(
             "Conformance",
-            "Negative fixtures for every frozen ErrorCode",
+            "Negative fixtures for frontend diagnostics",
             FeatureSupport::Full,
             "mpy_negative_fixtures_cover_all_error_codes",
             "Genuine negative fixture with exact byte span for every produced MicroPython ErrorCode",

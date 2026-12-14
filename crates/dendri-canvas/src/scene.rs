@@ -457,6 +457,13 @@ impl Scene {
 
     #[must_use]
     pub fn hit_test(&self, x: i32, y: i32) -> Hit {
+        let routed = route::route_all(&self.wire_ends());
+        self.hit_test_routed(&routed, x, y)
+    }
+
+    /// Hit test against the same paths used for the current paint pass.
+    #[must_use]
+    pub fn hit_test_routed(&self, routed: &route::Routed, x: i32, y: i32) -> Hit {
         for part in self.parts.values() {
             for pin in &part.pins {
                 let Some(at) = self.pin_world(&part.id, &pin.port_id) else {
@@ -470,8 +477,6 @@ impl Scene {
                 }
             }
         }
-        let ends = self.wire_ends();
-        let routed = route::route_all(&ends);
         for (id, points) in &routed.points {
             if near_polyline(x, y, points) {
                 return Hit::Wire { id: id.clone() };

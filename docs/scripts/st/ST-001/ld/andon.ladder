@@ -1,0 +1,54 @@
+// Logical I/O and timing presets.
+VAR_GLOBAL
+    AlarmRequest : BOOL := FALSE;
+    ActiveHigh : BOOL := TRUE;
+    Now : TIME := T#0ms;
+    OnTime : TIME := T#500ms;
+    OffTime : TIME := T#500ms;
+    LampOn : BOOL := FALSE;
+    LampLevel : BOOL := FALSE;
+    PhaseStart : TIME := T#0ms;
+    WasRunning : BOOL := FALSE;
+END_VAR
+
+// Only the typed move is factored out. Its run condition remains in rung 3.
+STRUCTURED_POU Stamp (stamp) KIND FC : TIME
+    VAR_INPUT
+        Instant : TIME;
+    END_VAR
+    BEGIN
+        RETURN Instant;
+END_STRUCTURED_POU
+
+NETWORK OB_MAIN
+    VAR
+        Ready : BOOL;
+        Toggle : BOOL;
+    END_VAR
+
+    RUNG 1 (ready): | | AlarmRequest @(0,0) -- CMP GT (OnTime, T#0ms) @(0,1) --
+        CMP GT (OffTime, T#0ms) @(0,2) -- ( ) Ready @(0,3);
+
+    RUNG 2 (elapsed): | | Ready @(0,0) -- | | WasRunning @(0,1) --
+        BRANCH @(0,2) {
+            |/| LampOn @(0,2) -- CMP GE (Now - PhaseStart, OffTime) @(0,3)
+            || | | LampOn @(1,2) -- CMP GE (Now - PhaseStart, OnTime) @(1,3)
+        } -- ( ) Toggle @(0,4);
+
+    RUNG 3 (timestamp): BRANCH @(0,0) {
+            | | Ready @(0,0) -- |/| WasRunning @(0,1)
+            || | | Toggle @(1,0)
+        } -- CALL Stamp (Now) => PhaseStart @(0,2);
+
+    RUNG 4 (lamp): | | Ready @(0,0) -- BRANCH @(0,1) {
+            | | LampOn @(0,1) -- |/| Toggle @(0,2)
+            || |/| LampOn @(1,1) -- | | Toggle @(1,2)
+        } -- ( ) LampOn @(0,3);
+
+    RUNG 5 (polarity): BRANCH @(0,0) {
+            | | LampOn @(0,0) -- | | ActiveHigh @(0,1)
+            || |/| LampOn @(1,0) -- |/| ActiveHigh @(1,1)
+        } -- ( ) LampLevel @(0,2);
+
+    RUNG 6 (remember): | | Ready @(0,0) -- ( ) WasRunning @(0,1);
+END_NETWORK

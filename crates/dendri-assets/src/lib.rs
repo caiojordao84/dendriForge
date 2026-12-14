@@ -33,5 +33,5 @@ pub use svg::{
 pub use transform::{Affine2D, Pose2D};
 pub use validator::{
     AssetCatalog, AssetCheckError, AssetCheckReport, AssetViolation, approve_asset_dir,
-    validate_assets_dir,
+    execution_catalog, validate_assets_dir,
 };
