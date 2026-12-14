@@ -1,0 +1,268 @@
+VAR_GLOBAL
+    StartPb : BOOL := FALSE;
+    StopPb : BOOL := TRUE;
+    EmergencyOk : BOOL := TRUE;
+    ResetPb : BOOL := FALSE;
+    EntrySensor : BOOL := FALSE;
+    ExitSensor : BOOL := FALSE;
+    BatchTarget : DINT := 3;
+
+    StartEdge : R_TRIG;
+    ResetEdge : R_TRIG;
+    EntryEdge : R_TRIG;
+    ExitEdge : R_TRIG;
+    StorageCnt : CTUD;
+    TotalBatches : CTU;
+
+    State : DINT := 0;
+    Motor1 : BOOL := FALSE;
+    Motor2 : BOOL := FALSE;
+    GreenLight : BOOL := FALSE;
+    RedLight : BOOL := TRUE;
+    AlarmLight : BOOL := FALSE;
+    ActiveParts : DINT := 0;
+    BatchFull : BOOL := FALSE;
+    BeltEmpty : BOOL := TRUE;
+    CompletedBatches : DINT := 0;
+END_VAR
+
+FUNCTION NextConveyorState : DINT
+    VAR_INPUT
+        CurState : DINT;
+        StartPulse : BOOL;
+        StopOk : BOOL;
+        EmergOk : BOOL;
+        ResetPulse : BOOL;
+        IsBatchFull : BOOL;
+    END_VAR
+    VAR_TEMP
+        Result : DINT := 0;
+    END_VAR
+    IF NOT EmergOk THEN
+        Result := 3;
+    ELSE
+        CASE CurState OF
+            0:
+                IF StartPulse AND StopOk THEN
+                    IF IsBatchFull THEN
+                        Result := 2;
+                    ELSE
+                        Result := 1;
+                    END_IF;
+                ELSE
+                    Result := 0;
+                END_IF;
+            1:
+                IF NOT StopOk THEN
+                    Result := 0;
+                ELSIF IsBatchFull THEN
+                    Result := 2;
+                ELSE
+                    Result := 1;
+                END_IF;
+            2:
+                IF NOT StopOk THEN
+                    Result := 0;
+                ELSIF NOT IsBatchFull THEN
+                    Result := 1;
+                ELSE
+                    Result := 2;
+                END_IF;
+            3:
+                IF ResetPulse THEN
+                    Result := 0;
+                ELSE
+                    Result := 3;
+                END_IF;
+            ELSE
+                Result := 3;
+        END_CASE;
+    END_IF;
+    RETURN Result;
+END_FUNCTION
+
+FUNCTION CalcMotor1 : BOOL
+    VAR_INPUT
+        CurState : DINT;
+    END_VAR
+    RETURN CurState = 1;
+END_FUNCTION
+
+FUNCTION CalcMotor2 : BOOL
+    VAR_INPUT
+        CurState : DINT;
+        IsEmpty : BOOL;
+    END_VAR
+    RETURN ((CurState = 1) OR (CurState = 2)) AND (NOT IsEmpty);
+END_FUNCTION
+
+FUNCTION CalcGreenLight : BOOL
+    VAR_INPUT
+        CurState : DINT;
+    END_VAR
+    RETURN (CurState = 1) OR (CurState = 2);
+END_FUNCTION
+
+FUNCTION CalcRedLight : BOOL
+    VAR_INPUT
+        CurState : DINT;
+    END_VAR
+    RETURN (CurState = 0) OR (CurState = 3);
+END_FUNCTION
+
+FUNCTION CalcAlarmLight : BOOL
+    VAR_INPUT
+        CurState : DINT;
+    END_VAR
+    RETURN (CurState = 2) OR (CurState = 3);
+END_FUNCTION
+
+SFC_CHART OB_MAIN (STABILITY := FALSE)
+    INITIAL_STEP Idle:
+        N: {
+            StartEdge(CLK := StartPb);
+            ResetEdge(CLK := ResetPb);
+            EntryEdge(CLK := EntrySensor);
+            ExitEdge(CLK := ExitSensor);
+            StorageCnt(
+                CU := EmergencyOk AND StopPb AND (State = 1) AND EntryEdge.Q AND (NOT StorageCnt.QU),
+                CD := EmergencyOk AND StopPb AND ((State = 1) OR (State = 2)) AND ExitEdge.Q AND (NOT StorageCnt.QD),
+                R := (State = 3) AND EmergencyOk AND ResetEdge.Q,
+                LD := FALSE,
+                PV := BatchTarget
+            );
+            TotalBatches(CU := EmergencyOk AND StopPb AND (State = 1) AND StorageCnt.QU, R := FALSE, PV := 100);
+            State := NextConveyorState(State, StartEdge.Q, StopPb, EmergencyOk, ResetEdge.Q, StorageCnt.QU);
+            ActiveParts := StorageCnt.CV;
+            BatchFull := StorageCnt.QU;
+            BeltEmpty := StorageCnt.QD;
+            CompletedBatches := TotalBatches.CV;
+            Motor1 := CalcMotor1(State);
+            Motor2 := CalcMotor2(State, BeltEmpty);
+            GreenLight := CalcGreenLight(State);
+            RedLight := CalcRedLight(State);
+            AlarmLight := CalcAlarmLight(State);
+        }
+    END_STEP
+
+    STEP Running:
+        N: {
+            StartEdge(CLK := StartPb);
+            ResetEdge(CLK := ResetPb);
+            EntryEdge(CLK := EntrySensor);
+            ExitEdge(CLK := ExitSensor);
+            StorageCnt(
+                CU := EmergencyOk AND StopPb AND (State = 1) AND EntryEdge.Q AND (NOT StorageCnt.QU),
+                CD := EmergencyOk AND StopPb AND ((State = 1) OR (State = 2)) AND ExitEdge.Q AND (NOT StorageCnt.QD),
+                R := (State = 3) AND EmergencyOk AND ResetEdge.Q,
+                LD := FALSE,
+                PV := BatchTarget
+            );
+            TotalBatches(CU := EmergencyOk AND StopPb AND (State = 1) AND StorageCnt.QU, R := FALSE, PV := 100);
+            State := NextConveyorState(State, StartEdge.Q, StopPb, EmergencyOk, ResetEdge.Q, StorageCnt.QU);
+            ActiveParts := StorageCnt.CV;
+            BatchFull := StorageCnt.QU;
+            BeltEmpty := StorageCnt.QD;
+            CompletedBatches := TotalBatches.CV;
+            Motor1 := CalcMotor1(State);
+            Motor2 := CalcMotor2(State, BeltEmpty);
+            GreenLight := CalcGreenLight(State);
+            RedLight := CalcRedLight(State);
+            AlarmLight := CalcAlarmLight(State);
+        }
+    END_STEP
+
+    STEP FullBatch:
+        N: {
+            StartEdge(CLK := StartPb);
+            ResetEdge(CLK := ResetPb);
+            EntryEdge(CLK := EntrySensor);
+            ExitEdge(CLK := ExitSensor);
+            StorageCnt(
+                CU := EmergencyOk AND StopPb AND (State = 1) AND EntryEdge.Q AND (NOT StorageCnt.QU),
+                CD := EmergencyOk AND StopPb AND ((State = 1) OR (State = 2)) AND ExitEdge.Q AND (NOT StorageCnt.QD),
+                R := (State = 3) AND EmergencyOk AND ResetEdge.Q,
+                LD := FALSE,
+                PV := BatchTarget
+            );
+            TotalBatches(CU := EmergencyOk AND StopPb AND (State = 1) AND StorageCnt.QU, R := FALSE, PV := 100);
+            State := NextConveyorState(State, StartEdge.Q, StopPb, EmergencyOk, ResetEdge.Q, StorageCnt.QU);
+            ActiveParts := StorageCnt.CV;
+            BatchFull := StorageCnt.QU;
+            BeltEmpty := StorageCnt.QD;
+            CompletedBatches := TotalBatches.CV;
+            Motor1 := CalcMotor1(State);
+            Motor2 := CalcMotor2(State, BeltEmpty);
+            GreenLight := CalcGreenLight(State);
+            RedLight := CalcRedLight(State);
+            AlarmLight := CalcAlarmLight(State);
+        }
+    END_STEP
+
+    STEP FaultState:
+        N: {
+            StartEdge(CLK := StartPb);
+            ResetEdge(CLK := ResetPb);
+            EntryEdge(CLK := EntrySensor);
+            ExitEdge(CLK := ExitSensor);
+            StorageCnt(
+                CU := EmergencyOk AND StopPb AND (State = 1) AND EntryEdge.Q AND (NOT StorageCnt.QU),
+                CD := EmergencyOk AND StopPb AND ((State = 1) OR (State = 2)) AND ExitEdge.Q AND (NOT StorageCnt.QD),
+                R := (State = 3) AND EmergencyOk AND ResetEdge.Q,
+                LD := FALSE,
+                PV := BatchTarget
+            );
+            TotalBatches(CU := EmergencyOk AND StopPb AND (State = 1) AND StorageCnt.QU, R := FALSE, PV := 100);
+            State := NextConveyorState(State, StartEdge.Q, StopPb, EmergencyOk, ResetEdge.Q, StorageCnt.QU);
+            ActiveParts := StorageCnt.CV;
+            BatchFull := StorageCnt.QU;
+            BeltEmpty := StorageCnt.QD;
+            CompletedBatches := TotalBatches.CV;
+            Motor1 := CalcMotor1(State);
+            Motor2 := CalcMotor2(State, BeltEmpty);
+            GreenLight := CalcGreenLight(State);
+            RedLight := CalcRedLight(State);
+            AlarmLight := CalcAlarmLight(State);
+        }
+    END_STEP
+
+    TRANSITION IdleToRun FROM Idle TO Running :=
+        State = 1;
+    END_TRANSITION
+
+    TRANSITION IdleToFull FROM Idle TO FullBatch :=
+        State = 2;
+    END_TRANSITION
+
+    TRANSITION IdleToFault FROM Idle TO FaultState :=
+        State = 3;
+    END_TRANSITION
+
+    TRANSITION RunToIdle FROM Running TO Idle :=
+        State = 0;
+    END_TRANSITION
+
+    TRANSITION RunToFull FROM Running TO FullBatch :=
+        State = 2;
+    END_TRANSITION
+
+    TRANSITION RunToFault FROM Running TO FaultState :=
+        State = 3;
+    END_TRANSITION
+
+    TRANSITION FullToRun FROM FullBatch TO Running :=
+        State = 1;
+    END_TRANSITION
+
+    TRANSITION FullToIdle FROM FullBatch TO Idle :=
+        State = 0;
+    END_TRANSITION
+
+    TRANSITION FullToFault FROM FullBatch TO FaultState :=
+        State = 3;
+    END_TRANSITION
+
+    TRANSITION FaultToIdle FROM FaultState TO Idle :=
+        State = 0;
+    END_TRANSITION
+END_SFC_CHART

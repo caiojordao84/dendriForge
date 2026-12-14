@@ -1,0 +1,367 @@
+(* Station state and elapsed clocks persist across PLC scans. *)
+VAR_GLOBAL
+    StartCmd (st_0001) : BOOL := false;
+    StopCmd (st_0002) : BOOL := true;
+    EmergencyOk (st_0003) : BOOL := true;
+    FaultReset (st_0004) : BOOL := false;
+    BottlePresent (st_0005) : BOOL := false;
+    FillDone (st_0006) : BOOL := false;
+    CapDone (st_0007) : BOOL := false;
+    LabelDone (st_0008) : BOOL := false;
+    EjectDone (st_0009) : BOOL := false;
+    Now (st_0010) : TIME := T#0us;
+    StageTimeout (st_0011) : TIME := T#3s;
+    Stage (st_0012) : DINT := 0;
+    BottleCount (st_0013) : DINT := 0;
+    FaultCode (st_0014) : DINT := 0;
+    StageStart (st_0015) : TIME := T#0us;
+    PhaseStart (st_0016) : TIME := T#0us;
+    AlarmLight (st_0017) : BOOL := false;
+    Buzzer (st_0018) : BOOL := false;
+    ConveyorRun (st_0019) : BOOL := false;
+    FillValve (st_0020) : BOOL := false;
+    CapperCmd (st_0021) : BOOL := false;
+    LabelerCmd (st_0022) : BOOL := false;
+    EjectorCmd (st_0023) : BOOL := false;
+    HmiStateCode (st_0024) : DINT := 0;
+    HmiFrameIdx (st_0025) : DINT := 0;
+    HmiRow0 (st_0026) : BYTE := 0;
+    HmiRow1 (st_0027) : BYTE := 0;
+    HmiRow2 (st_0028) : BYTE := 0;
+    HmiRow3 (st_0029) : BYTE := 0;
+    HmiRow4 (st_0030) : BYTE := 0;
+END_VAR
+
+STRUCTURED_POU NextStage (st_0031) KIND FC : DINT
+    VAR_INPUT
+        Cur : DINT;
+        Start : BOOL;
+        StopOk : BOOL;
+        EmergOk : BOOL;
+        Reset : BOOL;
+        Bottle : BOOL;
+        Filled : BOOL;
+        Capped : BOOL;
+        Labeled : BOOL;
+        Ejected : BOOL;
+        Clock : TIME;
+        Began : TIME;
+        Limit : TIME;
+    END_VAR
+    VAR_TEMP
+        _ret (st_0171) : DINT;
+    END_VAR
+    BEGIN
+        #st_0032: _ret := Cur;
+        #st_0034: IF NOT EmergOk THEN
+            #st_0033: RETURN 5;
+        END_IF;
+        #st_0038: IF Cur == 5 THEN
+            #st_0036: IF Reset THEN
+                #st_0035: _ret := 0;
+            END_IF;
+            #st_0037: RETURN _ret;
+        END_IF;
+        #st_0040: IF NOT StopOk THEN
+            #st_0039: RETURN 0;
+        END_IF;
+        #st_0042: IF Cur >= 1 AND Cur <= 4 AND Clock - Began >= Limit THEN
+            #st_0041: RETURN 5;
+        END_IF;
+        #st_0054: CASE Cur OF
+            WHEN 0:
+                #st_0044: IF Start AND Bottle THEN
+                    #st_0043: _ret := 1;
+                END_IF;
+            WHEN 1:
+                #st_0046: IF Filled THEN
+                    #st_0045: _ret := 2;
+                END_IF;
+            WHEN 2:
+                #st_0048: IF Capped THEN
+                    #st_0047: _ret := 3;
+                END_IF;
+            WHEN 3:
+                #st_0050: IF Labeled THEN
+                    #st_0049: _ret := 4;
+                END_IF;
+            WHEN 4:
+                #st_0052: IF Ejected THEN
+                    #st_0051: _ret := 0;
+                END_IF;
+            ELSE
+                #st_0053: _ret := 5;
+        END_CASE;
+        #st_0172: RETURN _ret;
+END_STRUCTURED_POU
+
+STRUCTURED_POU NextFaultCode (st_0055) KIND FC : DINT
+    VAR_INPUT
+        Cur : DINT;
+        NewStage : DINT;
+        EmergOk : BOOL;
+        Previous : DINT;
+    END_VAR
+    VAR_TEMP
+        _ret (st_0173) : DINT;
+    END_VAR
+    BEGIN
+        #st_0056: _ret := Previous;
+        #st_0060: IF NOT EmergOk THEN
+            #st_0057: _ret := 1;
+        ELSIF Cur == 5 AND NewStage == 0 THEN
+            #st_0058: _ret := 0;
+        ELSIF NewStage == 5 AND Cur != 5 THEN
+            #st_0059: _ret := 2;
+        END_IF;
+        #st_0174: RETURN _ret;
+END_STRUCTURED_POU
+
+STRUCTURED_POU NextBottleCount (st_0061) KIND FC : DINT
+    VAR_INPUT
+        Cur : DINT;
+        NewStage : DINT;
+        Ejected : BOOL;
+        StopOk : BOOL;
+        EmergOk : BOOL;
+        Previous : DINT;
+    END_VAR
+    VAR_TEMP
+        _ret (st_0175) : DINT;
+    END_VAR
+    BEGIN
+        #st_0062: _ret := Previous;
+        #st_0064: IF Cur == 4 AND NewStage == 0 AND Ejected AND StopOk AND EmergOk THEN
+            #st_0063: _ret := Previous + 1;
+        END_IF;
+        #st_0176: RETURN _ret;
+END_STRUCTURED_POU
+
+STRUCTURED_POU NextStageStart (st_0065) KIND FC : TIME
+    VAR_INPUT
+        Cur : DINT;
+        NewStage : DINT;
+        Clock : TIME;
+        Previous : TIME;
+    END_VAR
+    VAR_TEMP
+        _ret (st_0177) : TIME;
+    END_VAR
+    BEGIN
+        #st_0066: _ret := Previous;
+        #st_0068: IF Cur != NewStage THEN
+            #st_0067: _ret := Clock;
+        END_IF;
+        #st_0178: RETURN _ret;
+END_STRUCTURED_POU
+
+STRUCTURED_POU NextFrameIndex (st_0069) KIND FC : DINT
+    VAR_INPUT
+        Cur : DINT;
+        NewStage : DINT;
+        Previous : DINT;
+        Clock : TIME;
+        Began : TIME;
+    END_VAR
+    VAR_TEMP
+        _ret (st_0179) : DINT;
+    END_VAR
+    BEGIN
+        #st_0070: _ret := Previous;
+        #st_0073: IF Cur != NewStage THEN
+            #st_0071: _ret := 0;
+        ELSIF Clock - Began >= T#500ms THEN
+            #st_0072: _ret := 1 - Previous;
+        END_IF;
+        #st_0180: RETURN _ret;
+END_STRUCTURED_POU
+
+STRUCTURED_POU NextPhaseStart (st_0074) KIND FC : TIME
+    VAR_INPUT
+        Cur : DINT;
+        NewStage : DINT;
+        Clock : TIME;
+        Began : TIME;
+    END_VAR
+    VAR_TEMP
+        _ret (st_0181) : TIME;
+    END_VAR
+    BEGIN
+        #st_0075: _ret := Began;
+        #st_0077: IF Cur != NewStage OR Clock - Began >= T#500ms THEN
+            #st_0076: _ret := Clock;
+        END_IF;
+        #st_0182: RETURN _ret;
+END_STRUCTURED_POU
+
+STRUCTURED_POU FrameRow (st_0082) KIND FC : BYTE
+    VAR_INPUT
+        Cur : DINT;
+        Frame : DINT;
+        RowNo : DINT;
+    END_VAR
+    VAR_TEMP
+        Lookup (st_0083) : DINT;
+    END_VAR
+    BEGIN
+        #st_0084: Lookup := Cur * 10 + Frame * 5 + RowNo;
+        #st_0146: CASE Lookup OF
+            WHEN 0:
+                #st_0085: RETURN 0;
+            WHEN 1:
+                #st_0086: RETURN 10;
+            WHEN 2:
+                #st_0087: RETURN 0;
+            WHEN 3:
+                #st_0088: RETURN 10;
+            WHEN 4:
+                #st_0089: RETURN 0;
+            WHEN 5:
+                #st_0090: RETURN 0;
+            WHEN 6:
+                #st_0091: RETURN 0;
+            WHEN 7:
+                #st_0092: RETURN 0;
+            WHEN 8:
+                #st_0093: RETURN 0;
+            WHEN 9:
+                #st_0094: RETURN 0;
+            WHEN 10:
+                #st_0095: RETURN 4;
+            WHEN 11:
+                #st_0096: RETURN 14;
+            WHEN 12:
+                #st_0097: RETURN 14;
+            WHEN 13:
+                #st_0098: RETURN 14;
+            WHEN 14:
+                #st_0099: RETURN 31;
+            WHEN 15:
+                #st_0100: RETURN 4;
+            WHEN 16:
+                #st_0101: RETURN 14;
+            WHEN 17:
+                #st_0102: RETURN 14;
+            WHEN 18:
+                #st_0103: RETURN 31;
+            WHEN 19:
+                #st_0104: RETURN 31;
+            WHEN 20:
+                #st_0105: RETURN 14;
+            WHEN 21:
+                #st_0106: RETURN 31;
+            WHEN 22:
+                #st_0107: RETURN 14;
+            WHEN 23:
+                #st_0108: RETURN 14;
+            WHEN 24:
+                #st_0109: RETURN 14;
+            WHEN 25:
+                #st_0110: RETURN 31;
+            WHEN 26:
+                #st_0111: RETURN 31;
+            WHEN 27:
+                #st_0112: RETURN 14;
+            WHEN 28:
+                #st_0113: RETURN 14;
+            WHEN 29:
+                #st_0114: RETURN 14;
+            WHEN 30:
+                #st_0115: RETURN 14;
+            WHEN 31:
+                #st_0116: RETURN 17;
+            WHEN 32:
+                #st_0117: RETURN 21;
+            WHEN 33:
+                #st_0118: RETURN 17;
+            WHEN 34:
+                #st_0119: RETURN 14;
+            WHEN 35:
+                #st_0120: RETURN 14;
+            WHEN 36:
+                #st_0121: RETURN 17;
+            WHEN 37:
+                #st_0122: RETURN 23;
+            WHEN 38:
+                #st_0123: RETURN 17;
+            WHEN 39:
+                #st_0124: RETURN 14;
+            WHEN 40:
+                #st_0125: RETURN 4;
+            WHEN 41:
+                #st_0126: RETURN 14;
+            WHEN 42:
+                #st_0127: RETURN 31;
+            WHEN 43:
+                #st_0128: RETURN 4;
+            WHEN 44:
+                #st_0129: RETURN 4;
+            WHEN 45:
+                #st_0130: RETURN 4;
+            WHEN 46:
+                #st_0131: RETURN 14;
+            WHEN 47:
+                #st_0132: RETURN 31;
+            WHEN 48:
+                #st_0133: RETURN 8;
+            WHEN 49:
+                #st_0134: RETURN 16;
+            WHEN 50:
+                #st_0135: RETURN 17;
+            WHEN 51:
+                #st_0136: RETURN 10;
+            WHEN 52:
+                #st_0137: RETURN 4;
+            WHEN 53:
+                #st_0138: RETURN 10;
+            WHEN 54:
+                #st_0139: RETURN 17;
+            WHEN 55:
+                #st_0140: RETURN 31;
+            WHEN 56:
+                #st_0141: RETURN 31;
+            WHEN 57:
+                #st_0142: RETURN 31;
+            WHEN 58:
+                #st_0143: RETURN 31;
+            WHEN 59:
+                #st_0144: RETURN 31;
+            ELSE
+                #st_0145: RETURN 0;
+        END_CASE;
+END_STRUCTURED_POU
+
+STRUCTURED_POU CopyDint (copy_dint) KIND FC : DINT
+    VAR_INPUT Value : DINT; END_VAR
+    BEGIN RETURN Value;
+END_STRUCTURED_POU
+
+NETWORK OB_MAIN
+    VAR Next : DINT := 0; END_VAR
+    RUNG 1 (sequence): CALL NextStage (Stage, StartCmd, StopCmd, EmergencyOk, FaultReset,
+        BottlePresent, FillDone, CapDone, LabelDone, EjectDone, Now, StageStart, StageTimeout) => Next @(0,0);
+    RUNG 2 (state_memory):
+        CALL NextFaultCode (Stage, Next, EmergencyOk, FaultCode) => FaultCode @(0,0) --
+        CALL NextBottleCount (Stage, Next, EjectDone, StopCmd, EmergencyOk, BottleCount) => BottleCount @(0,1) --
+        CALL NextStageStart (Stage, Next, Now, StageStart) => StageStart @(0,2) --
+        CALL NextFrameIndex (Stage, Next, HmiFrameIdx, Now, PhaseStart) => HmiFrameIdx @(0,3) --
+        CALL NextPhaseStart (Stage, Next, Now, PhaseStart) => PhaseStart @(0,4);
+    RUNG 3 (lights): CMP EQ (Next, 5) @(0,0) -- ( ) AlarmLight @(0,1);
+    RUNG 4 (buzzer): CMP EQ (Next, 5) @(0,0) -- ( ) Buzzer @(0,1);
+    RUNG 5 (conveyor):
+        | | StopCmd @(0,0) -- | | EmergencyOk @(0,1) --
+        BRANCH @(0,2) { CMP EQ (Next, 0) @(0,2) || CMP EQ (Next, 4) @(1,2) } --
+        ( ) ConveyorRun @(0,3);
+    RUNG 6 (fill_valve): | | StopCmd @(0,0) -- | | EmergencyOk @(0,1) -- CMP EQ (Next, 1) @(0,2) -- ( ) FillValve @(0,3);
+    RUNG 7 (capper_cmd): | | StopCmd @(0,0) -- | | EmergencyOk @(0,1) -- CMP EQ (Next, 2) @(0,2) -- ( ) CapperCmd @(0,3);
+    RUNG 8 (labeler_cmd): | | StopCmd @(0,0) -- | | EmergencyOk @(0,1) -- CMP EQ (Next, 3) @(0,2) -- ( ) LabelerCmd @(0,3);
+    RUNG 9 (ejector_cmd): | | StopCmd @(0,0) -- | | EmergencyOk @(0,1) -- CMP EQ (Next, 4) @(0,2) -- ( ) EjectorCmd @(0,3);
+    RUNG 10 (hmi):
+        CALL FrameRow (Next, HmiFrameIdx, 0) => HmiRow0 @(0,0) --
+        CALL FrameRow (Next, HmiFrameIdx, 1) => HmiRow1 @(0,1) --
+        CALL FrameRow (Next, HmiFrameIdx, 2) => HmiRow2 @(0,2) --
+        CALL FrameRow (Next, HmiFrameIdx, 3) => HmiRow3 @(0,3) --
+        CALL FrameRow (Next, HmiFrameIdx, 4) => HmiRow4 @(0,4);
+    RUNG 11 (publish): CALL CopyDint (Next) => HmiStateCode @(0,0) --
+        CALL CopyDint (Next) => Stage @(0,1);
+END_NETWORK

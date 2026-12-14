@@ -1,0 +1,403 @@
+(* Station state and elapsed clocks persist across PLC scans. *)
+VAR_GLOBAL
+    StartCmd : BOOL := FALSE;
+    StopCmd : BOOL := TRUE;
+    EmergencyOk : BOOL := TRUE;
+    FaultReset : BOOL := FALSE;
+    BottlePresent : BOOL := FALSE;
+    FillDone : BOOL := FALSE;
+    CapDone : BOOL := FALSE;
+    LabelDone : BOOL := FALSE;
+    EjectDone : BOOL := FALSE;
+    Now : TIME := T#0ms;
+    StageTimeout : TIME := T#3000ms;
+    Stage : DINT := 0;
+    Next : DINT := 0;
+    BottleCount : DINT := 0;
+    FaultCode : DINT := 0;
+    StageStart : TIME := T#0ms;
+    PhaseStart : TIME := T#0ms;
+    AlarmLight : BOOL := FALSE;
+    Buzzer : BOOL := FALSE;
+    ConveyorRun : BOOL := FALSE;
+    FillValve : BOOL := FALSE;
+    CapperCmd : BOOL := FALSE;
+    LabelerCmd : BOOL := FALSE;
+    EjectorCmd : BOOL := FALSE;
+    HmiStateCode : DINT := 0;
+    HmiFrameIdx : DINT := 0;
+    HmiRow0 : BYTE := 0;
+    HmiRow1 : BYTE := 0;
+    HmiRow2 : BYTE := 0;
+    HmiRow3 : BYTE := 0;
+    HmiRow4 : BYTE := 0;
+END_VAR
+
+FUNCTION NextStage : DINT
+    VAR_INPUT Cur : DINT; Start : BOOL; StopOk : BOOL; EmergOk : BOOL; Reset : BOOL; Bottle : BOOL;
+        Filled : BOOL; Capped : BOOL; Labeled : BOOL; Ejected : BOOL;
+        Clock : TIME; Began : TIME; Limit : TIME; END_VAR
+    VAR Result : DINT; END_VAR
+    Result := Cur;
+    IF NOT EmergOk THEN Result := 5; RETURN Result; END_IF;
+    IF Cur = 5 THEN
+        IF Reset THEN Result := 0; END_IF;
+        RETURN Result;
+    END_IF;
+    IF NOT StopOk THEN Result := 0; RETURN Result; END_IF;
+    IF (Cur >= 1) AND (Cur <= 4) AND ((Clock - Began) >= Limit) THEN
+        Result := 5; RETURN Result;
+    END_IF;
+    CASE Cur OF
+        0: IF Start AND Bottle THEN Result := 1; END_IF;
+        1: IF Filled THEN Result := 2; END_IF;
+        2: IF Capped THEN Result := 3; END_IF;
+        3: IF Labeled THEN Result := 4; END_IF;
+        4: IF Ejected THEN Result := 0; END_IF;
+        ELSE Result := 5;
+    END_CASE;
+    RETURN Result;
+END_FUNCTION
+
+FUNCTION NextFaultCode : DINT
+    VAR_INPUT Cur : DINT; NewStage : DINT; EmergOk : BOOL; Previous : DINT; END_VAR
+    VAR Result : DINT; END_VAR
+    Result := Previous;
+    IF NOT EmergOk THEN Result := 1;
+    ELSIF (Cur = 5) AND (NewStage = 0) THEN Result := 0;
+    ELSIF (NewStage = 5) AND (Cur <> 5) THEN Result := 2;
+    END_IF;
+    RETURN Result;
+END_FUNCTION
+
+FUNCTION NextBottleCount : DINT
+    VAR_INPUT Cur : DINT; NewStage : DINT; Ejected : BOOL; StopOk : BOOL; EmergOk : BOOL; Previous : DINT; END_VAR
+    VAR Result : DINT; END_VAR
+    Result := Previous;
+    IF (Cur = 4) AND (NewStage = 0) AND Ejected AND StopOk AND EmergOk THEN Result := Previous + 1; END_IF;
+    RETURN Result;
+END_FUNCTION
+
+FUNCTION NextStageStart : TIME
+    VAR_INPUT Cur : DINT; NewStage : DINT; Clock : TIME; Previous : TIME; END_VAR
+    VAR Result : TIME; END_VAR
+    Result := Previous;
+    IF Cur <> NewStage THEN Result := Clock; END_IF;
+    RETURN Result;
+END_FUNCTION
+
+FUNCTION NextFrameIndex : DINT
+    VAR_INPUT Cur : DINT; NewStage : DINT; Previous : DINT; Clock : TIME; Began : TIME; END_VAR
+    VAR Result : DINT; END_VAR
+    Result := Previous;
+    IF Cur <> NewStage THEN Result := 0;
+    ELSIF (Clock - Began) >= T#500ms THEN Result := 1 - Previous;
+    END_IF;
+    RETURN Result;
+END_FUNCTION
+
+FUNCTION NextPhaseStart : TIME
+    VAR_INPUT Cur : DINT; NewStage : DINT; Clock : TIME; Began : TIME; END_VAR
+    VAR Result : TIME; END_VAR
+    Result := Began;
+    IF (Cur <> NewStage) OR ((Clock - Began) >= T#500ms) THEN Result := Clock; END_IF;
+    RETURN Result;
+END_FUNCTION
+
+FUNCTION StationCommand : BOOL
+    VAR_INPUT Cur : DINT; Requested : DINT; END_VAR
+    VAR Result : BOOL; END_VAR
+    Result := Cur = Requested;
+    RETURN Result;
+END_FUNCTION
+
+FUNCTION BeltCommand : BOOL
+    VAR_INPUT Cur : DINT; StopOk : BOOL; EmergOk : BOOL; END_VAR
+    VAR Result : BOOL; END_VAR
+    Result := StopOk AND EmergOk AND ((Cur = 0) OR (Cur = 4));
+    RETURN Result;
+END_FUNCTION
+
+FUNCTION FrameRow : BYTE
+    VAR_INPUT Cur : DINT; Frame : DINT; RowNo : DINT; END_VAR
+    VAR Lookup : DINT; END_VAR
+    VAR Result : BYTE; END_VAR
+    Lookup := Cur * 10 + Frame * 5 + RowNo;
+    CASE Lookup OF
+        0: Result := 0;
+        1: Result := 10;
+        2: Result := 0;
+        3: Result := 10;
+        4: Result := 0;
+        5: Result := 0;
+        6: Result := 0;
+        7: Result := 0;
+        8: Result := 0;
+        9: Result := 0;
+        10: Result := 4;
+        11: Result := 14;
+        12: Result := 14;
+        13: Result := 14;
+        14: Result := 31;
+        15: Result := 4;
+        16: Result := 14;
+        17: Result := 14;
+        18: Result := 31;
+        19: Result := 31;
+        20: Result := 14;
+        21: Result := 31;
+        22: Result := 14;
+        23: Result := 14;
+        24: Result := 14;
+        25: Result := 31;
+        26: Result := 31;
+        27: Result := 14;
+        28: Result := 14;
+        29: Result := 14;
+        30: Result := 14;
+        31: Result := 17;
+        32: Result := 21;
+        33: Result := 17;
+        34: Result := 14;
+        35: Result := 14;
+        36: Result := 17;
+        37: Result := 23;
+        38: Result := 17;
+        39: Result := 14;
+        40: Result := 4;
+        41: Result := 14;
+        42: Result := 31;
+        43: Result := 4;
+        44: Result := 4;
+        45: Result := 4;
+        46: Result := 14;
+        47: Result := 31;
+        48: Result := 8;
+        49: Result := 16;
+        50: Result := 17;
+        51: Result := 10;
+        52: Result := 4;
+        53: Result := 10;
+        54: Result := 17;
+        55: Result := 31;
+        56: Result := 31;
+        57: Result := 31;
+        58: Result := 31;
+        59: Result := 31;
+        ELSE Result := 0;
+    END_CASE;
+    RETURN Result;
+END_FUNCTION
+
+SFC_CHART OB_MAIN (STABILITY := FALSE)
+    INITIAL_STEP IDLE:
+        N: {
+            Next := NextStage(Stage, StartCmd, StopCmd, EmergencyOk, FaultReset, BottlePresent,
+            FillDone, CapDone, LabelDone, EjectDone, Now, StageStart, StageTimeout);
+            FaultCode := NextFaultCode(Stage, Next, EmergencyOk, FaultCode);
+            BottleCount := NextBottleCount(Stage, Next, EjectDone, StopCmd, EmergencyOk, BottleCount);
+            StageStart := NextStageStart(Stage, Next, Now, StageStart);
+            HmiFrameIdx := NextFrameIndex(Stage, Next, HmiFrameIdx, Now, PhaseStart);
+            PhaseStart := NextPhaseStart(Stage, Next, Now, PhaseStart);
+            Stage := Next;
+            AlarmLight := Stage = 5;
+            Buzzer := Stage = 5;
+            ConveyorRun := BeltCommand(Stage, StopCmd, EmergencyOk);
+            FillValve := StationCommand(Stage, 1);
+            CapperCmd := StationCommand(Stage, 2);
+            LabelerCmd := StationCommand(Stage, 3);
+            EjectorCmd := StationCommand(Stage, 4);
+            HmiStateCode := Stage;
+            HmiRow0 := FrameRow(Stage, HmiFrameIdx, 0);
+            HmiRow1 := FrameRow(Stage, HmiFrameIdx, 1);
+            HmiRow2 := FrameRow(Stage, HmiFrameIdx, 2);
+            HmiRow3 := FrameRow(Stage, HmiFrameIdx, 3);
+            HmiRow4 := FrameRow(Stage, HmiFrameIdx, 4);
+        }
+    END_STEP
+    STEP FILLING:
+        N: {
+            Next := NextStage(Stage, StartCmd, StopCmd, EmergencyOk, FaultReset, BottlePresent,
+            FillDone, CapDone, LabelDone, EjectDone, Now, StageStart, StageTimeout);
+            FaultCode := NextFaultCode(Stage, Next, EmergencyOk, FaultCode);
+            BottleCount := NextBottleCount(Stage, Next, EjectDone, StopCmd, EmergencyOk, BottleCount);
+            StageStart := NextStageStart(Stage, Next, Now, StageStart);
+            HmiFrameIdx := NextFrameIndex(Stage, Next, HmiFrameIdx, Now, PhaseStart);
+            PhaseStart := NextPhaseStart(Stage, Next, Now, PhaseStart);
+            Stage := Next;
+            AlarmLight := Stage = 5;
+            Buzzer := Stage = 5;
+            ConveyorRun := BeltCommand(Stage, StopCmd, EmergencyOk);
+            FillValve := StationCommand(Stage, 1);
+            CapperCmd := StationCommand(Stage, 2);
+            LabelerCmd := StationCommand(Stage, 3);
+            EjectorCmd := StationCommand(Stage, 4);
+            HmiStateCode := Stage;
+            HmiRow0 := FrameRow(Stage, HmiFrameIdx, 0);
+            HmiRow1 := FrameRow(Stage, HmiFrameIdx, 1);
+            HmiRow2 := FrameRow(Stage, HmiFrameIdx, 2);
+            HmiRow3 := FrameRow(Stage, HmiFrameIdx, 3);
+            HmiRow4 := FrameRow(Stage, HmiFrameIdx, 4);
+        }
+    END_STEP
+    STEP CAPPING:
+        N: {
+            Next := NextStage(Stage, StartCmd, StopCmd, EmergencyOk, FaultReset, BottlePresent,
+            FillDone, CapDone, LabelDone, EjectDone, Now, StageStart, StageTimeout);
+            FaultCode := NextFaultCode(Stage, Next, EmergencyOk, FaultCode);
+            BottleCount := NextBottleCount(Stage, Next, EjectDone, StopCmd, EmergencyOk, BottleCount);
+            StageStart := NextStageStart(Stage, Next, Now, StageStart);
+            HmiFrameIdx := NextFrameIndex(Stage, Next, HmiFrameIdx, Now, PhaseStart);
+            PhaseStart := NextPhaseStart(Stage, Next, Now, PhaseStart);
+            Stage := Next;
+            AlarmLight := Stage = 5;
+            Buzzer := Stage = 5;
+            ConveyorRun := BeltCommand(Stage, StopCmd, EmergencyOk);
+            FillValve := StationCommand(Stage, 1);
+            CapperCmd := StationCommand(Stage, 2);
+            LabelerCmd := StationCommand(Stage, 3);
+            EjectorCmd := StationCommand(Stage, 4);
+            HmiStateCode := Stage;
+            HmiRow0 := FrameRow(Stage, HmiFrameIdx, 0);
+            HmiRow1 := FrameRow(Stage, HmiFrameIdx, 1);
+            HmiRow2 := FrameRow(Stage, HmiFrameIdx, 2);
+            HmiRow3 := FrameRow(Stage, HmiFrameIdx, 3);
+            HmiRow4 := FrameRow(Stage, HmiFrameIdx, 4);
+        }
+    END_STEP
+    STEP LABELING:
+        N: {
+            Next := NextStage(Stage, StartCmd, StopCmd, EmergencyOk, FaultReset, BottlePresent,
+            FillDone, CapDone, LabelDone, EjectDone, Now, StageStart, StageTimeout);
+            FaultCode := NextFaultCode(Stage, Next, EmergencyOk, FaultCode);
+            BottleCount := NextBottleCount(Stage, Next, EjectDone, StopCmd, EmergencyOk, BottleCount);
+            StageStart := NextStageStart(Stage, Next, Now, StageStart);
+            HmiFrameIdx := NextFrameIndex(Stage, Next, HmiFrameIdx, Now, PhaseStart);
+            PhaseStart := NextPhaseStart(Stage, Next, Now, PhaseStart);
+            Stage := Next;
+            AlarmLight := Stage = 5;
+            Buzzer := Stage = 5;
+            ConveyorRun := BeltCommand(Stage, StopCmd, EmergencyOk);
+            FillValve := StationCommand(Stage, 1);
+            CapperCmd := StationCommand(Stage, 2);
+            LabelerCmd := StationCommand(Stage, 3);
+            EjectorCmd := StationCommand(Stage, 4);
+            HmiStateCode := Stage;
+            HmiRow0 := FrameRow(Stage, HmiFrameIdx, 0);
+            HmiRow1 := FrameRow(Stage, HmiFrameIdx, 1);
+            HmiRow2 := FrameRow(Stage, HmiFrameIdx, 2);
+            HmiRow3 := FrameRow(Stage, HmiFrameIdx, 3);
+            HmiRow4 := FrameRow(Stage, HmiFrameIdx, 4);
+        }
+    END_STEP
+    STEP EJECTING:
+        N: {
+            Next := NextStage(Stage, StartCmd, StopCmd, EmergencyOk, FaultReset, BottlePresent,
+            FillDone, CapDone, LabelDone, EjectDone, Now, StageStart, StageTimeout);
+            FaultCode := NextFaultCode(Stage, Next, EmergencyOk, FaultCode);
+            BottleCount := NextBottleCount(Stage, Next, EjectDone, StopCmd, EmergencyOk, BottleCount);
+            StageStart := NextStageStart(Stage, Next, Now, StageStart);
+            HmiFrameIdx := NextFrameIndex(Stage, Next, HmiFrameIdx, Now, PhaseStart);
+            PhaseStart := NextPhaseStart(Stage, Next, Now, PhaseStart);
+            Stage := Next;
+            AlarmLight := Stage = 5;
+            Buzzer := Stage = 5;
+            ConveyorRun := BeltCommand(Stage, StopCmd, EmergencyOk);
+            FillValve := StationCommand(Stage, 1);
+            CapperCmd := StationCommand(Stage, 2);
+            LabelerCmd := StationCommand(Stage, 3);
+            EjectorCmd := StationCommand(Stage, 4);
+            HmiStateCode := Stage;
+            HmiRow0 := FrameRow(Stage, HmiFrameIdx, 0);
+            HmiRow1 := FrameRow(Stage, HmiFrameIdx, 1);
+            HmiRow2 := FrameRow(Stage, HmiFrameIdx, 2);
+            HmiRow3 := FrameRow(Stage, HmiFrameIdx, 3);
+            HmiRow4 := FrameRow(Stage, HmiFrameIdx, 4);
+        }
+    END_STEP
+    STEP FAULT:
+        N: {
+            Next := NextStage(Stage, StartCmd, StopCmd, EmergencyOk, FaultReset, BottlePresent,
+            FillDone, CapDone, LabelDone, EjectDone, Now, StageStart, StageTimeout);
+            FaultCode := NextFaultCode(Stage, Next, EmergencyOk, FaultCode);
+            BottleCount := NextBottleCount(Stage, Next, EjectDone, StopCmd, EmergencyOk, BottleCount);
+            StageStart := NextStageStart(Stage, Next, Now, StageStart);
+            HmiFrameIdx := NextFrameIndex(Stage, Next, HmiFrameIdx, Now, PhaseStart);
+            PhaseStart := NextPhaseStart(Stage, Next, Now, PhaseStart);
+            Stage := Next;
+            AlarmLight := Stage = 5;
+            Buzzer := Stage = 5;
+            ConveyorRun := BeltCommand(Stage, StopCmd, EmergencyOk);
+            FillValve := StationCommand(Stage, 1);
+            CapperCmd := StationCommand(Stage, 2);
+            LabelerCmd := StationCommand(Stage, 3);
+            EjectorCmd := StationCommand(Stage, 4);
+            HmiStateCode := Stage;
+            HmiRow0 := FrameRow(Stage, HmiFrameIdx, 0);
+            HmiRow1 := FrameRow(Stage, HmiFrameIdx, 1);
+            HmiRow2 := FrameRow(Stage, HmiFrameIdx, 2);
+            HmiRow3 := FrameRow(Stage, HmiFrameIdx, 3);
+            HmiRow4 := FrameRow(Stage, HmiFrameIdx, 4);
+        }
+    END_STEP
+    TRANSITION IDLEToFILLING FROM IDLE TO FILLING := NextStage(Stage, StartCmd, StopCmd, EmergencyOk, FaultReset, BottlePresent, FillDone, CapDone, LabelDone, EjectDone, Now, StageStart, StageTimeout) = 1;
+    END_TRANSITION
+    TRANSITION IDLEToCAPPING FROM IDLE TO CAPPING := NextStage(Stage, StartCmd, StopCmd, EmergencyOk, FaultReset, BottlePresent, FillDone, CapDone, LabelDone, EjectDone, Now, StageStart, StageTimeout) = 2;
+    END_TRANSITION
+    TRANSITION IDLEToLABELING FROM IDLE TO LABELING := NextStage(Stage, StartCmd, StopCmd, EmergencyOk, FaultReset, BottlePresent, FillDone, CapDone, LabelDone, EjectDone, Now, StageStart, StageTimeout) = 3;
+    END_TRANSITION
+    TRANSITION IDLEToEJECTING FROM IDLE TO EJECTING := NextStage(Stage, StartCmd, StopCmd, EmergencyOk, FaultReset, BottlePresent, FillDone, CapDone, LabelDone, EjectDone, Now, StageStart, StageTimeout) = 4;
+    END_TRANSITION
+    TRANSITION IDLEToFAULT FROM IDLE TO FAULT := NextStage(Stage, StartCmd, StopCmd, EmergencyOk, FaultReset, BottlePresent, FillDone, CapDone, LabelDone, EjectDone, Now, StageStart, StageTimeout) = 5;
+    END_TRANSITION
+    TRANSITION FILLINGToIDLE FROM FILLING TO IDLE := NextStage(Stage, StartCmd, StopCmd, EmergencyOk, FaultReset, BottlePresent, FillDone, CapDone, LabelDone, EjectDone, Now, StageStart, StageTimeout) = 0;
+    END_TRANSITION
+    TRANSITION FILLINGToCAPPING FROM FILLING TO CAPPING := NextStage(Stage, StartCmd, StopCmd, EmergencyOk, FaultReset, BottlePresent, FillDone, CapDone, LabelDone, EjectDone, Now, StageStart, StageTimeout) = 2;
+    END_TRANSITION
+    TRANSITION FILLINGToLABELING FROM FILLING TO LABELING := NextStage(Stage, StartCmd, StopCmd, EmergencyOk, FaultReset, BottlePresent, FillDone, CapDone, LabelDone, EjectDone, Now, StageStart, StageTimeout) = 3;
+    END_TRANSITION
+    TRANSITION FILLINGToEJECTING FROM FILLING TO EJECTING := NextStage(Stage, StartCmd, StopCmd, EmergencyOk, FaultReset, BottlePresent, FillDone, CapDone, LabelDone, EjectDone, Now, StageStart, StageTimeout) = 4;
+    END_TRANSITION
+    TRANSITION FILLINGToFAULT FROM FILLING TO FAULT := NextStage(Stage, StartCmd, StopCmd, EmergencyOk, FaultReset, BottlePresent, FillDone, CapDone, LabelDone, EjectDone, Now, StageStart, StageTimeout) = 5;
+    END_TRANSITION
+    TRANSITION CAPPINGToIDLE FROM CAPPING TO IDLE := NextStage(Stage, StartCmd, StopCmd, EmergencyOk, FaultReset, BottlePresent, FillDone, CapDone, LabelDone, EjectDone, Now, StageStart, StageTimeout) = 0;
+    END_TRANSITION
+    TRANSITION CAPPINGToFILLING FROM CAPPING TO FILLING := NextStage(Stage, StartCmd, StopCmd, EmergencyOk, FaultReset, BottlePresent, FillDone, CapDone, LabelDone, EjectDone, Now, StageStart, StageTimeout) = 1;
+    END_TRANSITION
+    TRANSITION CAPPINGToLABELING FROM CAPPING TO LABELING := NextStage(Stage, StartCmd, StopCmd, EmergencyOk, FaultReset, BottlePresent, FillDone, CapDone, LabelDone, EjectDone, Now, StageStart, StageTimeout) = 3;
+    END_TRANSITION
+    TRANSITION CAPPINGToEJECTING FROM CAPPING TO EJECTING := NextStage(Stage, StartCmd, StopCmd, EmergencyOk, FaultReset, BottlePresent, FillDone, CapDone, LabelDone, EjectDone, Now, StageStart, StageTimeout) = 4;
+    END_TRANSITION
+    TRANSITION CAPPINGToFAULT FROM CAPPING TO FAULT := NextStage(Stage, StartCmd, StopCmd, EmergencyOk, FaultReset, BottlePresent, FillDone, CapDone, LabelDone, EjectDone, Now, StageStart, StageTimeout) = 5;
+    END_TRANSITION
+    TRANSITION LABELINGToIDLE FROM LABELING TO IDLE := NextStage(Stage, StartCmd, StopCmd, EmergencyOk, FaultReset, BottlePresent, FillDone, CapDone, LabelDone, EjectDone, Now, StageStart, StageTimeout) = 0;
+    END_TRANSITION
+    TRANSITION LABELINGToFILLING FROM LABELING TO FILLING := NextStage(Stage, StartCmd, StopCmd, EmergencyOk, FaultReset, BottlePresent, FillDone, CapDone, LabelDone, EjectDone, Now, StageStart, StageTimeout) = 1;
+    END_TRANSITION
+    TRANSITION LABELINGToCAPPING FROM LABELING TO CAPPING := NextStage(Stage, StartCmd, StopCmd, EmergencyOk, FaultReset, BottlePresent, FillDone, CapDone, LabelDone, EjectDone, Now, StageStart, StageTimeout) = 2;
+    END_TRANSITION
+    TRANSITION LABELINGToEJECTING FROM LABELING TO EJECTING := NextStage(Stage, StartCmd, StopCmd, EmergencyOk, FaultReset, BottlePresent, FillDone, CapDone, LabelDone, EjectDone, Now, StageStart, StageTimeout) = 4;
+    END_TRANSITION
+    TRANSITION LABELINGToFAULT FROM LABELING TO FAULT := NextStage(Stage, StartCmd, StopCmd, EmergencyOk, FaultReset, BottlePresent, FillDone, CapDone, LabelDone, EjectDone, Now, StageStart, StageTimeout) = 5;
+    END_TRANSITION
+    TRANSITION EJECTINGToIDLE FROM EJECTING TO IDLE := NextStage(Stage, StartCmd, StopCmd, EmergencyOk, FaultReset, BottlePresent, FillDone, CapDone, LabelDone, EjectDone, Now, StageStart, StageTimeout) = 0;
+    END_TRANSITION
+    TRANSITION EJECTINGToFILLING FROM EJECTING TO FILLING := NextStage(Stage, StartCmd, StopCmd, EmergencyOk, FaultReset, BottlePresent, FillDone, CapDone, LabelDone, EjectDone, Now, StageStart, StageTimeout) = 1;
+    END_TRANSITION
+    TRANSITION EJECTINGToCAPPING FROM EJECTING TO CAPPING := NextStage(Stage, StartCmd, StopCmd, EmergencyOk, FaultReset, BottlePresent, FillDone, CapDone, LabelDone, EjectDone, Now, StageStart, StageTimeout) = 2;
+    END_TRANSITION
+    TRANSITION EJECTINGToLABELING FROM EJECTING TO LABELING := NextStage(Stage, StartCmd, StopCmd, EmergencyOk, FaultReset, BottlePresent, FillDone, CapDone, LabelDone, EjectDone, Now, StageStart, StageTimeout) = 3;
+    END_TRANSITION
+    TRANSITION EJECTINGToFAULT FROM EJECTING TO FAULT := NextStage(Stage, StartCmd, StopCmd, EmergencyOk, FaultReset, BottlePresent, FillDone, CapDone, LabelDone, EjectDone, Now, StageStart, StageTimeout) = 5;
+    END_TRANSITION
+    TRANSITION FAULTToIDLE FROM FAULT TO IDLE := NextStage(Stage, StartCmd, StopCmd, EmergencyOk, FaultReset, BottlePresent, FillDone, CapDone, LabelDone, EjectDone, Now, StageStart, StageTimeout) = 0;
+    END_TRANSITION
+    TRANSITION FAULTToFILLING FROM FAULT TO FILLING := NextStage(Stage, StartCmd, StopCmd, EmergencyOk, FaultReset, BottlePresent, FillDone, CapDone, LabelDone, EjectDone, Now, StageStart, StageTimeout) = 1;
+    END_TRANSITION
+    TRANSITION FAULTToCAPPING FROM FAULT TO CAPPING := NextStage(Stage, StartCmd, StopCmd, EmergencyOk, FaultReset, BottlePresent, FillDone, CapDone, LabelDone, EjectDone, Now, StageStart, StageTimeout) = 2;
+    END_TRANSITION
+    TRANSITION FAULTToLABELING FROM FAULT TO LABELING := NextStage(Stage, StartCmd, StopCmd, EmergencyOk, FaultReset, BottlePresent, FillDone, CapDone, LabelDone, EjectDone, Now, StageStart, StageTimeout) = 3;
+    END_TRANSITION
+    TRANSITION FAULTToEJECTING FROM FAULT TO EJECTING := NextStage(Stage, StartCmd, StopCmd, EmergencyOk, FaultReset, BottlePresent, FillDone, CapDone, LabelDone, EjectDone, Now, StageStart, StageTimeout) = 4;
+    END_TRANSITION
+END_SFC_CHART

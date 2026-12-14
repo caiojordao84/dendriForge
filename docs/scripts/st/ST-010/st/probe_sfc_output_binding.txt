@@ -1,0 +1,12 @@
+VAR_GLOBAL
+    Mgr : PageManager;
+    CmdIssued : DINT;
+END_VAR
+FUNCTION_BLOCK PageManager
+VAR_OUTPUT CmdOut : DINT; END_VAR
+END_FUNCTION_BLOCK
+SFC_CHART OB_MAIN (STABILITY := TRUE)
+    INITIAL_STEP Manage:
+        N: { Mgr(CmdOut => CmdIssued); }
+    END_STEP
+END_SFC_CHART

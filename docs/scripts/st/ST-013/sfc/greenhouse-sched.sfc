@@ -1,0 +1,306 @@
+(* Calendar inputs are local civil time; safety contacts are true when healthy. *)
+VAR_GLOBAL
+    Year : DINT := 2026;
+    Month : DINT := 1;
+    Day : DINT := 1;
+    Hour : DINT := 0;
+    Minute : DINT := 0;
+    EmergencyOk : BOOL := TRUE;
+    TankEmpty : BOOL := FALSE;
+    CancelCmd : BOOL := FALSE;
+    TempTenths : DINT := 200;
+    RainDetected : BOOL := FALSE;
+    MaintZ0 : BOOL := FALSE;
+    MaintZ1 : BOOL := FALSE;
+    MaintZ2 : BOOL := FALSE;
+    MaintZ3 : BOOL := FALSE;
+    CancelWindowKey : DINT := 0;
+    WindowKey : DINT := 0;
+    ActiveSlot : DINT := -1;
+    ActiveZone : DINT := -1;
+    Valve0 : BOOL := FALSE;
+    Valve1 : BOOL := FALSE;
+    Valve2 : BOOL := FALSE;
+    Valve3 : BOOL := FALSE;
+    PumpOn : BOOL := FALSE;
+    AlarmLight : BOOL := FALSE;
+    BlockedLight : BOOL := FALSE;
+END_VAR
+
+FUNCTION DaysInMonth : DINT
+    VAR_INPUT Y : DINT; M : DINT; END_VAR
+    VAR Result : DINT; END_VAR
+    CASE M OF
+        1, 3, 5, 7, 8, 10, 12: Result := 31;
+        4, 6, 9, 11: Result := 30;
+        2:
+            IF ((Y MOD 4 = 0) AND (Y MOD 100 <> 0)) OR (Y MOD 400 = 0) THEN
+                Result := 29;
+            ELSE
+                Result := 28;
+            END_IF;
+        ELSE Result := 0;
+    END_CASE;
+    RETURN Result;
+END_FUNCTION
+
+FUNCTION ScheduleKey : DINT
+    VAR_INPUT Y : DINT; M : DINT; D : DINT; H : DINT; Min : DINT; END_VAR
+    VAR PrevY : DINT; PrevM : DINT; PrevD : DINT; NowMin : DINT; StartMin : DINT; Duration : DINT; END_VAR
+    VAR Result : DINT; END_VAR
+
+    Result := 0;
+    IF (Y < 1970) OR (M < 1) OR (M > 12) OR (D < 1) OR (D > DaysInMonth(Y, M))
+        OR (H < 0) OR (H > 23) OR (Min < 0) OR (Min > 59) THEN
+        RETURN Result;
+    END_IF;
+    NowMin := H * 60 + Min;
+    CASE M OF
+        12, 1, 2: StartMin := 720; Duration := 10;
+        3, 4, 5: StartMin := 390; Duration := 20;
+        6, 7, 8: StartMin := 1420; Duration := 15;
+        9, 10, 11: StartMin := 420; Duration := 15;
+    END_CASE;
+    IF (NowMin >= StartMin) AND (NowMin < StartMin + 4 * Duration) THEN
+        Result := Y * 10000 + M * 100 + D;
+        RETURN Result;
+    END_IF;
+    (* The previous civil date owns the window after midnight. *)
+    IF NowMin < 40 THEN
+        PrevY := Y;
+        PrevM := M;
+        PrevD := D - 1;
+        IF PrevD = 0 THEN
+            PrevM := M - 1;
+            IF PrevM = 0 THEN
+                PrevM := 12;
+                PrevY := Y - 1;
+            END_IF;
+            PrevD := DaysInMonth(PrevY, PrevM);
+        END_IF;
+        IF (PrevM >= 6) AND (PrevM <= 8) THEN
+            Result := PrevY * 10000 + PrevM * 100 + PrevD;
+        END_IF;
+    END_IF;
+    RETURN Result;
+END_FUNCTION
+
+FUNCTION ScheduleSlot : DINT
+    VAR_INPUT KeyVal : DINT; H : DINT; Min : DINT; END_VAR
+    VAR StartMonth : DINT; StartMin : DINT; Duration : DINT; Remaining : DINT; Slot : DINT; END_VAR
+    VAR Result : DINT; END_VAR
+
+    Result := -1;
+    IF KeyVal = 0 THEN RETURN Result; END_IF;
+    StartMonth := (KeyVal MOD 10000) / 100;
+    CASE StartMonth OF
+        12, 1, 2: StartMin := 720; Duration := 10;
+        3, 4, 5: StartMin := 390; Duration := 20;
+        6, 7, 8: StartMin := 1420; Duration := 15;
+        9, 10, 11: StartMin := 420; Duration := 15;
+        ELSE RETURN Result;
+    END_CASE;
+    Remaining := H * 60 + Min - StartMin;
+    IF Remaining < 0 THEN Remaining := Remaining + 1440; END_IF;
+    Slot := 0;
+    WHILE (Remaining >= Duration) AND (Slot < 4) DO
+        Remaining := Remaining - Duration;
+        Slot := Slot + 1;
+    END_WHILE;
+    IF Slot < 4 THEN Result := Slot; END_IF;
+    RETURN Result;
+END_FUNCTION
+
+FUNCTION NextCancelKey : DINT
+    VAR_INPUT KeyVal : DINT; Command : BOOL; Previous : DINT; END_VAR
+    VAR Result : DINT; END_VAR
+
+    Result := 0;
+    IF KeyVal <> 0 THEN
+        IF Command OR (Previous = KeyVal) THEN Result := KeyVal; END_IF;
+    END_IF;
+    RETURN Result;
+END_FUNCTION
+
+FUNCTION SelectZone : DINT
+    VAR_INPUT Slot : DINT; EmergOk : BOOL; Empty : BOOL; Cancelled : BOOL; Temp : DINT; Rain : BOOL; M0 : BOOL; M1 : BOOL; M2 : BOOL; M3 : BOOL; Cmd0 : BOOL; Cmd1 : BOOL; Cmd2 : BOOL; Cmd3 : BOOL; CmdPump : BOOL; END_VAR
+    VAR I : DINT; VerifyCount : DINT; Safe : BOOL; END_VAR
+    VAR Result : DINT; END_VAR
+
+    Result := -1;
+    VerifyCount := 0;
+    WHILE TRUE DO
+        Safe := EmergOk AND (NOT Empty) AND (NOT Cmd0) AND (NOT Cmd1) AND (NOT Cmd2) AND (NOT Cmd3) AND (NOT CmdPump);
+        VerifyCount := VerifyCount + 1;
+        IF Safe OR (VerifyCount >= 1) THEN EXIT; END_IF;
+    END_WHILE;
+    IF (Slot < 0) OR (Slot > 3) THEN RETURN Result; END_IF;
+    FOR I := 0 TO 3 BY 1 DO
+        IF NOT Safe THEN EXIT; END_IF;
+        IF Cancelled THEN EXIT; END_IF;
+        IF Temp < 20 THEN EXIT; END_IF;
+        IF I <> Slot THEN CONTINUE; END_IF;
+        IF Rain AND (I >= 2) THEN CONTINUE; END_IF;
+        IF ((I = 0) AND M0) OR ((I = 1) AND M1) OR ((I = 2) AND M2) OR ((I = 3) AND M3) THEN
+            CONTINUE;
+        END_IF;
+        Result := I;
+    END_FOR;
+    RETURN Result;
+END_FUNCTION
+
+FUNCTION ValveForZone : BOOL
+    VAR_INPUT Selected : DINT; Number : DINT; END_VAR
+    VAR Result : BOOL; END_VAR
+
+    Result := Selected = Number;
+    RETURN Result;
+END_FUNCTION
+
+FUNCTION IsBlocked : BOOL
+    VAR_INPUT Slot : DINT; EmergOk : BOOL; Empty : BOOL; Cancelled : BOOL; Temp : DINT; Rain : BOOL; END_VAR
+    VAR Result : BOOL; END_VAR
+
+    Result := (Slot >= 0) AND EmergOk AND (NOT Empty) AND (Cancelled OR (Temp < 20) OR Rain);
+    RETURN Result;
+END_FUNCTION
+
+FUNCTION IsCancelled : BOOL
+    VAR_INPUT KeyVal : DINT; Latched : DINT; END_VAR
+    VAR Result : BOOL; END_VAR
+    Result := (KeyVal <> 0) AND (Latched = KeyVal);
+    RETURN Result;
+END_FUNCTION
+
+FUNCTION PumpForZone : BOOL
+    VAR_INPUT Selected : DINT; END_VAR
+    VAR Result : BOOL; END_VAR
+    Result := Selected >= 0;
+    RETURN Result;
+END_FUNCTION
+
+FUNCTION CriticalAlarm : BOOL
+    VAR_INPUT EmergOk : BOOL; Empty : BOOL; END_VAR
+    VAR Result : BOOL; END_VAR
+    Result := (NOT EmergOk) OR Empty;
+    RETURN Result;
+END_FUNCTION
+
+SFC_CHART OB_MAIN (STABILITY := FALSE)
+    INITIAL_STEP Idle:
+        N: {
+            WindowKey := ScheduleKey(Year, Month, Day, Hour, Minute);
+            ActiveSlot := ScheduleSlot(WindowKey, Hour, Minute);
+            CancelWindowKey := NextCancelKey(WindowKey, CancelCmd, CancelWindowKey);
+            PumpOn := FALSE;
+            Valve0 := FALSE;
+            Valve1 := FALSE;
+            Valve2 := FALSE;
+            Valve3 := FALSE;
+            ActiveZone := SelectZone(ActiveSlot, EmergencyOk, TankEmpty,
+            IsCancelled(WindowKey, CancelWindowKey), TempTenths, RainDetected,
+            MaintZ0, MaintZ1, MaintZ2, MaintZ3, Valve0, Valve1, Valve2, Valve3, PumpOn);
+            Valve0 := ValveForZone(ActiveZone, 0);
+            Valve1 := ValveForZone(ActiveZone, 1);
+            Valve2 := ValveForZone(ActiveZone, 2);
+            Valve3 := ValveForZone(ActiveZone, 3);
+            PumpOn := PumpForZone(ActiveZone);
+            AlarmLight := CriticalAlarm(EmergencyOk, TankEmpty);
+            BlockedLight := IsBlocked(ActiveSlot, EmergencyOk, TankEmpty,
+            IsCancelled(WindowKey, CancelWindowKey), TempTenths, RainDetected);
+        }
+    END_STEP
+    STEP Watering:
+        N: {
+            WindowKey := ScheduleKey(Year, Month, Day, Hour, Minute);
+            ActiveSlot := ScheduleSlot(WindowKey, Hour, Minute);
+            CancelWindowKey := NextCancelKey(WindowKey, CancelCmd, CancelWindowKey);
+            PumpOn := FALSE;
+            Valve0 := FALSE;
+            Valve1 := FALSE;
+            Valve2 := FALSE;
+            Valve3 := FALSE;
+            ActiveZone := SelectZone(ActiveSlot, EmergencyOk, TankEmpty,
+            IsCancelled(WindowKey, CancelWindowKey), TempTenths, RainDetected,
+            MaintZ0, MaintZ1, MaintZ2, MaintZ3, Valve0, Valve1, Valve2, Valve3, PumpOn);
+            Valve0 := ValveForZone(ActiveZone, 0);
+            Valve1 := ValveForZone(ActiveZone, 1);
+            Valve2 := ValveForZone(ActiveZone, 2);
+            Valve3 := ValveForZone(ActiveZone, 3);
+            PumpOn := PumpForZone(ActiveZone);
+            AlarmLight := CriticalAlarm(EmergencyOk, TankEmpty);
+            BlockedLight := IsBlocked(ActiveSlot, EmergencyOk, TankEmpty,
+            IsCancelled(WindowKey, CancelWindowKey), TempTenths, RainDetected);
+        }
+    END_STEP
+    STEP Blocked:
+        N: {
+            WindowKey := ScheduleKey(Year, Month, Day, Hour, Minute);
+            ActiveSlot := ScheduleSlot(WindowKey, Hour, Minute);
+            CancelWindowKey := NextCancelKey(WindowKey, CancelCmd, CancelWindowKey);
+            PumpOn := FALSE;
+            Valve0 := FALSE;
+            Valve1 := FALSE;
+            Valve2 := FALSE;
+            Valve3 := FALSE;
+            ActiveZone := SelectZone(ActiveSlot, EmergencyOk, TankEmpty,
+            IsCancelled(WindowKey, CancelWindowKey), TempTenths, RainDetected,
+            MaintZ0, MaintZ1, MaintZ2, MaintZ3, Valve0, Valve1, Valve2, Valve3, PumpOn);
+            Valve0 := ValveForZone(ActiveZone, 0);
+            Valve1 := ValveForZone(ActiveZone, 1);
+            Valve2 := ValveForZone(ActiveZone, 2);
+            Valve3 := ValveForZone(ActiveZone, 3);
+            PumpOn := PumpForZone(ActiveZone);
+            AlarmLight := CriticalAlarm(EmergencyOk, TankEmpty);
+            BlockedLight := IsBlocked(ActiveSlot, EmergencyOk, TankEmpty,
+            IsCancelled(WindowKey, CancelWindowKey), TempTenths, RainDetected);
+        }
+    END_STEP
+    STEP Alarm:
+        N: {
+            WindowKey := ScheduleKey(Year, Month, Day, Hour, Minute);
+            ActiveSlot := ScheduleSlot(WindowKey, Hour, Minute);
+            CancelWindowKey := NextCancelKey(WindowKey, CancelCmd, CancelWindowKey);
+            PumpOn := FALSE;
+            Valve0 := FALSE;
+            Valve1 := FALSE;
+            Valve2 := FALSE;
+            Valve3 := FALSE;
+            ActiveZone := SelectZone(ActiveSlot, EmergencyOk, TankEmpty,
+            IsCancelled(WindowKey, CancelWindowKey), TempTenths, RainDetected,
+            MaintZ0, MaintZ1, MaintZ2, MaintZ3, Valve0, Valve1, Valve2, Valve3, PumpOn);
+            Valve0 := ValveForZone(ActiveZone, 0);
+            Valve1 := ValveForZone(ActiveZone, 1);
+            Valve2 := ValveForZone(ActiveZone, 2);
+            Valve3 := ValveForZone(ActiveZone, 3);
+            PumpOn := PumpForZone(ActiveZone);
+            AlarmLight := CriticalAlarm(EmergencyOk, TankEmpty);
+            BlockedLight := IsBlocked(ActiveSlot, EmergencyOk, TankEmpty,
+            IsCancelled(WindowKey, CancelWindowKey), TempTenths, RainDetected);
+        }
+    END_STEP
+    TRANSITION IdleToWatering FROM Idle TO Watering := ScheduleKey(Year, Month, Day, Hour, Minute) <> 0 AND EmergencyOk AND NOT TankEmpty AND NOT CancelCmd AND TempTenths >= 20;
+    END_TRANSITION
+    TRANSITION IdleToBlocked FROM Idle TO Blocked := ScheduleKey(Year, Month, Day, Hour, Minute) <> 0 AND EmergencyOk AND NOT TankEmpty AND (CancelCmd OR TempTenths < 20);
+    END_TRANSITION
+    TRANSITION IdleToAlarm FROM Idle TO Alarm := (NOT EmergencyOk) OR TankEmpty;
+    END_TRANSITION
+    TRANSITION WateringToIdle FROM Watering TO Idle := ScheduleKey(Year, Month, Day, Hour, Minute) = 0 AND EmergencyOk AND NOT TankEmpty;
+    END_TRANSITION
+    TRANSITION WateringToBlocked FROM Watering TO Blocked := ScheduleKey(Year, Month, Day, Hour, Minute) <> 0 AND EmergencyOk AND NOT TankEmpty AND (CancelCmd OR TempTenths < 20);
+    END_TRANSITION
+    TRANSITION WateringToAlarm FROM Watering TO Alarm := (NOT EmergencyOk) OR TankEmpty;
+    END_TRANSITION
+    TRANSITION BlockedToIdle FROM Blocked TO Idle := ScheduleKey(Year, Month, Day, Hour, Minute) = 0 AND EmergencyOk AND NOT TankEmpty;
+    END_TRANSITION
+    TRANSITION BlockedToWatering FROM Blocked TO Watering := ScheduleKey(Year, Month, Day, Hour, Minute) <> 0 AND EmergencyOk AND NOT TankEmpty AND NOT CancelCmd AND TempTenths >= 20;
+    END_TRANSITION
+    TRANSITION BlockedToAlarm FROM Blocked TO Alarm := (NOT EmergencyOk) OR TankEmpty;
+    END_TRANSITION
+    TRANSITION AlarmToIdle FROM Alarm TO Idle := ScheduleKey(Year, Month, Day, Hour, Minute) = 0 AND EmergencyOk AND NOT TankEmpty;
+    END_TRANSITION
+    TRANSITION AlarmToWatering FROM Alarm TO Watering := ScheduleKey(Year, Month, Day, Hour, Minute) <> 0 AND EmergencyOk AND NOT TankEmpty AND NOT CancelCmd AND TempTenths >= 20;
+    END_TRANSITION
+    TRANSITION AlarmToBlocked FROM Alarm TO Blocked := ScheduleKey(Year, Month, Day, Hour, Minute) <> 0 AND EmergencyOk AND NOT TankEmpty AND (CancelCmd OR TempTenths < 20);
+    END_TRANSITION
+END_SFC_CHART

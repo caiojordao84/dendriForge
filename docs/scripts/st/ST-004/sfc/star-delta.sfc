@@ -1,0 +1,128 @@
+// Logical I/O and timer instances for a cyclic star-delta starter.
+VAR_GLOBAL
+    StartCmd : BOOL := FALSE;
+    EmergencyOk : BOOL := TRUE;
+    HornTime : TIME := T#500ms;
+    StarTime : TIME := T#3000ms;
+    DeadTime : TIME := T#200ms;
+    FanTime : TIME := T#2000ms;
+
+    HornTimer : TP;
+    StarTimer : TON;
+    DeltaTimer : TON;
+    FanTimer : TOF;
+
+    MainContactor : BOOL := FALSE;
+    StarContactor : BOOL := FALSE;
+    DeltaContactor : BOOL := FALSE;
+    WarningHorn : BOOL := FALSE;
+    CoolingFan : BOOL := FALSE;
+    HornElapsed : TIME := T#0ms;
+    StarElapsed : TIME := T#0ms;
+    DeltaElapsed : TIME := T#0ms;
+    FanElapsed : TIME := T#0ms;
+END_VAR
+
+SFC_CHART OB_MAIN (STABILITY := FALSE)
+    INITIAL_STEP Idle:
+        N: {
+            HornTimer(IN := FALSE, PT := HornTime);
+            StarTimer(IN := FALSE, PT := StarTime);
+            DeltaTimer(IN := FALSE, PT := StarTime + DeadTime);
+            MainContactor := FALSE;
+            StarContactor := FALSE;
+            DeltaContactor := FALSE;
+            FanTimer(IN := FALSE, PT := FanTime);
+            WarningHorn := HornTimer.Q;
+            CoolingFan := FanTimer.Q;
+            HornElapsed := HornTimer.ET;
+            StarElapsed := StarTimer.ET;
+            DeltaElapsed := DeltaTimer.ET;
+            FanElapsed := FanTimer.ET;
+        }
+    END_STEP
+
+    STEP Star:
+        N: {
+            HornTimer(IN := TRUE, PT := HornTime);
+            StarTimer(IN := TRUE, PT := StarTime);
+            DeltaTimer(IN := TRUE, PT := StarTime + DeadTime);
+            MainContactor := TRUE;
+            StarContactor := TRUE;
+            DeltaContactor := FALSE;
+            FanTimer(IN := TRUE, PT := FanTime);
+            WarningHorn := HornTimer.Q;
+            CoolingFan := FanTimer.Q;
+            HornElapsed := HornTimer.ET;
+            StarElapsed := StarTimer.ET;
+            DeltaElapsed := DeltaTimer.ET;
+            FanElapsed := FanTimer.ET;
+        }
+    END_STEP
+
+    STEP DeadPhase:
+        N: {
+            HornTimer(IN := TRUE, PT := HornTime);
+            StarTimer(IN := TRUE, PT := StarTime);
+            DeltaTimer(IN := TRUE, PT := StarTime + DeadTime);
+            MainContactor := TRUE;
+            StarContactor := FALSE;
+            DeltaContactor := FALSE;
+            FanTimer(IN := TRUE, PT := FanTime);
+            WarningHorn := HornTimer.Q;
+            CoolingFan := FanTimer.Q;
+            HornElapsed := HornTimer.ET;
+            StarElapsed := StarTimer.ET;
+            DeltaElapsed := DeltaTimer.ET;
+            FanElapsed := FanTimer.ET;
+        }
+    END_STEP
+
+    STEP Delta:
+        N: {
+            HornTimer(IN := TRUE, PT := HornTime);
+            StarTimer(IN := TRUE, PT := StarTime);
+            DeltaTimer(IN := TRUE, PT := StarTime + DeadTime);
+            MainContactor := TRUE;
+            StarContactor := FALSE;
+            DeltaContactor := TRUE;
+            FanTimer(IN := TRUE, PT := FanTime);
+            WarningHorn := HornTimer.Q;
+            CoolingFan := FanTimer.Q;
+            HornElapsed := HornTimer.ET;
+            StarElapsed := StarTimer.ET;
+            DeltaElapsed := DeltaTimer.ET;
+            FanElapsed := FanTimer.ET;
+        }
+    END_STEP
+
+    TRANSITION StartMotor FROM Idle TO Star :=
+        StartCmd AND EmergencyOk AND (StarTime > T#0ms) AND (DeadTime > T#0ms)
+        AND (HornTime >= T#0ms) AND (FanTime >= T#0ms);
+    END_TRANSITION
+
+    TRANSITION FinishStar FROM Star TO DeadPhase :=
+        StartCmd AND EmergencyOk AND (StarTime > T#0ms) AND (DeadTime > T#0ms)
+        AND (HornTime >= T#0ms) AND (FanTime >= T#0ms) AND (Star.T >= StarTime);
+    END_TRANSITION
+
+    TRANSITION AbortStar FROM Star TO Idle :=
+        NOT (StartCmd AND EmergencyOk AND (StarTime > T#0ms) AND (DeadTime > T#0ms)
+        AND (HornTime >= T#0ms) AND (FanTime >= T#0ms));
+    END_TRANSITION
+
+    TRANSITION CloseDelta FROM DeadPhase TO Delta :=
+        StartCmd AND EmergencyOk AND (StarTime > T#0ms) AND (DeadTime > T#0ms)
+        AND (HornTime >= T#0ms) AND (FanTime >= T#0ms) AND (DeadPhase.T >= DeadTime);
+    END_TRANSITION
+
+    TRANSITION AbortDeadTime FROM DeadPhase TO Idle :=
+        NOT (StartCmd AND EmergencyOk AND (StarTime > T#0ms) AND (DeadTime > T#0ms)
+        AND (HornTime >= T#0ms) AND (FanTime >= T#0ms));
+    END_TRANSITION
+
+    TRANSITION StopDelta FROM Delta TO Idle :=
+        NOT (StartCmd AND EmergencyOk AND (StarTime > T#0ms) AND (DeadTime > T#0ms)
+        AND (HornTime >= T#0ms) AND (FanTime >= T#0ms));
+    END_TRANSITION
+END_SFC_CHART

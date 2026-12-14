@@ -1,0 +1,816 @@
+<?xml version='1.0' encoding='utf-8'?>
+<project xmlns="http://www.plcopen.org/xml/tc6_0201" xmlns:xhtml="http://www.w3.org/1999/xhtml">
+  <fileHeader companyName="dendriForge" productName="ST-010 recipe-pages" productVersion="1" creationDateTime="2026-12-14T00:00:00Z" />
+  <contentHeader name="ST-010 recipe-pages" language="en">
+    <coordinateInfo>
+      <fbd>
+        <scaling x="10" y="10" />
+      </fbd>
+      <ld>
+        <scaling x="10" y="10" />
+      </ld>
+      <sfc>
+        <scaling x="10" y="10" />
+      </sfc>
+    </coordinateInfo>
+  </contentHeader>
+  <types>
+    <dataTypes>
+      <dataType name="PageHeader">
+        <baseType>
+          <struct>
+            <variable name="ActivePage">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="PendingDirty">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="LastVal">
+              <type>
+                <BYTE />
+              </type>
+            </variable>
+          </struct>
+        </baseType>
+      </dataType>
+    </dataTypes>
+    <pous>
+      <pou name="AdvanceRecipe" pouType="function">
+        <interface>
+          <returnType>
+            <DINT />
+          </returnType>
+          <inputVars>
+            <variable name="WriteReq">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="Page">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="Offset">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="Value">
+              <type>
+                <BYTE />
+              </type>
+            </variable>
+            <variable name="FlushReq">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="WriteFail">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="ClearReq">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+          </inputVars>
+          <tempVars>
+            <variable name="Index">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="TargetPage">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </tempVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>IF NOT Processed THEN
+Processed := true;
+CmdIssued := 0;
+FlushedPage := -(1);
+Tx0 := 0;
+Tx1 := 0;
+Tx2 := 0;
+Tx3 := 0;
+FlushErr := false;
+IF WriteReq AND Page &gt;= 0 AND Page &lt; 2 AND Offset &gt;= 0 AND Offset &lt; 4 THEN
+Index := Page * 4 + Offset;
+Store[Index] := Value;
+Header.ActivePage := Page;
+Header.LastVal := Value;
+IF Page == 0 THEN
+Dirty0 := true;
+                ELSE
+Dirty1 := true;
+                END_IF;
+            END_IF;
+IF ClearReq AND Page &gt;= 0 AND Page &lt; 2 THEN
+Index := Page * 4;
+Store[Index] := 0;
+Store[Index + 1] := 0;
+Store[Index + 2] := 0;
+Store[Index + 3] := 0;
+IF Page == 0 THEN
+Dirty0 := false;
+Retry0 := false;
+                ELSE
+Dirty1 := false;
+Retry1 := false;
+                END_IF;
+CmdIssued := 3;
+FlushedPage := Page;
+            ELSIF (FlushReq OR Retry0 OR Retry1) AND (Dirty0 OR Dirty1) THEN
+TargetPage := 0;
+IF Retry0 THEN
+TargetPage := 0;
+                ELSIF Retry1 THEN
+TargetPage := 1;
+                ELSIF NOT Dirty0 THEN
+TargetPage := 1;
+                END_IF;
+FlushedPage := TargetPage;
+Index := TargetPage * 4;
+Tx0 := Store[Index];
+Tx1 := Store[Index + 1];
+Tx2 := Store[Index + 2];
+Tx3 := Store[Index + 3];
+CmdIssued := 1;
+IF TargetPage == 0 AND Retry0 OR TargetPage == 1 AND Retry1 THEN
+CmdIssued := 2;
+                END_IF;
+IF WriteFail THEN
+FlushErr := true;
+IF TargetPage == 0 THEN
+Retry0 := true;
+                    ELSE
+Retry1 := true;
+                    END_IF;
+                ELSE
+IF TargetPage == 0 THEN
+Dirty0 := false;
+Retry0 := false;
+                    ELSE
+Dirty1 := false;
+Retry1 := false;
+                    END_IF;
+                END_IF;
+            END_IF;
+DirtyMask := 0;
+IF Dirty0 AND Dirty1 THEN
+DirtyMask := 3;
+            ELSIF Dirty0 THEN
+DirtyMask := 1;
+            ELSIF Dirty1 THEN
+DirtyMask := 2;
+            END_IF;
+FlushBusy := Dirty0 OR Dirty1;
+Header.PendingDirty := FlushBusy;
+        END_IF;
+RETURN CmdIssued;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="PageManager" pouType="functionBlock">
+        <interface>
+          <inputVars>
+            <variable name="EN">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="WriteReq">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="Page">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="Offset">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="Value">
+              <type>
+                <BYTE />
+              </type>
+            </variable>
+            <variable name="FlushReq">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="WriteFail">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="ClearReq">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+          </inputVars>
+          <outputVars>
+            <variable name="ENO">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="CmdOut">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="PageOut">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="Byte0">
+              <type>
+                <BYTE />
+              </type>
+            </variable>
+            <variable name="Byte1">
+              <type>
+                <BYTE />
+              </type>
+            </variable>
+            <variable name="Byte2">
+              <type>
+                <BYTE />
+              </type>
+            </variable>
+            <variable name="Byte3">
+              <type>
+                <BYTE />
+              </type>
+            </variable>
+            <variable name="Busy">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="WriteErr">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="MaskOut">
+              <type>
+                <BYTE />
+              </type>
+            </variable>
+          </outputVars>
+          <tempVars>
+            <variable name="Index">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="TargetPage">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </tempVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>ENO := EN;
+CmdOut := AdvanceRecipe(WriteReq, Page, Offset, Value, FlushReq, WriteFail, ClearReq);
+PageOut := FlushedPage;
+Byte0 := Tx0;
+Byte1 := Tx1;
+Byte2 := Tx2;
+Byte3 := Tx3;
+Busy := FlushBusy;
+WriteErr := FlushErr;
+MaskOut := DirtyMask;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="OB_MAIN" pouType="program">
+        <interface>
+          <localVars>
+            <variable name="WriteBtn">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="PageIndex">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+            <variable name="ByteIndex">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+            <variable name="WriteValue">
+              <type>
+                <BYTE />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+            <variable name="FlushBtn">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="WriteFail">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="ClearBtn">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="CmdIssued">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+            <variable name="FlushedPage">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="-1" />
+              </initialValue>
+            </variable>
+            <variable name="Tx0">
+              <type>
+                <BYTE />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+            <variable name="Tx1">
+              <type>
+                <BYTE />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+            <variable name="Tx2">
+              <type>
+                <BYTE />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+            <variable name="Tx3">
+              <type>
+                <BYTE />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+            <variable name="FlushBusy">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="FlushErr">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="DirtyMask">
+              <type>
+                <BYTE />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+            <variable name="Processed">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="Store">
+              <type>
+                <array>
+                  <dimension lower="0" upper="7" />
+                  <baseType>
+                    <BYTE />
+                  </baseType>
+                </array>
+              </type>
+            </variable>
+            <variable name="Dirty0">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="Dirty1">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="Retry0">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="Retry1">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="Header">
+              <type>
+                <derived name="PageHeader" />
+              </type>
+            </variable>
+            <variable name="Mgr">
+              <type>
+                <derived name="PageManager" />
+              </type>
+            </variable>
+          </localVars>
+        </interface>
+        <body>
+          <LD>
+            <leftPowerRail localId="1" executionOrderId="1" width="10" height="390">
+              <position x="20" y="30" />
+              <connectionPointOut formalParameter="out">
+                <relPosition x="10" y="20" />
+              </connectionPointOut>
+            </leftPowerRail>
+            <coil localId="2" executionOrderId="2" width="40" height="24" negated="false" storage="reset">
+              <position x="90" y="50" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="1" formalParameter="out" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>Processed</variable>
+            </coil>
+            <inVariable localId="3" executionOrderId="3" width="120" height="24">
+              <position x="90" y="188" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>WriteBtn</expression>
+            </inVariable>
+            <inVariable localId="4" executionOrderId="4" width="120" height="24">
+              <position x="90" y="216" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>PageIndex</expression>
+            </inVariable>
+            <inVariable localId="5" executionOrderId="5" width="120" height="24">
+              <position x="90" y="244" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>ByteIndex</expression>
+            </inVariable>
+            <inVariable localId="6" executionOrderId="6" width="120" height="24">
+              <position x="90" y="272" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>WriteValue</expression>
+            </inVariable>
+            <inVariable localId="7" executionOrderId="7" width="120" height="24">
+              <position x="90" y="300" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>FlushBtn</expression>
+            </inVariable>
+            <inVariable localId="8" executionOrderId="8" width="120" height="24">
+              <position x="90" y="328" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>WriteFail</expression>
+            </inVariable>
+            <inVariable localId="9" executionOrderId="9" width="120" height="24">
+              <position x="90" y="356" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>ClearBtn</expression>
+            </inVariable>
+            <block localId="10" executionOrderId="10" typeName="PageManager" instanceName="Mgr" width="140" height="234">
+              <position x="230" y="160" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="1" formalParameter="out" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="WriteReq">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="3" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Page">
+                  <connectionPointIn>
+                    <relPosition x="0" y="58" />
+                    <connection refLocalId="4" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Offset">
+                  <connectionPointIn>
+                    <relPosition x="0" y="78" />
+                    <connection refLocalId="5" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Value">
+                  <connectionPointIn>
+                    <relPosition x="0" y="98" />
+                    <connection refLocalId="6" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="FlushReq">
+                  <connectionPointIn>
+                    <relPosition x="0" y="118" />
+                    <connection refLocalId="7" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="WriteFail">
+                  <connectionPointIn>
+                    <relPosition x="0" y="138" />
+                    <connection refLocalId="8" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="ClearReq">
+                  <connectionPointIn>
+                    <relPosition x="0" y="158" />
+                    <connection refLocalId="9" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="ENO">
+                  <connectionPointOut>
+                    <relPosition x="140" y="18" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="CmdOut">
+                  <connectionPointOut>
+                    <relPosition x="140" y="38" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="PageOut">
+                  <connectionPointOut>
+                    <relPosition x="140" y="58" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="Byte0">
+                  <connectionPointOut>
+                    <relPosition x="140" y="78" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="Byte1">
+                  <connectionPointOut>
+                    <relPosition x="140" y="98" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="Byte2">
+                  <connectionPointOut>
+                    <relPosition x="140" y="118" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="Byte3">
+                  <connectionPointOut>
+                    <relPosition x="140" y="138" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="Busy">
+                  <connectionPointOut>
+                    <relPosition x="140" y="158" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="WriteErr">
+                  <connectionPointOut>
+                    <relPosition x="140" y="178" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="MaskOut">
+                  <connectionPointOut>
+                    <relPosition x="140" y="198" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <inVariable localId="11" executionOrderId="11" width="120" height="24">
+              <position x="90" y="298" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>WriteBtn</expression>
+            </inVariable>
+            <inVariable localId="12" executionOrderId="12" width="120" height="24">
+              <position x="90" y="326" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>PageIndex</expression>
+            </inVariable>
+            <inVariable localId="13" executionOrderId="13" width="120" height="24">
+              <position x="90" y="354" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>ByteIndex</expression>
+            </inVariable>
+            <inVariable localId="14" executionOrderId="14" width="120" height="24">
+              <position x="90" y="382" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>WriteValue</expression>
+            </inVariable>
+            <inVariable localId="15" executionOrderId="15" width="120" height="24">
+              <position x="90" y="410" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>FlushBtn</expression>
+            </inVariable>
+            <inVariable localId="16" executionOrderId="16" width="120" height="24">
+              <position x="90" y="438" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>WriteFail</expression>
+            </inVariable>
+            <inVariable localId="17" executionOrderId="17" width="120" height="24">
+              <position x="90" y="466" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>ClearBtn</expression>
+            </inVariable>
+            <block localId="18" executionOrderId="18" typeName="AdvanceRecipe" width="140" height="234">
+              <position x="230" y="270" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="1" formalParameter="out" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="WriteReq">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="11" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Page">
+                  <connectionPointIn>
+                    <relPosition x="0" y="58" />
+                    <connection refLocalId="12" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Offset">
+                  <connectionPointIn>
+                    <relPosition x="0" y="78" />
+                    <connection refLocalId="13" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Value">
+                  <connectionPointIn>
+                    <relPosition x="0" y="98" />
+                    <connection refLocalId="14" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="FlushReq">
+                  <connectionPointIn>
+                    <relPosition x="0" y="118" />
+                    <connection refLocalId="15" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="WriteFail">
+                  <connectionPointIn>
+                    <relPosition x="0" y="138" />
+                    <connection refLocalId="16" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="ClearReq">
+                  <connectionPointIn>
+                    <relPosition x="0" y="158" />
+                    <connection refLocalId="17" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="ENO">
+                  <connectionPointOut>
+                    <relPosition x="140" y="18" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="38" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="19" executionOrderId="19" width="120" height="24">
+              <position x="390" y="302" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="18" formalParameter="OUT" />
+              </connectionPointIn>
+              <expression>CmdIssued</expression>
+            </outVariable>
+            <rightPowerRail localId="20" executionOrderId="20" width="10" height="390">
+              <position x="570" y="30" />
+              <connectionPointIn>
+                <relPosition x="0" y="20" />
+                <connection refLocalId="2" />
+                <connection refLocalId="10" formalParameter="ENO" />
+                <connection refLocalId="18" formalParameter="ENO" />
+              </connectionPointIn>
+            </rightPowerRail>
+          </LD>
+        </body>
+      </pou>
+    </pous>
+  </types>
+  <instances>
+    <configurations />
+  </instances>
+</project>

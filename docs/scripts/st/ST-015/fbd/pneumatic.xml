@@ -1,0 +1,2445 @@
+<?xml version='1.0' encoding='utf-8'?>
+<project xmlns="http://www.plcopen.org/xml/tc6_0201" xmlns:xhtml="http://www.w3.org/1999/xhtml">
+  <fileHeader companyName="dendriForge" productName="ST-015 Pneumatic Station FBD" productVersion="1" creationDateTime="2026-12-13T00:00:00Z" />
+  <contentHeader name="ST-015 Pneumatic Station FBD" language="en">
+    <coordinateInfo>
+      <fbd>
+        <scaling x="10" y="10" />
+      </fbd>
+      <ld>
+        <scaling x="10" y="10" />
+      </ld>
+      <sfc>
+        <scaling x="10" y="10" />
+      </sfc>
+    </coordinateInfo>
+  </contentHeader>
+  <types>
+    <dataTypes />
+    <pous>
+      <pou name="OB_MAIN" pouType="program">
+        <interface>
+          <localVars>
+            <variable name="SensorA0">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="TRUE" />
+              </initialValue>
+            </variable>
+            <variable name="SensorA1">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="SensorB0">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="TRUE" />
+              </initialValue>
+            </variable>
+            <variable name="SensorB1">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="StartPb">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="StopPb">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="TRUE" />
+              </initialValue>
+            </variable>
+            <variable name="EmergencyOk">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="TRUE" />
+              </initialValue>
+            </variable>
+            <variable name="ResetPb">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="RecipeSelect">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+            <variable name="Now">
+              <type>
+                <TIME />
+              </type>
+              <initialValue>
+                <simpleValue value="T#0ms" />
+              </initialValue>
+            </variable>
+            <variable name="MoveTimeout">
+              <type>
+                <TIME />
+              </type>
+              <initialValue>
+                <simpleValue value="T#3000ms" />
+              </initialValue>
+            </variable>
+            <variable name="Phase">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+            <variable name="Fault">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+            <variable name="LastFault">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+            <variable name="ActiveRecipe">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+            <variable name="RetainedCycles">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+            <variable name="StepStart">
+              <type>
+                <TIME />
+              </type>
+              <initialValue>
+                <simpleValue value="T#0ms" />
+              </initialValue>
+            </variable>
+            <variable name="PrevStart">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="PrevReset">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="ValveAExt">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="ValveARet">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="ValveBExt">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="ValveBRet">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="RunLight">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="FaultLight">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="TimeoutLight">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+          </localVars>
+        </interface>
+        <body>
+          <FBD>
+            <inVariable localId="1" width="130" height="24" executionOrderId="1">
+              <position x="30" y="40" />
+              <connectionPointOut>
+                <relPosition x="130" y="12" />
+              </connectionPointOut>
+              <expression>SensorA0</expression>
+            </inVariable>
+            <inVariable localId="2" width="130" height="24" executionOrderId="2">
+              <position x="30" y="140" />
+              <connectionPointOut>
+                <relPosition x="130" y="12" />
+              </connectionPointOut>
+              <expression>SensorA1</expression>
+            </inVariable>
+            <inVariable localId="3" width="130" height="24" executionOrderId="3">
+              <position x="30" y="240" />
+              <connectionPointOut>
+                <relPosition x="130" y="12" />
+              </connectionPointOut>
+              <expression>SensorB0</expression>
+            </inVariable>
+            <inVariable localId="4" width="130" height="24" executionOrderId="4">
+              <position x="30" y="340" />
+              <connectionPointOut>
+                <relPosition x="130" y="12" />
+              </connectionPointOut>
+              <expression>SensorB1</expression>
+            </inVariable>
+            <inVariable localId="5" width="130" height="24" executionOrderId="5">
+              <position x="30" y="440" />
+              <connectionPointOut>
+                <relPosition x="130" y="12" />
+              </connectionPointOut>
+              <expression>StartPb</expression>
+            </inVariable>
+            <inVariable localId="6" width="130" height="24" executionOrderId="6">
+              <position x="30" y="540" />
+              <connectionPointOut>
+                <relPosition x="130" y="12" />
+              </connectionPointOut>
+              <expression>StopPb</expression>
+            </inVariable>
+            <inVariable localId="7" width="130" height="24" executionOrderId="7">
+              <position x="30" y="640" />
+              <connectionPointOut>
+                <relPosition x="130" y="12" />
+              </connectionPointOut>
+              <expression>EmergencyOk</expression>
+            </inVariable>
+            <inVariable localId="8" width="130" height="24" executionOrderId="8">
+              <position x="30" y="740" />
+              <connectionPointOut>
+                <relPosition x="130" y="12" />
+              </connectionPointOut>
+              <expression>ResetPb</expression>
+            </inVariable>
+            <inVariable localId="9" width="130" height="24" executionOrderId="9">
+              <position x="30" y="840" />
+              <connectionPointOut>
+                <relPosition x="130" y="12" />
+              </connectionPointOut>
+              <expression>RecipeSelect</expression>
+            </inVariable>
+            <inVariable localId="10" width="130" height="24" executionOrderId="10">
+              <position x="30" y="940" />
+              <connectionPointOut>
+                <relPosition x="130" y="12" />
+              </connectionPointOut>
+              <expression>Now</expression>
+            </inVariable>
+            <inVariable localId="11" width="130" height="24" executionOrderId="11">
+              <position x="30" y="1040" />
+              <connectionPointOut>
+                <relPosition x="130" y="12" />
+              </connectionPointOut>
+              <expression>MoveTimeout</expression>
+            </inVariable>
+            <inVariable localId="12" width="130" height="24" executionOrderId="12">
+              <position x="30" y="1140" />
+              <connectionPointOut>
+                <relPosition x="130" y="12" />
+              </connectionPointOut>
+              <expression>Phase</expression>
+            </inVariable>
+            <inVariable localId="13" width="130" height="24" executionOrderId="13">
+              <position x="30" y="1240" />
+              <connectionPointOut>
+                <relPosition x="130" y="12" />
+              </connectionPointOut>
+              <expression>Fault</expression>
+            </inVariable>
+            <inVariable localId="14" width="130" height="24" executionOrderId="14">
+              <position x="30" y="1340" />
+              <connectionPointOut>
+                <relPosition x="130" y="12" />
+              </connectionPointOut>
+              <expression>LastFault</expression>
+            </inVariable>
+            <inVariable localId="15" width="130" height="24" executionOrderId="15">
+              <position x="30" y="1440" />
+              <connectionPointOut>
+                <relPosition x="130" y="12" />
+              </connectionPointOut>
+              <expression>ActiveRecipe</expression>
+            </inVariable>
+            <inVariable localId="16" width="130" height="24" executionOrderId="16">
+              <position x="30" y="1540" />
+              <connectionPointOut>
+                <relPosition x="130" y="12" />
+              </connectionPointOut>
+              <expression>RetainedCycles</expression>
+            </inVariable>
+            <inVariable localId="17" width="130" height="24" executionOrderId="17">
+              <position x="30" y="1640" />
+              <connectionPointOut>
+                <relPosition x="130" y="12" />
+              </connectionPointOut>
+              <expression>StepStart</expression>
+            </inVariable>
+            <inVariable localId="18" width="130" height="24" executionOrderId="18">
+              <position x="30" y="1740" />
+              <connectionPointOut>
+                <relPosition x="130" y="12" />
+              </connectionPointOut>
+              <expression>PrevStart</expression>
+            </inVariable>
+            <inVariable localId="19" width="130" height="24" executionOrderId="19">
+              <position x="30" y="1840" />
+              <connectionPointOut>
+                <relPosition x="130" y="12" />
+              </connectionPointOut>
+              <expression>PrevReset</expression>
+            </inVariable>
+            <inVariable localId="20" width="130" height="24" executionOrderId="20">
+              <position x="30" y="1940" />
+              <connectionPointOut>
+                <relPosition x="130" y="12" />
+              </connectionPointOut>
+              <expression>0</expression>
+            </inVariable>
+            <inVariable localId="21" width="130" height="24" executionOrderId="21">
+              <position x="30" y="2040" />
+              <connectionPointOut>
+                <relPosition x="130" y="12" />
+              </connectionPointOut>
+              <expression>1</expression>
+            </inVariable>
+            <inVariable localId="22" width="130" height="24" executionOrderId="22">
+              <position x="30" y="2140" />
+              <connectionPointOut>
+                <relPosition x="130" y="12" />
+              </connectionPointOut>
+              <expression>2</expression>
+            </inVariable>
+            <inVariable localId="23" width="130" height="24" executionOrderId="23">
+              <position x="30" y="2240" />
+              <connectionPointOut>
+                <relPosition x="130" y="12" />
+              </connectionPointOut>
+              <expression>3</expression>
+            </inVariable>
+            <inVariable localId="24" width="130" height="24" executionOrderId="24">
+              <position x="30" y="2340" />
+              <connectionPointOut>
+                <relPosition x="130" y="12" />
+              </connectionPointOut>
+              <expression>5</expression>
+            </inVariable>
+            <block localId="25" width="140" height="50" executionOrderId="25" typeName="NOT">
+              <position x="250" y="40" />
+              <inputVariables>
+                <variable formalParameter="IN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="18" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <block localId="26" width="140" height="50" executionOrderId="26" typeName="AND">
+              <position x="250" y="140" />
+              <inputVariables>
+                <variable formalParameter="IN1">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="5" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN2">
+                  <connectionPointIn>
+                    <relPosition x="0" y="42" />
+                    <connection refLocalId="25" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <block localId="27" width="140" height="50" executionOrderId="27" typeName="NOT">
+              <position x="250" y="240" />
+              <inputVariables>
+                <variable formalParameter="IN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="19" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <block localId="28" width="140" height="50" executionOrderId="28" typeName="AND">
+              <position x="250" y="340" />
+              <inputVariables>
+                <variable formalParameter="IN1">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="8" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN2">
+                  <connectionPointIn>
+                    <relPosition x="0" y="42" />
+                    <connection refLocalId="27" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <block localId="29" width="140" height="50" executionOrderId="29" typeName="AND">
+              <position x="250" y="440" />
+              <inputVariables>
+                <variable formalParameter="IN1">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="1" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN2">
+                  <connectionPointIn>
+                    <relPosition x="0" y="42" />
+                    <connection refLocalId="2" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <block localId="30" width="140" height="50" executionOrderId="30" typeName="AND">
+              <position x="250" y="540" />
+              <inputVariables>
+                <variable formalParameter="IN1">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="3" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN2">
+                  <connectionPointIn>
+                    <relPosition x="0" y="42" />
+                    <connection refLocalId="4" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <block localId="31" width="140" height="50" executionOrderId="31" typeName="OR">
+              <position x="250" y="640" />
+              <inputVariables>
+                <variable formalParameter="IN1">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="29" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN2">
+                  <connectionPointIn>
+                    <relPosition x="0" y="42" />
+                    <connection refLocalId="30" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <block localId="32" width="140" height="50" executionOrderId="32" typeName="NOT">
+              <position x="250" y="740" />
+              <inputVariables>
+                <variable formalParameter="IN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="2" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <block localId="33" width="140" height="50" executionOrderId="33" typeName="NOT">
+              <position x="250" y="840" />
+              <inputVariables>
+                <variable formalParameter="IN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="4" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <block localId="34" width="140" height="100" executionOrderId="34" typeName="AND">
+              <position x="250" y="940" />
+              <inputVariables>
+                <variable formalParameter="IN1">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="1" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN2">
+                  <connectionPointIn>
+                    <relPosition x="0" y="42" />
+                    <connection refLocalId="32" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN3">
+                  <connectionPointIn>
+                    <relPosition x="0" y="64" />
+                    <connection refLocalId="3" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN4">
+                  <connectionPointIn>
+                    <relPosition x="0" y="86" />
+                    <connection refLocalId="33" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <block localId="35" width="140" height="50" executionOrderId="35" typeName="IsCycleActive">
+              <position x="250" y="1040" />
+              <inputVariables>
+                <variable formalParameter="CurrentPhase">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="12" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <block localId="36" width="140" height="150" executionOrderId="36" typeName="StepTargetsMet">
+              <position x="250" y="1140" />
+              <inputVariables>
+                <variable formalParameter="Recipe">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="15" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="CurrentPhase">
+                  <connectionPointIn>
+                    <relPosition x="0" y="42" />
+                    <connection refLocalId="12" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="A0">
+                  <connectionPointIn>
+                    <relPosition x="0" y="64" />
+                    <connection refLocalId="1" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="A1">
+                  <connectionPointIn>
+                    <relPosition x="0" y="86" />
+                    <connection refLocalId="2" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="B0">
+                  <connectionPointIn>
+                    <relPosition x="0" y="108" />
+                    <connection refLocalId="3" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="B1">
+                  <connectionPointIn>
+                    <relPosition x="0" y="130" />
+                    <connection refLocalId="4" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <block localId="37" width="140" height="50" executionOrderId="37" typeName="SUB_TIME">
+              <position x="250" y="1240" />
+              <inputVariables>
+                <variable formalParameter="IN1">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="10" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN2">
+                  <connectionPointIn>
+                    <relPosition x="0" y="42" />
+                    <connection refLocalId="17" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <block localId="38" width="140" height="100" executionOrderId="38" typeName="StepTimedOut">
+              <position x="470" y="40" />
+              <inputVariables>
+                <variable formalParameter="CycleActive">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="35" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Elapsed">
+                  <connectionPointIn>
+                    <relPosition x="0" y="42" />
+                    <connection refLocalId="37" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Limit">
+                  <connectionPointIn>
+                    <relPosition x="0" y="64" />
+                    <connection refLocalId="11" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="StepDone">
+                  <connectionPointIn>
+                    <relPosition x="0" y="86" />
+                    <connection refLocalId="36" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <block localId="39" width="140" height="300" executionOrderId="39" typeName="EvalPhase">
+              <position x="470" y="140" />
+              <inputVariables>
+                <variable formalParameter="Emergency">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="7" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Conflict">
+                  <connectionPointIn>
+                    <relPosition x="0" y="42" />
+                    <connection refLocalId="31" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="CurrentPhase">
+                  <connectionPointIn>
+                    <relPosition x="0" y="64" />
+                    <connection refLocalId="12" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="ResetEdge">
+                  <connectionPointIn>
+                    <relPosition x="0" y="86" />
+                    <connection refLocalId="28" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="CycleActive">
+                  <connectionPointIn>
+                    <relPosition x="0" y="108" />
+                    <connection refLocalId="35" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Stop">
+                  <connectionPointIn>
+                    <relPosition x="0" y="130" />
+                    <connection refLocalId="6" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="StartEdge">
+                  <connectionPointIn>
+                    <relPosition x="0" y="152" />
+                    <connection refLocalId="26" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Home">
+                  <connectionPointIn>
+                    <relPosition x="0" y="174" />
+                    <connection refLocalId="34" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="SelectCode">
+                  <connectionPointIn>
+                    <relPosition x="0" y="196" />
+                    <connection refLocalId="9" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="TimedOut">
+                  <connectionPointIn>
+                    <relPosition x="0" y="218" />
+                    <connection refLocalId="38" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="StepDone">
+                  <connectionPointIn>
+                    <relPosition x="0" y="240" />
+                    <connection refLocalId="36" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Recipe">
+                  <connectionPointIn>
+                    <relPosition x="0" y="262" />
+                    <connection refLocalId="15" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <block localId="40" width="140" height="275" executionOrderId="40" typeName="EvalFault">
+              <position x="470" y="240" />
+              <inputVariables>
+                <variable formalParameter="Emergency">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="7" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Conflict">
+                  <connectionPointIn>
+                    <relPosition x="0" y="42" />
+                    <connection refLocalId="31" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="CurrentPhase">
+                  <connectionPointIn>
+                    <relPosition x="0" y="64" />
+                    <connection refLocalId="12" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="CurrentFault">
+                  <connectionPointIn>
+                    <relPosition x="0" y="86" />
+                    <connection refLocalId="13" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="ResetEdge">
+                  <connectionPointIn>
+                    <relPosition x="0" y="108" />
+                    <connection refLocalId="28" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="CycleActive">
+                  <connectionPointIn>
+                    <relPosition x="0" y="130" />
+                    <connection refLocalId="35" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Stop">
+                  <connectionPointIn>
+                    <relPosition x="0" y="152" />
+                    <connection refLocalId="6" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="StartEdge">
+                  <connectionPointIn>
+                    <relPosition x="0" y="174" />
+                    <connection refLocalId="26" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Home">
+                  <connectionPointIn>
+                    <relPosition x="0" y="196" />
+                    <connection refLocalId="34" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="SelectCode">
+                  <connectionPointIn>
+                    <relPosition x="0" y="218" />
+                    <connection refLocalId="9" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="TimedOut">
+                  <connectionPointIn>
+                    <relPosition x="0" y="240" />
+                    <connection refLocalId="38" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <block localId="41" width="140" height="250" executionOrderId="41" typeName="EvalLastFault">
+              <position x="470" y="340" />
+              <inputVariables>
+                <variable formalParameter="Emergency">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="7" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Conflict">
+                  <connectionPointIn>
+                    <relPosition x="0" y="42" />
+                    <connection refLocalId="31" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="CurrentPhase">
+                  <connectionPointIn>
+                    <relPosition x="0" y="64" />
+                    <connection refLocalId="12" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="PreviousLast">
+                  <connectionPointIn>
+                    <relPosition x="0" y="86" />
+                    <connection refLocalId="14" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="CycleActive">
+                  <connectionPointIn>
+                    <relPosition x="0" y="108" />
+                    <connection refLocalId="35" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Stop">
+                  <connectionPointIn>
+                    <relPosition x="0" y="130" />
+                    <connection refLocalId="6" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="StartEdge">
+                  <connectionPointIn>
+                    <relPosition x="0" y="152" />
+                    <connection refLocalId="26" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Home">
+                  <connectionPointIn>
+                    <relPosition x="0" y="174" />
+                    <connection refLocalId="34" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="SelectCode">
+                  <connectionPointIn>
+                    <relPosition x="0" y="196" />
+                    <connection refLocalId="9" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="TimedOut">
+                  <connectionPointIn>
+                    <relPosition x="0" y="218" />
+                    <connection refLocalId="38" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <block localId="42" width="140" height="200" executionOrderId="42" typeName="EvalRecipe">
+              <position x="470" y="440" />
+              <inputVariables>
+                <variable formalParameter="Emergency">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="7" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Conflict">
+                  <connectionPointIn>
+                    <relPosition x="0" y="42" />
+                    <connection refLocalId="31" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="CurrentPhase">
+                  <connectionPointIn>
+                    <relPosition x="0" y="64" />
+                    <connection refLocalId="12" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="CurrentRecipe">
+                  <connectionPointIn>
+                    <relPosition x="0" y="86" />
+                    <connection refLocalId="15" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="StartEdge">
+                  <connectionPointIn>
+                    <relPosition x="0" y="108" />
+                    <connection refLocalId="26" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Stop">
+                  <connectionPointIn>
+                    <relPosition x="0" y="130" />
+                    <connection refLocalId="6" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Home">
+                  <connectionPointIn>
+                    <relPosition x="0" y="152" />
+                    <connection refLocalId="34" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="SelectCode">
+                  <connectionPointIn>
+                    <relPosition x="0" y="174" />
+                    <connection refLocalId="9" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <block localId="43" width="140" height="200" executionOrderId="43" typeName="EvalCycles">
+              <position x="470" y="540" />
+              <inputVariables>
+                <variable formalParameter="Emergency">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="7" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Conflict">
+                  <connectionPointIn>
+                    <relPosition x="0" y="42" />
+                    <connection refLocalId="31" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="CurrentPhase">
+                  <connectionPointIn>
+                    <relPosition x="0" y="64" />
+                    <connection refLocalId="12" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Stop">
+                  <connectionPointIn>
+                    <relPosition x="0" y="86" />
+                    <connection refLocalId="6" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="TimedOut">
+                  <connectionPointIn>
+                    <relPosition x="0" y="108" />
+                    <connection refLocalId="38" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="StepDone">
+                  <connectionPointIn>
+                    <relPosition x="0" y="130" />
+                    <connection refLocalId="36" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Recipe">
+                  <connectionPointIn>
+                    <relPosition x="0" y="152" />
+                    <connection refLocalId="15" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Cycles">
+                  <connectionPointIn>
+                    <relPosition x="0" y="174" />
+                    <connection refLocalId="16" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <block localId="44" width="140" height="300" executionOrderId="44" typeName="EvalStepStart">
+              <position x="470" y="640" />
+              <inputVariables>
+                <variable formalParameter="Emergency">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="7" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Conflict">
+                  <connectionPointIn>
+                    <relPosition x="0" y="42" />
+                    <connection refLocalId="31" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="CurrentPhase">
+                  <connectionPointIn>
+                    <relPosition x="0" y="64" />
+                    <connection refLocalId="12" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="StartEdge">
+                  <connectionPointIn>
+                    <relPosition x="0" y="86" />
+                    <connection refLocalId="26" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Stop">
+                  <connectionPointIn>
+                    <relPosition x="0" y="108" />
+                    <connection refLocalId="6" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Home">
+                  <connectionPointIn>
+                    <relPosition x="0" y="130" />
+                    <connection refLocalId="34" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="SelectCode">
+                  <connectionPointIn>
+                    <relPosition x="0" y="152" />
+                    <connection refLocalId="9" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="TimedOut">
+                  <connectionPointIn>
+                    <relPosition x="0" y="174" />
+                    <connection refLocalId="38" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="StepDone">
+                  <connectionPointIn>
+                    <relPosition x="0" y="196" />
+                    <connection refLocalId="36" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Recipe">
+                  <connectionPointIn>
+                    <relPosition x="0" y="218" />
+                    <connection refLocalId="15" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="PrevStepStart">
+                  <connectionPointIn>
+                    <relPosition x="0" y="240" />
+                    <connection refLocalId="17" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="CurrentNow">
+                  <connectionPointIn>
+                    <relPosition x="0" y="262" />
+                    <connection refLocalId="10" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <block localId="45" width="140" height="75" executionOrderId="45" typeName="CoilDemand">
+              <position x="690" y="40" />
+              <inputVariables>
+                <variable formalParameter="Recipe">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="42" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="CurrentPhase">
+                  <connectionPointIn>
+                    <relPosition x="0" y="42" />
+                    <connection refLocalId="39" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="CoilSlot">
+                  <connectionPointIn>
+                    <relPosition x="0" y="64" />
+                    <connection refLocalId="20" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <block localId="46" width="140" height="75" executionOrderId="46" typeName="CoilDemand">
+              <position x="690" y="140" />
+              <inputVariables>
+                <variable formalParameter="Recipe">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="42" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="CurrentPhase">
+                  <connectionPointIn>
+                    <relPosition x="0" y="42" />
+                    <connection refLocalId="39" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="CoilSlot">
+                  <connectionPointIn>
+                    <relPosition x="0" y="64" />
+                    <connection refLocalId="21" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <block localId="47" width="140" height="75" executionOrderId="47" typeName="CoilDemand">
+              <position x="690" y="240" />
+              <inputVariables>
+                <variable formalParameter="Recipe">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="42" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="CurrentPhase">
+                  <connectionPointIn>
+                    <relPosition x="0" y="42" />
+                    <connection refLocalId="39" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="CoilSlot">
+                  <connectionPointIn>
+                    <relPosition x="0" y="64" />
+                    <connection refLocalId="22" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <block localId="48" width="140" height="75" executionOrderId="48" typeName="CoilDemand">
+              <position x="690" y="340" />
+              <inputVariables>
+                <variable formalParameter="Recipe">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="42" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="CurrentPhase">
+                  <connectionPointIn>
+                    <relPosition x="0" y="42" />
+                    <connection refLocalId="39" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="CoilSlot">
+                  <connectionPointIn>
+                    <relPosition x="0" y="64" />
+                    <connection refLocalId="23" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <block localId="49" width="140" height="50" executionOrderId="49" typeName="IsCycleActive">
+              <position x="690" y="440" />
+              <inputVariables>
+                <variable formalParameter="CurrentPhase">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="39" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <block localId="50" width="140" height="50" executionOrderId="50" typeName="EQ">
+              <position x="690" y="540" />
+              <inputVariables>
+                <variable formalParameter="IN1">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="39" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN2">
+                  <connectionPointIn>
+                    <relPosition x="0" y="42" />
+                    <connection refLocalId="24" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <block localId="51" width="140" height="50" executionOrderId="51" typeName="EQ">
+              <position x="690" y="640" />
+              <inputVariables>
+                <variable formalParameter="IN1">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="40" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN2">
+                  <connectionPointIn>
+                    <relPosition x="0" y="42" />
+                    <connection refLocalId="23" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <block localId="52" width="140" height="50" executionOrderId="52" typeName="NOT">
+              <position x="910" y="40" />
+              <inputVariables>
+                <variable formalParameter="IN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="46" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <block localId="53" width="140" height="50" executionOrderId="53" typeName="NOT">
+              <position x="910" y="140" />
+              <inputVariables>
+                <variable formalParameter="IN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="45" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <block localId="54" width="140" height="50" executionOrderId="54" typeName="NOT">
+              <position x="910" y="240" />
+              <inputVariables>
+                <variable formalParameter="IN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="48" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <block localId="55" width="140" height="50" executionOrderId="55" typeName="NOT">
+              <position x="910" y="340" />
+              <inputVariables>
+                <variable formalParameter="IN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="47" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <block localId="56" width="140" height="50" executionOrderId="56" typeName="AND">
+              <position x="910" y="440" />
+              <inputVariables>
+                <variable formalParameter="IN1">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="45" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN2">
+                  <connectionPointIn>
+                    <relPosition x="0" y="42" />
+                    <connection refLocalId="52" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <block localId="57" width="140" height="50" executionOrderId="57" typeName="AND">
+              <position x="910" y="540" />
+              <inputVariables>
+                <variable formalParameter="IN1">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="46" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN2">
+                  <connectionPointIn>
+                    <relPosition x="0" y="42" />
+                    <connection refLocalId="53" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <block localId="58" width="140" height="50" executionOrderId="58" typeName="AND">
+              <position x="910" y="640" />
+              <inputVariables>
+                <variable formalParameter="IN1">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="47" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN2">
+                  <connectionPointIn>
+                    <relPosition x="0" y="42" />
+                    <connection refLocalId="54" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <block localId="59" width="140" height="50" executionOrderId="59" typeName="AND">
+              <position x="910" y="740" />
+              <inputVariables>
+                <variable formalParameter="IN1">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="48" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN2">
+                  <connectionPointIn>
+                    <relPosition x="0" y="42" />
+                    <connection refLocalId="55" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <block localId="60" width="140" height="50" executionOrderId="60" typeName="AND">
+              <position x="910" y="840" />
+              <inputVariables>
+                <variable formalParameter="IN1">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="50" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN2">
+                  <connectionPointIn>
+                    <relPosition x="0" y="42" />
+                    <connection refLocalId="51" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="61" width="130" height="24" executionOrderId="61">
+              <position x="1130" y="40" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="39" />
+              </connectionPointIn>
+              <expression>Phase</expression>
+            </outVariable>
+            <outVariable localId="62" width="130" height="24" executionOrderId="62">
+              <position x="1130" y="140" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="40" />
+              </connectionPointIn>
+              <expression>Fault</expression>
+            </outVariable>
+            <outVariable localId="63" width="130" height="24" executionOrderId="63">
+              <position x="1130" y="240" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="41" />
+              </connectionPointIn>
+              <expression>LastFault</expression>
+            </outVariable>
+            <outVariable localId="64" width="130" height="24" executionOrderId="64">
+              <position x="1130" y="340" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="42" />
+              </connectionPointIn>
+              <expression>ActiveRecipe</expression>
+            </outVariable>
+            <outVariable localId="65" width="130" height="24" executionOrderId="65">
+              <position x="1130" y="440" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="43" />
+              </connectionPointIn>
+              <expression>RetainedCycles</expression>
+            </outVariable>
+            <outVariable localId="66" width="130" height="24" executionOrderId="66">
+              <position x="1130" y="540" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="44" />
+              </connectionPointIn>
+              <expression>StepStart</expression>
+            </outVariable>
+            <outVariable localId="67" width="130" height="24" executionOrderId="67">
+              <position x="1130" y="640" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="5" />
+              </connectionPointIn>
+              <expression>PrevStart</expression>
+            </outVariable>
+            <outVariable localId="68" width="130" height="24" executionOrderId="68">
+              <position x="1130" y="740" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="8" />
+              </connectionPointIn>
+              <expression>PrevReset</expression>
+            </outVariable>
+            <outVariable localId="69" width="130" height="24" executionOrderId="69">
+              <position x="1130" y="840" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="56" />
+              </connectionPointIn>
+              <expression>ValveAExt</expression>
+            </outVariable>
+            <outVariable localId="70" width="130" height="24" executionOrderId="70">
+              <position x="1130" y="940" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="57" />
+              </connectionPointIn>
+              <expression>ValveARet</expression>
+            </outVariable>
+            <outVariable localId="71" width="130" height="24" executionOrderId="71">
+              <position x="1130" y="1040" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="58" />
+              </connectionPointIn>
+              <expression>ValveBExt</expression>
+            </outVariable>
+            <outVariable localId="72" width="130" height="24" executionOrderId="72">
+              <position x="1130" y="1140" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="59" />
+              </connectionPointIn>
+              <expression>ValveBRet</expression>
+            </outVariable>
+            <outVariable localId="73" width="130" height="24" executionOrderId="73">
+              <position x="1130" y="1240" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="49" />
+              </connectionPointIn>
+              <expression>RunLight</expression>
+            </outVariable>
+            <outVariable localId="74" width="130" height="24" executionOrderId="74">
+              <position x="1130" y="1340" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="50" />
+              </connectionPointIn>
+              <expression>FaultLight</expression>
+            </outVariable>
+            <outVariable localId="75" width="130" height="24" executionOrderId="75">
+              <position x="1130" y="1440" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="60" />
+              </connectionPointIn>
+              <expression>TimeoutLight</expression>
+            </outVariable>
+          </FBD>
+        </body>
+      </pou>
+      <pou name="DecodeRecipe" pouType="function">
+        <interface>
+          <returnType>
+            <DINT />
+          </returnType>
+          <inputVars>
+            <variable name="SelectCode">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </inputVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>CASE SelectCode OF
+            0: DecodeRecipe := 0;
+            1: DecodeRecipe := 1;
+            2: DecodeRecipe := 2;
+            3: DecodeRecipe := 3;
+            ELSE DecodeRecipe := 0;
+        END_CASE;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="StepTargetsMet" pouType="function">
+        <interface>
+          <returnType>
+            <BOOL />
+          </returnType>
+          <inputVars>
+            <variable name="Recipe">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="CurrentPhase">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="A0">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="A1">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="B0">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="B1">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+          </inputVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>StepTargetsMet := FALSE;
+        CASE Recipe OF
+            0:
+                CASE CurrentPhase OF
+                    1: StepTargetsMet := A1 AND (NOT A0);
+                    2: StepTargetsMet := B1 AND (NOT B0);
+                    3: StepTargetsMet := A0 AND (NOT A1);
+                    4: StepTargetsMet := B0 AND (NOT B1);
+                END_CASE;
+            1:
+                CASE CurrentPhase OF
+                    1: StepTargetsMet := A1 AND (NOT A0);
+                    2: StepTargetsMet := A0 AND (NOT A1);
+                    3: StepTargetsMet := B1 AND (NOT B0);
+                    4: StepTargetsMet := B0 AND (NOT B1);
+                END_CASE;
+            2:
+                CASE CurrentPhase OF
+                    1: StepTargetsMet := A1 AND (NOT A0) AND B1 AND (NOT B0);
+                    2: StepTargetsMet := A0 AND (NOT A1);
+                    3: StepTargetsMet := B0 AND (NOT B1);
+                END_CASE;
+            3:
+                CASE CurrentPhase OF
+                    1: StepTargetsMet := A1 AND (NOT A0);
+                    2: StepTargetsMet := B1 AND (NOT B0);
+                    3: StepTargetsMet := B0 AND (NOT B1);
+                    4: StepTargetsMet := A0 AND (NOT A1);
+                END_CASE;
+        END_CASE;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="IsLastStep" pouType="function">
+        <interface>
+          <returnType>
+            <BOOL />
+          </returnType>
+          <inputVars>
+            <variable name="Recipe">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="CurrentPhase">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </inputVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>IF Recipe = 2 THEN
+            IsLastStep := CurrentPhase = 3;
+        ELSE
+            IsLastStep := CurrentPhase = 4;
+        END_IF;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="CoilDemand" pouType="function">
+        <interface>
+          <returnType>
+            <BOOL />
+          </returnType>
+          <inputVars>
+            <variable name="Recipe">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="CurrentPhase">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="CoilSlot">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </inputVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>CoilDemand := FALSE;
+        CASE Recipe OF
+            0:
+                CASE CurrentPhase OF
+                    1: CoilDemand := CoilSlot = 0;
+                    2: CoilDemand := CoilSlot = 2;
+                    3: CoilDemand := CoilSlot = 1;
+                    4: CoilDemand := CoilSlot = 3;
+                END_CASE;
+            1:
+                CASE CurrentPhase OF
+                    1: CoilDemand := CoilSlot = 0;
+                    2: CoilDemand := CoilSlot = 1;
+                    3: CoilDemand := CoilSlot = 2;
+                    4: CoilDemand := CoilSlot = 3;
+                END_CASE;
+            2:
+                CASE CurrentPhase OF
+                    1: CoilDemand := (CoilSlot = 0) OR (CoilSlot = 2);
+                    2: CoilDemand := CoilSlot = 1;
+                    3: CoilDemand := CoilSlot = 3;
+                END_CASE;
+            3:
+                CASE CurrentPhase OF
+                    1: CoilDemand := CoilSlot = 0;
+                    2: CoilDemand := CoilSlot = 2;
+                    3: CoilDemand := CoilSlot = 3;
+                    4: CoilDemand := CoilSlot = 1;
+                END_CASE;
+        END_CASE;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="IsCycleActive" pouType="function">
+        <interface>
+          <returnType>
+            <BOOL />
+          </returnType>
+          <inputVars>
+            <variable name="CurrentPhase">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </inputVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>IsCycleActive := (CurrentPhase &gt;= 1) AND (CurrentPhase &lt;= 4);</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="StepTimedOut" pouType="function">
+        <interface>
+          <returnType>
+            <BOOL />
+          </returnType>
+          <inputVars>
+            <variable name="CycleActive">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="Elapsed">
+              <type>
+                <TIME />
+              </type>
+            </variable>
+            <variable name="Limit">
+              <type>
+                <TIME />
+              </type>
+            </variable>
+            <variable name="StepDone">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+          </inputVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>StepTimedOut := CycleActive AND ((Elapsed &gt; Limit) OR ((NOT StepDone) AND (Elapsed &gt;= Limit)));</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="EvalPhase" pouType="function">
+        <interface>
+          <returnType>
+            <DINT />
+          </returnType>
+          <inputVars>
+            <variable name="Emergency">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="Conflict">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="CurrentPhase">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="ResetEdge">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="CycleActive">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="Stop">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="StartEdge">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="Home">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="SelectCode">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="TimedOut">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="StepDone">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="Recipe">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </inputVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>IF (NOT Emergency) OR Conflict THEN
+            EvalPhase := 5;
+        ELSIF CurrentPhase = 5 THEN
+            IF ResetEdge THEN EvalPhase := 0; ELSE EvalPhase := 5; END_IF;
+        ELSIF CycleActive AND (NOT Stop) THEN
+            EvalPhase := 0;
+        ELSIF CurrentPhase = 0 THEN
+            IF StartEdge AND Stop AND Home THEN
+                IF (SelectCode &lt; 0) OR (SelectCode &gt; 3) THEN EvalPhase := 5; ELSE EvalPhase := 1; END_IF;
+            ELSE
+                EvalPhase := 0;
+            END_IF;
+        ELSIF TimedOut THEN
+            EvalPhase := 5;
+        ELSIF StepDone THEN
+            IF IsLastStep(Recipe, CurrentPhase) THEN
+                EvalPhase := 0;
+            ELSIF CurrentPhase = 1 THEN
+                EvalPhase := 2;
+            ELSIF CurrentPhase = 2 THEN
+                EvalPhase := 3;
+            ELSIF CurrentPhase = 3 THEN
+                EvalPhase := 4;
+            ELSE
+                EvalPhase := 0;
+            END_IF;
+        ELSE
+            EvalPhase := CurrentPhase;
+        END_IF;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="EvalFault" pouType="function">
+        <interface>
+          <returnType>
+            <DINT />
+          </returnType>
+          <inputVars>
+            <variable name="Emergency">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="Conflict">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="CurrentPhase">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="CurrentFault">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="ResetEdge">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="CycleActive">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="Stop">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="StartEdge">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="Home">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="SelectCode">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="TimedOut">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+          </inputVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>IF NOT Emergency THEN
+            EvalFault := 1;
+        ELSIF Conflict THEN
+            EvalFault := 2;
+        ELSIF CurrentPhase = 5 THEN
+            IF ResetEdge THEN EvalFault := 0; ELSE EvalFault := CurrentFault; END_IF;
+        ELSIF CycleActive AND (NOT Stop) THEN
+            EvalFault := CurrentFault;
+        ELSIF CurrentPhase = 0 THEN
+            IF StartEdge AND Stop AND Home AND ((SelectCode &lt; 0) OR (SelectCode &gt; 3)) THEN
+                EvalFault := 4;
+            ELSE
+                EvalFault := CurrentFault;
+            END_IF;
+        ELSIF TimedOut THEN
+            EvalFault := 3;
+        ELSE
+            EvalFault := CurrentFault;
+        END_IF;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="EvalLastFault" pouType="function">
+        <interface>
+          <returnType>
+            <DINT />
+          </returnType>
+          <inputVars>
+            <variable name="Emergency">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="Conflict">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="CurrentPhase">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="PreviousLast">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="CycleActive">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="Stop">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="StartEdge">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="Home">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="SelectCode">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="TimedOut">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+          </inputVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>IF NOT Emergency THEN
+            EvalLastFault := 1;
+        ELSIF Conflict THEN
+            EvalLastFault := 2;
+        ELSIF CurrentPhase = 5 THEN
+            EvalLastFault := PreviousLast;
+        ELSIF CycleActive AND (NOT Stop) THEN
+            EvalLastFault := PreviousLast;
+        ELSIF CurrentPhase = 0 THEN
+            IF StartEdge AND Stop AND Home AND ((SelectCode &lt; 0) OR (SelectCode &gt; 3)) THEN
+                EvalLastFault := 4;
+            ELSE
+                EvalLastFault := PreviousLast;
+            END_IF;
+        ELSIF TimedOut THEN
+            EvalLastFault := 3;
+        ELSE
+            EvalLastFault := PreviousLast;
+        END_IF;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="EvalRecipe" pouType="function">
+        <interface>
+          <returnType>
+            <DINT />
+          </returnType>
+          <inputVars>
+            <variable name="Emergency">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="Conflict">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="CurrentPhase">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="CurrentRecipe">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="StartEdge">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="Stop">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="Home">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="SelectCode">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </inputVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>IF Emergency AND (NOT Conflict) AND (CurrentPhase = 0) AND StartEdge AND Stop AND Home
+           AND (SelectCode &gt;= 0) AND (SelectCode &lt;= 3) THEN
+            EvalRecipe := DecodeRecipe(SelectCode);
+        ELSE
+            EvalRecipe := CurrentRecipe;
+        END_IF;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="EvalCycles" pouType="function">
+        <interface>
+          <returnType>
+            <DINT />
+          </returnType>
+          <inputVars>
+            <variable name="Emergency">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="Conflict">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="CurrentPhase">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="Stop">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="TimedOut">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="StepDone">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="Recipe">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="Cycles">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </inputVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>IF Emergency AND (NOT Conflict) AND (CurrentPhase &lt;&gt; 5) AND (CurrentPhase &lt;&gt; 0)
+           AND Stop AND (NOT TimedOut) AND StepDone AND IsLastStep(Recipe, CurrentPhase) THEN
+            EvalCycles := Cycles + 1;
+        ELSE
+            EvalCycles := Cycles;
+        END_IF;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="EvalStepStart" pouType="function">
+        <interface>
+          <returnType>
+            <TIME />
+          </returnType>
+          <inputVars>
+            <variable name="Emergency">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="Conflict">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="CurrentPhase">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="StartEdge">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="Stop">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="Home">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="SelectCode">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="TimedOut">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="StepDone">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="Recipe">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="PrevStepStart">
+              <type>
+                <TIME />
+              </type>
+            </variable>
+            <variable name="CurrentNow">
+              <type>
+                <TIME />
+              </type>
+            </variable>
+          </inputVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>IF (NOT Emergency) OR Conflict OR (CurrentPhase = 5) THEN
+            EvalStepStart := PrevStepStart;
+        ELSIF (CurrentPhase = 0) AND StartEdge AND Stop AND Home AND (SelectCode &gt;= 0) AND (SelectCode &lt;= 3) THEN
+            EvalStepStart := CurrentNow;
+        ELSIF (CurrentPhase &lt;&gt; 0) AND Stop AND (NOT TimedOut) AND StepDone AND (NOT IsLastStep(Recipe, CurrentPhase)) THEN
+            EvalStepStart := CurrentNow;
+        ELSE
+            EvalStepStart := PrevStepStart;
+        END_IF;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+    </pous>
+  </types>
+  <instances>
+    <configurations />
+  </instances>
+</project>

@@ -77,7 +77,7 @@ extremos de `DINT`, retenção da trama e fronteiras entre bytes.
 ```sh
 python3 docs/scripts/st/oracles/run_002.py --compose
 cargo +1.100.0 build --offline --locked -p dendri-cli --bin dendri
-cargo +1.100.0 test --offline --locked -p dendri-sync --test cross_language_contracts st_002_encoder
+cargo +1.100.0 test --offline --locked -p dendri-sync --test st_bank_contracts st_002_encoder
 python3 docs/scripts/st/oracles/run_002.py
 ```
 

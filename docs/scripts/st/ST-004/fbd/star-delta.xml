@@ -1,0 +1,728 @@
+<?xml version='1.0' encoding='utf-8'?>
+<project xmlns="http://www.plcopen.org/xml/tc6_0201">
+  <fileHeader companyName="dendriForge" productName="ST-004 Star-Delta FBD" productVersion="1" creationDateTime="2026-12-13T00:00:00Z" />
+  <contentHeader name="ST-004 Star-Delta FBD" language="en">
+    <coordinateInfo>
+      <fbd>
+        <scaling x="10" y="10" />
+      </fbd>
+      <ld>
+        <scaling x="10" y="10" />
+      </ld>
+      <sfc>
+        <scaling x="10" y="10" />
+      </sfc>
+    </coordinateInfo>
+  </contentHeader>
+  <types>
+    <dataTypes />
+    <pous>
+      <pou name="OB_MAIN" pouType="program">
+        <interface>
+          <localVars>
+            <variable name="StartCmd">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="EmergencyOk">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="TRUE" />
+              </initialValue>
+            </variable>
+            <variable name="HornTime">
+              <type>
+                <TIME />
+              </type>
+              <initialValue>
+                <simpleValue value="T#500ms" />
+              </initialValue>
+            </variable>
+            <variable name="StarTime">
+              <type>
+                <TIME />
+              </type>
+              <initialValue>
+                <simpleValue value="T#3000ms" />
+              </initialValue>
+            </variable>
+            <variable name="DeadTime">
+              <type>
+                <TIME />
+              </type>
+              <initialValue>
+                <simpleValue value="T#200ms" />
+              </initialValue>
+            </variable>
+            <variable name="FanTime">
+              <type>
+                <TIME />
+              </type>
+              <initialValue>
+                <simpleValue value="T#2000ms" />
+              </initialValue>
+            </variable>
+            <variable name="Now">
+              <type>
+                <TIME />
+              </type>
+              <initialValue>
+                <simpleValue value="T#0ms" />
+              </initialValue>
+            </variable>
+            <variable name="MainContactor">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="StarContactor">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="DeltaContactor">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="WarningHorn">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="CoolingFan">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="HornElapsed">
+              <type>
+                <TIME />
+              </type>
+              <initialValue>
+                <simpleValue value="T#0ms" />
+              </initialValue>
+            </variable>
+            <variable name="StarElapsed">
+              <type>
+                <TIME />
+              </type>
+              <initialValue>
+                <simpleValue value="T#0ms" />
+              </initialValue>
+            </variable>
+            <variable name="DeltaElapsed">
+              <type>
+                <TIME />
+              </type>
+              <initialValue>
+                <simpleValue value="T#0ms" />
+              </initialValue>
+            </variable>
+            <variable name="FanElapsed">
+              <type>
+                <TIME />
+              </type>
+              <initialValue>
+                <simpleValue value="T#0ms" />
+              </initialValue>
+            </variable>
+          </localVars>
+        </interface>
+        <body>
+          <FBD>
+            <inVariable localId="1" width="130" height="24" executionOrderId="1">
+              <position x="30" y="40" />
+              <connectionPointOut>
+                <relPosition x="130" y="12" />
+              </connectionPointOut>
+              <expression>StartCmd</expression>
+            </inVariable>
+            <inVariable localId="2" width="130" height="24" executionOrderId="2">
+              <position x="30" y="140" />
+              <connectionPointOut>
+                <relPosition x="130" y="12" />
+              </connectionPointOut>
+              <expression>EmergencyOk</expression>
+            </inVariable>
+            <inVariable localId="3" width="130" height="24" executionOrderId="3">
+              <position x="30" y="240" />
+              <connectionPointOut>
+                <relPosition x="130" y="12" />
+              </connectionPointOut>
+              <expression>HornTime</expression>
+            </inVariable>
+            <inVariable localId="4" width="130" height="24" executionOrderId="4">
+              <position x="30" y="340" />
+              <connectionPointOut>
+                <relPosition x="130" y="12" />
+              </connectionPointOut>
+              <expression>StarTime</expression>
+            </inVariable>
+            <inVariable localId="5" width="130" height="24" executionOrderId="5">
+              <position x="30" y="440" />
+              <connectionPointOut>
+                <relPosition x="130" y="12" />
+              </connectionPointOut>
+              <expression>DeadTime</expression>
+            </inVariable>
+            <inVariable localId="6" width="130" height="24" executionOrderId="6">
+              <position x="30" y="540" />
+              <connectionPointOut>
+                <relPosition x="130" y="12" />
+              </connectionPointOut>
+              <expression>FanTime</expression>
+            </inVariable>
+            <inVariable localId="7" width="130" height="24" executionOrderId="7">
+              <position x="30" y="640" />
+              <connectionPointOut>
+                <relPosition x="130" y="12" />
+              </connectionPointOut>
+              <expression>Now</expression>
+            </inVariable>
+            <inVariable localId="8" width="130" height="24" executionOrderId="8">
+              <position x="30" y="740" />
+              <connectionPointOut>
+                <relPosition x="130" y="12" />
+              </connectionPointOut>
+              <expression>T#0ms</expression>
+            </inVariable>
+            <block localId="9" width="140" height="50" executionOrderId="9" typeName="GT">
+              <position x="250" y="40" />
+              <inputVariables>
+                <variable formalParameter="IN1">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="4" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN2">
+                  <connectionPointIn>
+                    <relPosition x="0" y="42" />
+                    <connection refLocalId="8" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <block localId="10" width="140" height="50" executionOrderId="10" typeName="GT">
+              <position x="250" y="140" />
+              <inputVariables>
+                <variable formalParameter="IN1">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="5" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN2">
+                  <connectionPointIn>
+                    <relPosition x="0" y="42" />
+                    <connection refLocalId="8" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <block localId="11" width="140" height="50" executionOrderId="11" typeName="GE">
+              <position x="250" y="240" />
+              <inputVariables>
+                <variable formalParameter="IN1">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="3" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN2">
+                  <connectionPointIn>
+                    <relPosition x="0" y="42" />
+                    <connection refLocalId="8" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <block localId="12" width="140" height="50" executionOrderId="12" typeName="GE">
+              <position x="250" y="340" />
+              <inputVariables>
+                <variable formalParameter="IN1">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="6" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN2">
+                  <connectionPointIn>
+                    <relPosition x="0" y="42" />
+                    <connection refLocalId="8" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <block localId="13" width="140" height="50" executionOrderId="13" typeName="ADD_TIME">
+              <position x="250" y="440" />
+              <inputVariables>
+                <variable formalParameter="IN1">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="4" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN2">
+                  <connectionPointIn>
+                    <relPosition x="0" y="42" />
+                    <connection refLocalId="5" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <block localId="14" width="140" height="100" executionOrderId="14" typeName="AND">
+              <position x="470" y="40" />
+              <inputVariables>
+                <variable formalParameter="IN1">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="9" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN2">
+                  <connectionPointIn>
+                    <relPosition x="0" y="42" />
+                    <connection refLocalId="10" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN3">
+                  <connectionPointIn>
+                    <relPosition x="0" y="64" />
+                    <connection refLocalId="11" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN4">
+                  <connectionPointIn>
+                    <relPosition x="0" y="86" />
+                    <connection refLocalId="12" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <block localId="15" width="140" height="75" executionOrderId="15" typeName="AND">
+              <position x="470" y="140" />
+              <inputVariables>
+                <variable formalParameter="IN1">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="1" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN2">
+                  <connectionPointIn>
+                    <relPosition x="0" y="42" />
+                    <connection refLocalId="2" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN3">
+                  <connectionPointIn>
+                    <relPosition x="0" y="64" />
+                    <connection refLocalId="14" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <block localId="16" width="140" height="75" executionOrderId="16" typeName="TP" instanceName="HornTimer">
+              <position x="690" y="40" />
+              <inputVariables>
+                <variable formalParameter="IN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="15" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="PT">
+                  <connectionPointIn>
+                    <relPosition x="0" y="42" />
+                    <connection refLocalId="3" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Now">
+                  <connectionPointIn>
+                    <relPosition x="0" y="64" />
+                    <connection refLocalId="7" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="Q">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="ET">
+                  <connectionPointOut>
+                    <relPosition x="140" y="42" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <block localId="17" width="140" height="75" executionOrderId="17" typeName="TON" instanceName="StarTimer">
+              <position x="690" y="140" />
+              <inputVariables>
+                <variable formalParameter="IN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="15" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="PT">
+                  <connectionPointIn>
+                    <relPosition x="0" y="42" />
+                    <connection refLocalId="4" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Now">
+                  <connectionPointIn>
+                    <relPosition x="0" y="64" />
+                    <connection refLocalId="7" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="Q">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="ET">
+                  <connectionPointOut>
+                    <relPosition x="140" y="42" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <block localId="18" width="140" height="75" executionOrderId="18" typeName="TON" instanceName="DeltaTimer">
+              <position x="690" y="240" />
+              <inputVariables>
+                <variable formalParameter="IN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="15" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="PT">
+                  <connectionPointIn>
+                    <relPosition x="0" y="42" />
+                    <connection refLocalId="13" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Now">
+                  <connectionPointIn>
+                    <relPosition x="0" y="64" />
+                    <connection refLocalId="7" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="Q">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="ET">
+                  <connectionPointOut>
+                    <relPosition x="140" y="42" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <block localId="19" width="140" height="75" executionOrderId="19" typeName="TOF" instanceName="FanTimer">
+              <position x="690" y="340" />
+              <inputVariables>
+                <variable formalParameter="IN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="15" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="PT">
+                  <connectionPointIn>
+                    <relPosition x="0" y="42" />
+                    <connection refLocalId="6" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Now">
+                  <connectionPointIn>
+                    <relPosition x="0" y="64" />
+                    <connection refLocalId="7" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="Q">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="ET">
+                  <connectionPointOut>
+                    <relPosition x="140" y="42" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <block localId="20" width="140" height="50" executionOrderId="20" typeName="NOT">
+              <position x="910" y="40" />
+              <inputVariables>
+                <variable formalParameter="IN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="17" formalParameter="Q" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <block localId="21" width="140" height="50" executionOrderId="21" typeName="AND">
+              <position x="910" y="140" />
+              <inputVariables>
+                <variable formalParameter="IN1">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="15" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN2">
+                  <connectionPointIn>
+                    <relPosition x="0" y="42" />
+                    <connection refLocalId="20" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <block localId="22" width="140" height="50" executionOrderId="22" typeName="NOT">
+              <position x="910" y="240" />
+              <inputVariables>
+                <variable formalParameter="IN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="21" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <block localId="23" width="140" height="100" executionOrderId="23" typeName="AND">
+              <position x="910" y="340" />
+              <inputVariables>
+                <variable formalParameter="IN1">
+                  <connectionPointIn>
+                    <relPosition x="0" y="20" />
+                    <connection refLocalId="15" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN2">
+                  <connectionPointIn>
+                    <relPosition x="0" y="42" />
+                    <connection refLocalId="17" formalParameter="Q" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN3">
+                  <connectionPointIn>
+                    <relPosition x="0" y="64" />
+                    <connection refLocalId="18" formalParameter="Q" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN4">
+                  <connectionPointIn>
+                    <relPosition x="0" y="86" />
+                    <connection refLocalId="22" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="20" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="24" width="130" height="24" executionOrderId="24">
+              <position x="1130" y="40" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="15" />
+              </connectionPointIn>
+              <expression>MainContactor</expression>
+            </outVariable>
+            <outVariable localId="25" width="130" height="24" executionOrderId="25">
+              <position x="1130" y="140" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="21" />
+              </connectionPointIn>
+              <expression>StarContactor</expression>
+            </outVariable>
+            <outVariable localId="26" width="130" height="24" executionOrderId="26">
+              <position x="1130" y="240" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="23" />
+              </connectionPointIn>
+              <expression>DeltaContactor</expression>
+            </outVariable>
+            <outVariable localId="27" width="130" height="24" executionOrderId="27">
+              <position x="1130" y="340" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="16" formalParameter="Q" />
+              </connectionPointIn>
+              <expression>WarningHorn</expression>
+            </outVariable>
+            <outVariable localId="28" width="130" height="24" executionOrderId="28">
+              <position x="1130" y="440" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="19" formalParameter="Q" />
+              </connectionPointIn>
+              <expression>CoolingFan</expression>
+            </outVariable>
+            <outVariable localId="29" width="130" height="24" executionOrderId="29">
+              <position x="1130" y="540" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="16" formalParameter="ET" />
+              </connectionPointIn>
+              <expression>HornElapsed</expression>
+            </outVariable>
+            <outVariable localId="30" width="130" height="24" executionOrderId="30">
+              <position x="1130" y="640" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="17" formalParameter="ET" />
+              </connectionPointIn>
+              <expression>StarElapsed</expression>
+            </outVariable>
+            <outVariable localId="31" width="130" height="24" executionOrderId="31">
+              <position x="1130" y="740" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="18" formalParameter="ET" />
+              </connectionPointIn>
+              <expression>DeltaElapsed</expression>
+            </outVariable>
+            <outVariable localId="32" width="130" height="24" executionOrderId="32">
+              <position x="1130" y="840" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="19" formalParameter="ET" />
+              </connectionPointIn>
+              <expression>FanElapsed</expression>
+            </outVariable>
+          </FBD>
+        </body>
+      </pou>
+    </pous>
+  </types>
+  <instances>
+    <configurations />
+  </instances>
+</project>

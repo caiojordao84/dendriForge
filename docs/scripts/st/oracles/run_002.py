@@ -2,21 +2,18 @@
 """Check all ST-002 views against the checked-in encoder trace."""
 
 import argparse
-import csv
 import ctypes
 from functools import reduce
-from itertools import groupby
 import operator
-import platform
 from pathlib import Path
 import re
 from struct import pack
 import subprocess
 from tempfile import TemporaryDirectory
-import xml.etree.ElementTree as ET
-
-from run_001 import OPERATIONS, PIN_NAMES, ROOT, TC6, diagram_nodes, read_cfc, read_fbd, run
-
+from st_common import (ROOT, add_common_args, compose_or_verify, stitch_fragments, run,
+                       trace_scenarios, stdlib_flags, validate_diagrams, roundtrip,
+                       compile_native, read_fbd, read_fbd_helpers, read_cfc,
+                       read_grafcet, execute_network, execute_grafcet)
 
 CASE = ROOT / "docs/scripts/st/ST-002"
 HELPERS = ("limit-position", "step-position", "step-status", "frame-octet")
@@ -110,46 +107,6 @@ def check_wire_protocol(scenarios):
                 raise ValueError(f"Trace does not encode the six-byte protocol: {row}")
 
 
-def verify_network(label, model, scenarios, library):
-    reads, operations, writes, initial = model
-    methods = OPERATIONS | library
-    signatures = PIN_NAMES | {name: tuple(port for port, _ in sig) for name, sig in FC_SIGNATURES.items()}
-    for _, rows in scenarios:
-        state = initial.copy()
-        for row in rows:
-            sample = state | read_inputs(row)
-            values = {key: sample[var] if var in sample else decode(var) for key, var in reads.items()}
-            for _, key, operator_name, wires in operations:
-                expected_pins = signatures.get(operator_name, tuple(f"IN{i+1}" for i in range(len(wires))))
-                if set(wires) != set(expected_pins):
-                    raise ValueError(f"{label}: invalid pins on {key}: {wires}")
-                values[key] = methods[operator_name](*(values[wires[pin]] for pin in expected_pins))
-            state.update({var: values[source] for _, var, source in writes})
-            expect(label, row, tuple(state[name] for name in OUTPUTS))
-
-
-def read_fbd_helpers(path):
-    for pou in ET.parse(path).findall(".//p:pou[@pouType='function']", TC6):
-        name = pou.get("name")
-        typ, = pou.find("p:interface/p:returnType", TC6)
-        yield f"FUNCTION {name} : {typ.tag.rsplit('}', 1)[1]}\n"
-        for section in pou.find("p:interface", TC6):
-            if section.tag.endswith("returnType"):
-                continue
-            if section.tag.endswith("inputVars"):
-                yield "VAR_INPUT\n"
-            else:
-                yield "VAR CONSTANT\n" if section.get("constant") == "true" else "VAR\n"
-            for variable in section:
-                var_type, = variable.find("p:type", TC6)
-                init = variable.find("p:initialValue/p:simpleValue", TC6)
-                suffix = "" if init is None else f" := {init.get('value')}"
-                yield f"    {variable.get('name')} : {var_type.tag.rsplit('}', 1)[1]}{suffix};\n"
-            yield "END_VAR\n"
-        body = pou.find("p:body/p:ST", TC6)
-        yield "".join(body.itertext()).strip() + "\nEND_FUNCTION\n\n"
-
-
 def load_functions(plc, directory, source, includes, library_dir):
     sourcefile = directory / "helpers.st"
     sourcefile.write_text(source, encoding="utf-8")
@@ -167,67 +124,12 @@ def load_functions(plc, directory, source, includes, library_dir):
     return functions
 
 
-def verify_grafcet(scenarios, library):
-    nodes = diagram_nodes(CASE / "grafcet/encoder.drawio")
-    by_id = {node.get("id"): node for node in nodes}
-    initial, = (node.get("id") for node in nodes if node.get("initial") == "1")
-    actions, edges = {}, []
-    for node in nodes:
-        kind = node.get("kind")
-        if kind in ("sequence", "actionLink"):
-            cell = node.find("mxCell")
-            source, target = cell.get("source"), cell.get("target")
-            if kind == "sequence":
-                edges.append((source, target))
-            else:
-                actions[source] = by_id[target]
-    transitions = []
-    for item in nodes:
-        if item.get("kind") == "transition":
-            key = item.get("id")
-            source, = (src for src, dst in edges if dst == key)
-            target, = (dst for src, dst in edges if src == key)
-            transitions.append((source, int(item.get("channelA")), target))
-
-    for _, rows in scenarios:
-        step, position, status, frame = initial, 0, 0, (0,) * 6
-        for row in rows:
-            sample = read_inputs(row)
-            load, reverse = sample["LoadPosition"], sample["ChannelB"]
-            visited = {step}
-            while True:
-                ready = [dst for src, a, dst in transitions if src == step and a == sample["ChannelA"]]
-                if not ready:
-                    break
-                if len(ready) != 1 or ready[0] in visited:
-                    raise ValueError(f"GRAFCET has no unique stable situation: {row}")
-                step, = ready
-                visited.add(step)
-                action = actions[step].get("onEntry")
-                if action == "SampleEdge" and not load:
-                    status = library["StepStatus"](position, reverse, False)
-                    position = library["StepPosition"](position, reverse)
-                elif action not in ("", "SampleEdge"):
-                    raise ValueError(f"GRAFCET unknown entry action {action}")
-            if actions[step].get("scan") != "PresetAndTransmit":
-                raise ValueError(f"GRAFCET missing scan action on {step}")
-            if load:
-                status = library["StepStatus"](position, reverse, True)
-                position = library["LimitPosition"](sample["Preset"])
-            if sample["Publish"]:
-                frame = tuple(library["FrameOctet"](position, status, i) for i in range(6))
-            expect("GRAFCET", row, (position, status, sample["Publish"], *frame))
-
 
 def check_native(plc, cc, directory, includes, library_dir, scenarios):
-    obj = directory / "encoder.o"
     binding = directory / "bit_xor.st"
     binding.write_text(NATIVE_BIT_XOR, encoding="utf-8")
-    run([plc, *includes, "-c", "-o", obj, CASE / "st/encoder.st", binding])
-    driver = directory / "driver.c"
-    driver.write_text(DRIVER, encoding="utf-8")
-    program = directory / "encoder"
-    run([cc, "-no-pie", "-o", program, driver, obj, library_dir / "libiec61131std.a", "-lm"])
+    program = compile_native(plc, cc, [CASE / "st/encoder.st", binding], DRIVER,
+                             directory, "encoder", includes, library_dir / "libiec61131std.a")
     for _, rows in scenarios:
         samples = "\n".join(" ".join(row[key] for key in INPUTS.values()) for row in rows)
         lines = run([program], samples + "\n").splitlines()
@@ -237,70 +139,57 @@ def check_native(plc, cc, directory, includes, library_dir, scenarios):
             expect("RuSTy ST", row, values)
 
 
-def stitch(names):
-    return "\n".join(
-        "".join((CASE / f"st/{name}.{part}.st.inc").read_text(encoding="utf-8") for part in ("decl", "body"))
-        for name in names
-    )
+def grafcet_helpers(state, sample, library):
+    def sample_edge():
+        if not sample["LoadPosition"]:
+            state["Status"] = library["StepStatus"](state["Position"], sample["ChannelB"], False)
+            state["Position"] = library["StepPosition"](state["Position"], sample["ChannelB"])
+    def preset_and_transmit():
+        if sample["LoadPosition"]:
+            state["Status"] = library["StepStatus"](state["Position"], sample["ChannelB"], True)
+            state["Position"] = library["LimitPosition"](sample["Preset"])
+        if sample["Publish"]:
+            state.update({name: library["FrameOctet"](state["Position"], state["Status"], i)
+                          for i, name in enumerate(OCTETS)})
+        state["FrameReady"] = sample["Publish"]
+    return {"SampleEdge": sample_edge, "PresetAndTransmit": preset_and_transmit}
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--plc", default="plc", help="RuSTy compiler")
-    parser.add_argument("--cc", default="cc", help="C linker for the native ST oracle")
-    parser.add_argument("--dendri", type=Path, default=ROOT / "target/debug/dendri")
-    parser.add_argument("--stdlib", type=Path, default=Path.home() / ".local/share/rusty-stdlib/stdlib")
-    parser.add_argument("--stdlib-lib", type=Path, help="Override the directory of the RuSTy libraries")
-    parser.add_argument("--tc6-schema", type=Path, help="PLCopen TC6 2.01 schema for xmllint")
-    parser.add_argument("--drawio-schema", type=Path, help="draw.io mxfile schema for xmllint")
-    parser.add_argument("--compose", action="store_true", help="Compose the checked-in ST source and exit")
-    args = parser.parse_args()
-    source = CASE / "st/encoder.st"
-    composed = stitch((*HELPERS, "encoder"))
+    args = add_common_args(argparse.ArgumentParser(description=__doc__)).parse_args()
+    source = compose_or_verify(CASE, (*HELPERS, "encoder"), CASE / "st/encoder.st", args.compose)
     if args.compose:
-        source.write_text(composed, encoding="utf-8")
         return
-    if source.read_text(encoding="utf-8") != composed:
-        raise ValueError("Recompose encoder.st with --compose")
-
-    stdlib = args.stdlib.resolve()
-    lib = args.stdlib_lib.resolve() if args.stdlib_lib else stdlib / f"{platform.machine()}-linux-gnu/lib"
-    includes = [part for name in ("num_conversion", "bit_num_conversion", "bit_conversion") for part in ("-i", stdlib / f"include/{name}.st")]
-    for item in includes[1::2] + [lib / "libiec61131std.a"]:
-        if not item.is_file():
-            raise ValueError(f"Missing RuSTy stdlib component: {item}")
-    with (CASE / "trace.csv").open(newline="", encoding="utf-8") as file:
-        scenarios = [(key, list(rows)) for key, rows in groupby(csv.DictReader(file), key=lambda row: row["scenario"])]
+    includes, lib = stdlib_flags(args)
+    scenarios = trace_scenarios(CASE / "trace.csv")
     count = sum(len(rows) for _, rows in scenarios)
-    if not count:
-        raise ValueError("The reference trace contains no scans")
     check_wire_protocol(scenarios)
-
-    fbd = CASE / "fbd/encoder.xml"
-    cfc = CASE / "cfc/encoder.drawio"
-    grafcet = CASE / "grafcet/encoder.drawio"
-    if args.tc6_schema:
-        run(["xmllint", "--noout", "--schema", args.tc6_schema.resolve(), fbd])
-    if args.drawio_schema:
-        run(["xmllint", "--noout", "--schema", args.drawio_schema.resolve(), cfc, grafcet])
-    for view, path in (("st", source), ("ladder", CASE / "ld/encoder.ladder"), ("sfc", CASE / "sfc/encoder.sfc")):
-        print(run([args.dendri.resolve(), "roundtrip", "--lang", view, path]).strip(), flush=True)
-
-    with TemporaryDirectory(prefix="st-002-") as directory:
-        directory = Path(directory)
+    fbd, cfc, grafcet = (CASE / "fbd/encoder.xml", CASE / "cfc/encoder.drawio",
+                          CASE / "grafcet/encoder.drawio")
+    validate_diagrams(args, fbd, cfc, grafcet)
+    for view, path in (("st", source), ("ladder", CASE / "ld/encoder.ladder"),
+                       ("sfc", CASE / "sfc/encoder.sfc")):
+        print(roundtrip(args.dendri.resolve(), view, path), flush=True)
+    signatures = {name: tuple(port for port, _ in sig) for name, sig in FC_SIGNATURES.items()}
+    with TemporaryDirectory(prefix="st-002-") as temporary:
+        directory = Path(temporary)
         check_native(args.plc, args.cc, directory, includes, lib, scenarios)
         print(f"ST: RuSTy native output matches {count} scans")
         work = directory / "fbd"
         work.mkdir()
         embedded = load_functions(args.plc, work, "".join(read_fbd_helpers(fbd)), includes, lib)
-        verify_network("FBD", read_fbd(fbd, decode), scenarios, embedded)
+        execute_network("FBD", read_fbd(fbd, decode), scenarios, read_inputs, expect,
+                        OUTPUTS, decode, functions=embedded, signatures=signatures)
         print(f"FBD: PLCopen connections and embedded FCs match {count} scans")
         work = directory / "cfc"
         work.mkdir()
-        helpers = load_functions(args.plc, work, stitch(HELPERS), includes, lib)
-        verify_network("CFC", read_cfc(cfc, decode), scenarios, helpers)
+        helpers = load_functions(args.plc, work, stitch_fragments(CASE, HELPERS).decode(), includes, lib)
+        execute_network("CFC", read_cfc(cfc, decode), scenarios, read_inputs, expect,
+                        OUTPUTS, decode, functions=helpers, signatures=signatures)
         print(f"CFC: editable model matches {count} scans")
-        verify_grafcet(scenarios, helpers)
+        initial = {"Position": 0, "Status": 0, "FrameReady": False, **{name: 0 for name in OCTETS}}
+        execute_grafcet(read_grafcet(grafcet), scenarios, read_inputs, expect, OUTPUTS,
+                        initial_state=initial, helpers_factory=lambda state, sample: grafcet_helpers(state, sample, helpers))
         print(f"GRAFCET: stable situations match {count} scans")
 
 

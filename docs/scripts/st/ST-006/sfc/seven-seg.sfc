@@ -1,0 +1,367 @@
+VAR_GLOBAL
+    DisplayEnable : BOOL := FALSE;
+    CommonAnode : BOOL := FALSE;
+    DisplayValue : DINT := 0;
+    DpDigit : DINT := -1;
+    Now : TIME := T#0ms;
+    ActiveDigit : DINT := 0;
+    CurrentGlyph : DINT := 0;
+    SegmentMask : BYTE := 0;
+    DigitSelectMask : BYTE := 0;
+    HeartbeatOn : BOOL := FALSE;
+    OutOfRange : BOOL := FALSE;
+    TableInit : BOOL := FALSE;
+    DigitMasks : ARRAY[0..9] OF BYTE;
+    Digits : ARRAY[0..3] OF DINT;
+    WasEnabled : BOOL := FALSE;
+    LastScan : TIME := T#0ms;
+    LastHeartbeat : TIME := T#0ms;
+END_VAR
+
+FUNCTION ClampDisplay : DINT
+    VAR_INPUT
+        Candidate : DINT;
+    END_VAR
+    VAR CONSTANT
+        MinVal : DINT := 0;
+        MaxVal : DINT := 9999;
+    END_VAR
+    VAR_TEMP
+        Result : DINT := 0;
+    END_VAR
+    IF Candidate < MinVal THEN
+        Result := MinVal;
+    ELSIF Candidate > MaxVal THEN
+        Result := MaxVal;
+    ELSE
+        Result := Candidate;
+    END_IF;
+    RETURN Result;
+END_FUNCTION
+
+FUNCTION CalcOutOfRange : BOOL
+    VAR_INPUT
+        En : BOOL;
+        Candidate : DINT;
+    END_VAR
+    RETURN En AND ((Candidate < 0) OR (Candidate > 9999));
+END_FUNCTION
+
+FUNCTION ExtractDigit : DINT
+    VAR_INPUT
+        Candidate : DINT;
+        Pos : DINT;
+    END_VAR
+    VAR_TEMP
+        Clamped : DINT;
+        Result : DINT := 0;
+    END_VAR
+    Clamped := ClampDisplay(Candidate);
+    CASE Pos OF
+        0: Result := (Clamped / 1000) MOD 10;
+        1: Result := (Clamped / 100) MOD 10;
+        2: Result := (Clamped / 10) MOD 10;
+        3: Result := Clamped MOD 10;
+        ELSE Result := 0;
+    END_CASE;
+    RETURN Result;
+END_FUNCTION
+
+FUNCTION BuildSegmentMask : BYTE
+    VAR_INPUT
+        RawMask : BYTE;
+        ShowDp : BOOL;
+        ToggleDp : BOOL;
+        Invert : BOOL;
+    END_VAR
+    VAR CONSTANT
+        DpMask : BYTE := 128;
+        FullMask : BYTE := 255;
+    END_VAR
+    VAR_TEMP
+        Mask : BYTE;
+    END_VAR
+    Mask := RawMask;
+    IF ShowDp THEN
+        Mask := Mask BIT_OR DpMask;
+    END_IF;
+    IF ToggleDp THEN
+        Mask := Mask BIT_XOR DpMask;
+    END_IF;
+    IF Invert THEN
+        Mask := (BIT_NOT Mask) BIT_AND FullMask;
+    END_IF;
+    RETURN Mask;
+END_FUNCTION
+
+FUNCTION BlankSegmentMask : BYTE
+    VAR_INPUT
+        Invert : BOOL;
+    END_VAR
+    VAR_TEMP
+        Result : BYTE := 0;
+    END_VAR
+    IF Invert THEN
+        Result := 255;
+    END_IF;
+    RETURN Result;
+END_FUNCTION
+
+FUNCTION CalcSegmentOut : BYTE
+    VAR_INPUT
+        En : BOOL;
+        Invert : BOOL;
+        RawMask : BYTE;
+        DpPos : DINT;
+        DigitIdx : DINT;
+        HbState : BOOL;
+    END_VAR
+    VAR_TEMP
+        Result : BYTE := 0;
+    END_VAR
+    IF En THEN
+        Result := BuildSegmentMask(
+            RawMask,
+            DpPos = DigitIdx,
+            HbState AND (DigitIdx = 3),
+            Invert
+        );
+    ELSE
+        Result := BlankSegmentMask(Invert);
+    END_IF;
+    RETURN Result;
+END_FUNCTION
+
+FUNCTION CalcSelectMask : BYTE
+    VAR_INPUT
+        En : BOOL;
+        DigitIdx : DINT;
+    END_VAR
+    VAR CONSTANT
+        OneBit : BYTE := 1;
+        NibbleMask : BYTE := 15;
+    END_VAR
+    VAR_TEMP
+        Result : BYTE := 0;
+    END_VAR
+    IF En THEN
+        CASE DigitIdx OF
+            0: Result := OneBit BIT_AND NibbleMask;
+            1: Result := (OneBit SHL 1) BIT_AND NibbleMask;
+            2: Result := (OneBit SHL 2) BIT_AND NibbleMask;
+            3: Result := (OneBit SHL 3) BIT_AND NibbleMask;
+            ELSE Result := 0;
+        END_CASE;
+    END_IF;
+    RETURN Result;
+END_FUNCTION
+
+FUNCTION LookupDigitMask : BYTE
+    VAR_INPUT
+        GlyphVal : DINT;
+    END_VAR
+    VAR_TEMP
+        Result : BYTE := 0;
+    END_VAR
+    CASE GlyphVal OF
+        0: Result := 63;
+        1: Result := 6;
+        2: Result := 91;
+        3: Result := 79;
+        4: Result := 102;
+        5: Result := 109;
+        6: Result := 125;
+        7: Result := 7;
+        8: Result := 127;
+        9: Result := 111;
+        ELSE Result := 0;
+    END_CASE;
+    RETURN Result;
+END_FUNCTION
+
+FUNCTION NextHeartbeatState : BOOL
+    VAR_INPUT
+        En : BOOL;
+        WasEn : BOOL;
+        NowTime : TIME;
+        LastHbTime : TIME;
+        PrevHbState : BOOL;
+    END_VAR
+    VAR CONSTANT
+        HbPeriod : TIME := T#500ms;
+    END_VAR
+    VAR_TEMP
+        Result : BOOL := FALSE;
+    END_VAR
+    IF En AND WasEn THEN
+        IF (NowTime - LastHbTime) >= HbPeriod THEN
+            Result := NOT PrevHbState;
+        ELSE
+            Result := PrevHbState;
+        END_IF;
+    END_IF;
+    RETURN Result;
+END_FUNCTION
+
+FUNCTION NextHeartbeatTime : TIME
+    VAR_INPUT
+        En : BOOL;
+        WasEn : BOOL;
+        NowTime : TIME;
+        LastHbTime : TIME;
+    END_VAR
+    VAR CONSTANT
+        HbPeriod : TIME := T#500ms;
+    END_VAR
+    VAR_TEMP
+        Result : TIME := T#0ms;
+    END_VAR
+    IF (NOT En) OR (NOT WasEn) THEN
+        Result := NowTime;
+    ELSIF (NowTime - LastHbTime) >= HbPeriod THEN
+        Result := NowTime;
+    ELSE
+        Result := LastHbTime;
+    END_IF;
+    RETURN Result;
+END_FUNCTION
+
+SFC_CHART OB_MAIN (STABILITY := FALSE)
+    INITIAL_STEP Blank:
+        P1: {
+            ActiveDigit := 0;
+            CurrentGlyph := 0;
+            HeartbeatOn := FALSE;
+            OutOfRange := FALSE;
+            LastScan := Now;
+            LastHeartbeat := Now;
+        }
+        N: {
+            WasEnabled := FALSE;
+            ActiveDigit := 0;
+            CurrentGlyph := 0;
+            HeartbeatOn := FALSE;
+            OutOfRange := FALSE;
+            LastScan := Now;
+            LastHeartbeat := Now;
+            DigitSelectMask := 0;
+            SegmentMask := BlankSegmentMask(CommonAnode);
+        }
+    END_STEP
+
+    STEP Digit0:
+        P1: {
+            ActiveDigit := 0;
+            LastScan := Now;
+        }
+        N: {
+            HeartbeatOn := NextHeartbeatState(TRUE, WasEnabled, Now, LastHeartbeat, HeartbeatOn);
+            LastHeartbeat := NextHeartbeatTime(TRUE, WasEnabled, Now, LastHeartbeat);
+            WasEnabled := TRUE;
+            OutOfRange := CalcOutOfRange(TRUE, DisplayValue);
+            Digits[0] := ExtractDigit(DisplayValue, 0);
+            Digits[1] := ExtractDigit(DisplayValue, 1);
+            Digits[2] := ExtractDigit(DisplayValue, 2);
+            Digits[3] := ExtractDigit(DisplayValue, 3);
+            CurrentGlyph := Digits[0];
+            SegmentMask := CalcSegmentOut(TRUE, CommonAnode, LookupDigitMask(CurrentGlyph), DpDigit, 0, HeartbeatOn);
+            DigitSelectMask := CalcSelectMask(TRUE, 0);
+        }
+    END_STEP
+
+    STEP Digit1:
+        P1: {
+            ActiveDigit := 1;
+            LastScan := Now;
+        }
+        N: {
+            HeartbeatOn := NextHeartbeatState(TRUE, WasEnabled, Now, LastHeartbeat, HeartbeatOn);
+            LastHeartbeat := NextHeartbeatTime(TRUE, WasEnabled, Now, LastHeartbeat);
+            WasEnabled := TRUE;
+            OutOfRange := CalcOutOfRange(TRUE, DisplayValue);
+            Digits[0] := ExtractDigit(DisplayValue, 0);
+            Digits[1] := ExtractDigit(DisplayValue, 1);
+            Digits[2] := ExtractDigit(DisplayValue, 2);
+            Digits[3] := ExtractDigit(DisplayValue, 3);
+            CurrentGlyph := Digits[1];
+            SegmentMask := CalcSegmentOut(TRUE, CommonAnode, LookupDigitMask(CurrentGlyph), DpDigit, 1, HeartbeatOn);
+            DigitSelectMask := CalcSelectMask(TRUE, 1);
+        }
+    END_STEP
+
+    STEP Digit2:
+        P1: {
+            ActiveDigit := 2;
+            LastScan := Now;
+        }
+        N: {
+            HeartbeatOn := NextHeartbeatState(TRUE, WasEnabled, Now, LastHeartbeat, HeartbeatOn);
+            LastHeartbeat := NextHeartbeatTime(TRUE, WasEnabled, Now, LastHeartbeat);
+            WasEnabled := TRUE;
+            OutOfRange := CalcOutOfRange(TRUE, DisplayValue);
+            Digits[0] := ExtractDigit(DisplayValue, 0);
+            Digits[1] := ExtractDigit(DisplayValue, 1);
+            Digits[2] := ExtractDigit(DisplayValue, 2);
+            Digits[3] := ExtractDigit(DisplayValue, 3);
+            CurrentGlyph := Digits[2];
+            SegmentMask := CalcSegmentOut(TRUE, CommonAnode, LookupDigitMask(CurrentGlyph), DpDigit, 2, HeartbeatOn);
+            DigitSelectMask := CalcSelectMask(TRUE, 2);
+        }
+    END_STEP
+
+    STEP Digit3:
+        P1: {
+            ActiveDigit := 3;
+            LastScan := Now;
+        }
+        N: {
+            HeartbeatOn := NextHeartbeatState(TRUE, WasEnabled, Now, LastHeartbeat, HeartbeatOn);
+            LastHeartbeat := NextHeartbeatTime(TRUE, WasEnabled, Now, LastHeartbeat);
+            WasEnabled := TRUE;
+            OutOfRange := CalcOutOfRange(TRUE, DisplayValue);
+            Digits[0] := ExtractDigit(DisplayValue, 0);
+            Digits[1] := ExtractDigit(DisplayValue, 1);
+            Digits[2] := ExtractDigit(DisplayValue, 2);
+            Digits[3] := ExtractDigit(DisplayValue, 3);
+            CurrentGlyph := Digits[3];
+            SegmentMask := CalcSegmentOut(TRUE, CommonAnode, LookupDigitMask(CurrentGlyph), DpDigit, 3, HeartbeatOn);
+            DigitSelectMask := CalcSelectMask(TRUE, 3);
+        }
+    END_STEP
+
+    TRANSITION StartMux FROM Blank TO Digit0 :=
+        DisplayEnable;
+    END_TRANSITION
+
+    TRANSITION Step0To1 FROM Digit0 TO Digit1 :=
+        DisplayEnable AND ((Now - LastScan) >= T#4ms);
+    END_TRANSITION
+
+    TRANSITION Step1To2 FROM Digit1 TO Digit2 :=
+        DisplayEnable AND ((Now - LastScan) >= T#4ms);
+    END_TRANSITION
+
+    TRANSITION Step2To3 FROM Digit2 TO Digit3 :=
+        DisplayEnable AND ((Now - LastScan) >= T#4ms);
+    END_TRANSITION
+
+    TRANSITION Step3To0 FROM Digit3 TO Digit0 :=
+        DisplayEnable AND ((Now - LastScan) >= T#4ms);
+    END_TRANSITION
+
+    TRANSITION Stop0 FROM Digit0 TO Blank :=
+        NOT DisplayEnable;
+    END_TRANSITION
+
+    TRANSITION Stop1 FROM Digit1 TO Blank :=
+        NOT DisplayEnable;
+    END_TRANSITION
+
+    TRANSITION Stop2 FROM Digit2 TO Blank :=
+        NOT DisplayEnable;
+    END_TRANSITION
+
+    TRANSITION Stop3 FROM Digit3 TO Blank :=
+        NOT DisplayEnable;
+    END_TRANSITION
+END_SFC_CHART

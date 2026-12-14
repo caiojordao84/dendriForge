@@ -30,6 +30,24 @@ o teste a preservar o defeito.
 [Testes do lexer](../../../crates/dendri-lang-st/src/lexer_audit.rs) ·
 [Sondas de frontend](oracles/run_lexical.py)
 
+
+## Estado de `PROGRAM` e convenção das sondas
+
+Na IEC 61131-3, `VAR` de um `PROGRAM` retém o valor entre varrimentos
+cíclicos; apenas `VAR_TEMP` é reinicializado em cada chamada. A VM atual
+do DendriForge reinicializa variáveis `VAR` locais de `PROGRAM` entre
+varrimentos. O banco coloca estado interno persistente (`PhaseStart`,
+`WasRunning`, `Armed`) em `VAR_GLOBAL` como adaptação temporária,
+acompanhada na Fase 4.3.
+
+Quando uma construção é rejeitada pelo parser/ASL ou preservada como
+`Foreign`, mantenha o núcleo do cenário executável nas seis vistas, na
+VM e no RuSTy, com o mesmo `trace.csv`. Coloque a construção de fronteira
+numa sonda isolada em `exceptions/` ou `st/probe_*.st` e registe a primeira
+etapa divergente (léxico, parser, ASL, emissão ou execução). Esta regra
+abrange `ARRAY[1..3]`, `WSTRING`, `D#`/`TOD#`, `DT#`, `VAR_EXTERNAL`,
+`CLASS`, `REF_TO`, `**` e `CONFIGURATION`.
+
 ## Cobertura confirmada
 
 | Família | Evidência verificada |
@@ -62,6 +80,15 @@ por si só conformidade com as quatro gramáticas.
 | ARRAY[1..3] | O RuSTy aceita. O parser DendriForge devolve ERR_ARRAY_BOUNDS_CONST após ler os limites | Lacuna da representação de arrays em ASL, já depois do lexer |
 | 2 ** 3 | O lexer reconhece **. A ida e volta no DendriForge regista um nó Foreign. No RuSTy, a análise devolve E048 por falta de EXPT no ensaio | Investigar ligação de bibliotecas e comparar o valor executado antes de declarar suporte cruzado |
 | Escape $FF num STRING | O lexer entrega o carácter ÿ, pois essa sequência isolada não é UTF-8 válida | Usar ARRAY OF BYTE no caso de protocolo binário e comparar os octetos diretamente |
+| Variantes de `TYPE` (`ENUM`) | Frontends ST/LD/SFC e RuSTy aceitam (`roundtrip OK`), mas `dendri-validate` devolve `ERR_UNDECLARED_SYMBOL` e a VM não resolve variantes | Manter núcleo executável com `DINT` + `CASE` e isolar `TYPE` + `CASE` em sonda ([ST-015](ST-015/st/probe_enum.st)) até à Fase 4.3 |
+| `LIMIT(REAL#0.0, ...)` e `REAL_TO_DINT` | `LIMIT` rejeita `REAL#0.0` inline como `LREAL` (`ERR_TYPE_MISMATCH`); `BoardVm` trunca `REAL_TO_DINT` em direção a zero enquanto o RuSTy arredonda *half-away-from-zero* | Declarar limites `VAR CONSTANT : REAL`, isolar `.5`/`1.` em ([ST-003](ST-003/st/probe_float_dialects.st)) e usar `RoundHalfUp` no núcleo |
+| `ARRAY[0..9] OF BYTE := [...]` | O RuSTy aceita limites não-zero e inicialização literal `[...]`; o DendriForge exige `ARRAY[0..N-1]` e devolve `ERR_TOML_SYNTAX` em `[...]` | Declarar `ARRAY[0..9]` / `ARRAY[0..7]`, preencher no arranque por ciclo e isolar `ARRAY[1..10] := [...]` em ([ST-006](ST-006/st/probe_array_bounds_init.st)) |
+| `ROL` e `ROR` | O RuSTy aceita via `bit_shift_functions.st`; o DendriForge devolve `ERR_UNRESOLVED_FUNCTION` | Compor rotações de 8 bits por `SHL`/`SHR`/`BIT_AND`/`BIT_OR` e isolar `ROL`/`ROR` em ([ST-008](ST-008/st/probe_rol_ror.st)) |
+| `CASE ... OF` e bit-a-bit no `LD -> ST` | O scanner `scan_expr_slice` do Ladder colide a palavra de paragem `OF` com prefixos terminados em `of` (como `Prof`); o emissor `LD -> ST` gera `BIT_OR`/`BIT_AND`/`BIT_NOT`/`SHL` infixados | Evitar sufixos `of` em identificadores antes de `CASE` no LD; validar `LD -> ST` bit-a-bit via `dendri` e `BoardVm` e compilar `ST` no RuSTy |
+| `std.iec.math` / `std.iec.string` e `WSTRING` | `LIMIT` e funções de cadeia exigem `USING std.iec.*` no `dendri-validate`, mas o RuSTy rejeita `USING` (`E007`); `WSTRING` continua rejeitado pelo parser com `ERR_UNKNOWN_TYPE` | Suprimir `USING` e fornecer auxiliares compatíveis na cópia temporária compilada pelo RuSTy; manter núcleo UTF-8 em `STRING` e isolar `WSTRING` em ([ST-009](ST-009/st/probe_wstring.st)) |
+| FB de utilizador e `=>` em SFC / LD | A `BoardVm` amostra entradas na instância de `FUNCTION_BLOCK` sem executar o corpo do FB; o parser SFC rejeita ligações `=>` em ações `N:` (`ERR_TOML_SYNTAX`); no `LD -> ST` a caixa `FB` projeta `EN`/`ENO` | Atualizar saídas via função com guarda em `ST-010`, declarar `EN`/`ENO` no FB do LD, e isolar `=>` em `N:` em ([ST-010](ST-010/st/probe_sfc_output_binding.txt)) |
+| `DATE`/`D#`, `TOD#` e `DT#` em agendamento | O RuSTy 1.0.8 aceita `DATE`, `TOD` e `DT`; a validação ASL do DendriForge rejeita literais `D#`/`TOD#`/`DT#` com `ERR_UNKNOWN_TYPE` | Executar o calendário sazonal em `DINT` civil (`Year`/`Month`/`Day`/`Hour`/`Minute`) com cálculo de ano bissexto e isolar `DATE`/`TOD#`/`DT#` em ([ST-013](ST-013/st/probe_date_tod_dt.st)) |
+| SFC textual IEC vs `SFC_CHART` | A sintaxe textual IEC (`INITIAL_STEP`/`STEP`/`ACTION` dentro de `PROGRAM`) falha no parser SFC do DendriForge (`ERR_TOML_SYNTAX`) e no RuSTy; declarações `VAR_TEMP` dentro de `SFC_CHART` também não são visíveis nas ações da `BoardVm` | Usar `SFC_CHART OB_MAIN` com atribuições diretas a `VAR_GLOBAL` nas ações `N:` em toda a matriz (`ST-013`, `ST-014`, `ST-016`, `ST-017`) e isolar enum/SFC textual em ([ST-014](ST-014/st/probe_iec_textual_sfc.txt)) e ([sonda de enum](ST-014/st/probe_enum_stage.st)) |
 
 ## Cobertura prevista no currículo industrial
 

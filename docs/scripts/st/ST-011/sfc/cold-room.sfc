@@ -1,0 +1,216 @@
+VAR_GLOBAL
+    Enable : BOOL := FALSE;
+    TempTenths : DINT := 50;
+    FaultReset : BOOL := FALSE;
+
+    RestartGuard : TON;
+    MaxRunGuard : TON;
+
+    CompressorOn : BOOL := FALSE;
+    SensorFault : BOOL := FALSE;
+    RunLockout : BOOL := FALSE;
+    RestartBlocked : BOOL := FALSE;
+    FaultCount : DINT := 0;
+    OffElapsed : TIME := T#0ms;
+    RunElapsed : TIME := T#0ms;
+
+    HadRun : BOOL := FALSE;
+    PrevSensorFault : BOOL := FALSE;
+END_VAR
+
+FUNCTION CheckSensorFault : BOOL
+    VAR_INPUT
+        TempVal : DINT;
+    END_VAR
+    VAR CONSTANT
+        SensorMin : DINT := -400;
+        SensorMax : DINT := 800;
+    END_VAR
+    RETURN (TempVal < SensorMin) OR (TempVal > SensorMax);
+END_FUNCTION
+
+FUNCTION NextFaultCount : DINT
+    VAR_INPUT
+        FaultNow : BOOL;
+        PrevFault : BOOL;
+        PrevCount : DINT;
+    END_VAR
+    VAR_TEMP
+        Result : DINT := 0;
+    END_VAR
+    IF FaultNow AND (NOT PrevFault) THEN
+        Result := PrevCount + 1;
+    ELSIF PrevCount <> 0 THEN
+        Result := PrevCount;
+    END_IF;
+    RETURN Result;
+END_FUNCTION
+
+FUNCTION NextRunLockout : BOOL
+    VAR_INPUT
+        En : BOOL;
+        CurLockout : BOOL;
+        Rst : BOOL;
+        FaultNow : BOOL;
+        MaxRunQ : BOOL;
+    END_VAR
+    VAR_TEMP
+        Result : BOOL := FALSE;
+    END_VAR
+    IF NOT En THEN
+        Result := FALSE;
+    ELSIF MaxRunQ THEN
+        Result := TRUE;
+    ELSIF Rst AND (NOT FaultNow) THEN
+        Result := FALSE;
+    ELSE
+        Result := CurLockout;
+    END_IF;
+    RETURN Result;
+END_FUNCTION
+
+FUNCTION WantCooling : BOOL
+    VAR_INPUT
+        TempVal : DINT;
+        PrevComp : BOOL;
+        Blocked : BOOL;
+    END_VAR
+    VAR CONSTANT
+        CoolOnThresh : DINT := 80;
+        CoolOffThresh : DINT := 20;
+    END_VAR
+    VAR_TEMP
+        Result : BOOL := FALSE;
+    END_VAR
+    IF Blocked THEN
+        Result := FALSE;
+    ELSIF TempVal >= CoolOnThresh THEN
+        Result := TRUE;
+    ELSIF TempVal <= CoolOffThresh THEN
+        Result := FALSE;
+    ELSE
+        Result := PrevComp;
+    END_IF;
+    RETURN Result;
+END_FUNCTION
+
+FUNCTION CalcRestartBlocked : BOOL
+    VAR_INPUT
+        En : BOOL;
+        WantCool : BOOL;
+        PrevComp : BOOL;
+        HadRunVal : BOOL;
+        RestartQ : BOOL;
+    END_VAR
+    RETURN En AND WantCool AND (NOT PrevComp) AND HadRunVal AND (NOT RestartQ);
+END_FUNCTION
+
+SFC_CHART OB_MAIN (STABILITY := FALSE)
+    INITIAL_STEP Standby:
+        N: {
+            SensorFault := CheckSensorFault(TempTenths);
+            FaultCount := NextFaultCount(SensorFault, PrevSensorFault, FaultCount);
+            PrevSensorFault := SensorFault;
+            RestartGuard(IN := FALSE, PT := T#3000ms);
+            MaxRunGuard(IN := FALSE, PT := T#10000ms);
+            RunLockout := FALSE;
+            RestartBlocked := FALSE;
+            CompressorOn := FALSE;
+            HadRun := FALSE;
+            OffElapsed := RestartGuard.ET;
+            RunElapsed := MaxRunGuard.ET;
+        }
+    END_STEP
+
+    STEP IdleOff:
+        N: {
+            SensorFault := CheckSensorFault(TempTenths);
+            FaultCount := NextFaultCount(SensorFault, PrevSensorFault, FaultCount);
+            PrevSensorFault := SensorFault;
+            RestartGuard(IN := HadRun AND (NOT CompressorOn), PT := T#3000ms);
+            MaxRunGuard(IN := CompressorOn, PT := T#10000ms);
+            RunLockout := NextRunLockout(TRUE, RunLockout, FaultReset, SensorFault, MaxRunGuard.Q);
+            RestartBlocked := CalcRestartBlocked(TRUE, WantCooling(TempTenths, CompressorOn, SensorFault OR RunLockout), CompressorOn, HadRun, RestartGuard.Q);
+            CompressorOn := WantCooling(TempTenths, CompressorOn, SensorFault OR RunLockout) AND (NOT RestartBlocked);
+            HadRun := HadRun OR CompressorOn;
+            OffElapsed := RestartGuard.ET;
+            RunElapsed := MaxRunGuard.ET;
+        }
+    END_STEP
+
+    STEP Cooling:
+        N: {
+            SensorFault := CheckSensorFault(TempTenths);
+            FaultCount := NextFaultCount(SensorFault, PrevSensorFault, FaultCount);
+            PrevSensorFault := SensorFault;
+            RestartGuard(IN := HadRun AND (NOT CompressorOn), PT := T#3000ms);
+            MaxRunGuard(IN := CompressorOn, PT := T#10000ms);
+            RunLockout := NextRunLockout(TRUE, RunLockout, FaultReset, SensorFault, MaxRunGuard.Q);
+            RestartBlocked := CalcRestartBlocked(TRUE, WantCooling(TempTenths, CompressorOn, SensorFault OR RunLockout), CompressorOn, HadRun, RestartGuard.Q);
+            CompressorOn := WantCooling(TempTenths, CompressorOn, SensorFault OR RunLockout) AND (NOT RestartBlocked);
+            HadRun := HadRun OR CompressorOn;
+            OffElapsed := RestartGuard.ET;
+            RunElapsed := MaxRunGuard.ET;
+        }
+    END_STEP
+
+    STEP Faulted:
+        N: {
+            SensorFault := CheckSensorFault(TempTenths);
+            FaultCount := NextFaultCount(SensorFault, PrevSensorFault, FaultCount);
+            PrevSensorFault := SensorFault;
+            RestartGuard(IN := HadRun AND (NOT CompressorOn), PT := T#3000ms);
+            MaxRunGuard(IN := CompressorOn, PT := T#10000ms);
+            RunLockout := NextRunLockout(TRUE, RunLockout, FaultReset, SensorFault, MaxRunGuard.Q);
+            RestartBlocked := CalcRestartBlocked(TRUE, WantCooling(TempTenths, CompressorOn, SensorFault OR RunLockout), CompressorOn, HadRun, RestartGuard.Q);
+            CompressorOn := WantCooling(TempTenths, CompressorOn, SensorFault OR RunLockout) AND (NOT RestartBlocked);
+            HadRun := HadRun OR CompressorOn;
+            OffElapsed := RestartGuard.ET;
+            RunElapsed := MaxRunGuard.ET;
+        }
+    END_STEP
+
+    TRANSITION EnToFault FROM Standby TO Faulted :=
+        Enable AND CheckSensorFault(TempTenths);
+    END_TRANSITION
+
+    TRANSITION EnToCool FROM Standby TO Cooling :=
+        Enable AND (NOT CheckSensorFault(TempTenths)) AND WantCooling(TempTenths, FALSE, FALSE);
+    END_TRANSITION
+
+    TRANSITION EnToIdle FROM Standby TO IdleOff :=
+        Enable AND (NOT CheckSensorFault(TempTenths)) AND (NOT WantCooling(TempTenths, FALSE, FALSE));
+    END_TRANSITION
+
+    TRANSITION IdleToCool FROM IdleOff TO Cooling :=
+        Enable AND CompressorOn;
+    END_TRANSITION
+
+    TRANSITION IdleToFault FROM IdleOff TO Faulted :=
+        Enable AND (SensorFault OR RunLockout);
+    END_TRANSITION
+
+    TRANSITION CoolToIdle FROM Cooling TO IdleOff :=
+        Enable AND (NOT CompressorOn) AND (NOT SensorFault) AND (NOT RunLockout);
+    END_TRANSITION
+
+    TRANSITION CoolToFault FROM Cooling TO Faulted :=
+        Enable AND (SensorFault OR RunLockout);
+    END_TRANSITION
+
+    TRANSITION FaultToIdle FROM Faulted TO IdleOff :=
+        Enable AND (NOT SensorFault) AND (NOT RunLockout);
+    END_TRANSITION
+
+    TRANSITION IdleToStandby FROM IdleOff TO Standby :=
+        NOT Enable;
+    END_TRANSITION
+
+    TRANSITION CoolToStandby FROM Cooling TO Standby :=
+        NOT Enable;
+    END_TRANSITION
+
+    TRANSITION FaultToStandby FROM Faulted TO Standby :=
+        NOT Enable;
+    END_TRANSITION
+END_SFC_CHART

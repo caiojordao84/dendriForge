@@ -1,0 +1,193 @@
+<?xml version='1.0' encoding='utf-8'?>
+<project xmlns="http://www.plcopen.org/xml/tc6_0201" xmlns:xhtml="http://www.w3.org/1999/xhtml"><fileHeader companyName="dendriForge" productName="ST-008 SPI 8x8 LED matrix panel" productVersion="1" creationDateTime="2026-12-13T00:00:00Z" /><contentHeader name="ST-008 SPI 8x8 LED matrix panel" language="en"><coordinateInfo><fbd><scaling x="10" y="10" /></fbd><ld><scaling x="10" y="10" /></ld><sfc><scaling x="10" y="10" /></sfc></coordinateInfo></contentHeader><types><dataTypes /><pous><pou name="OB_MAIN" pouType="program"><interface><localVars><variable name="Enable"><type><BOOL /></type><initialValue><simpleValue value="FALSE" /></initialValue></variable><variable name="RequestedDigit"><type><DINT /></type><initialValue><simpleValue value="DINT#9" /></initialValue></variable><variable name="RotateMode"><type><DINT /></type><initialValue><simpleValue value="DINT#0" /></initialValue></variable><variable name="Now"><type><TIME /></type><initialValue><simpleValue value="T#0ms" /></initialValue></variable><variable name="SpiValid"><type><BOOL /></type><initialValue><simpleValue value="FALSE" /></initialValue></variable><variable name="ActiveDigit"><type><DINT /></type><initialValue><simpleValue value="DINT#9" /></initialValue></variable><variable name="RowIndex"><type><DINT /></type><initialValue><simpleValue value="DINT#0" /></initialValue></variable><variable name="TxAddr"><type><BYTE /></type><initialValue><simpleValue value="BYTE#16#00" /></initialValue></variable><variable name="TxMask"><type><BYTE /></type><initialValue><simpleValue value="BYTE#16#00" /></initialValue></variable><variable name="SpiWord"><type><WORD /></type><initialValue><simpleValue value="WORD#16#0000" /></initialValue></variable><variable name="InvalidDigit"><type><BOOL /></type><initialValue><simpleValue value="FALSE" /></initialValue></variable><variable name="FrameCount"><type><DINT /></type><initialValue><simpleValue value="DINT#0" /></initialValue></variable><variable name="WasEnabled"><type><BOOL /></type><initialValue><simpleValue value="FALSE" /></initialValue></variable><variable name="PendingDigit"><type><DINT /></type><initialValue><simpleValue value="DINT#9" /></initialValue></variable><variable name="NextRow"><type><DINT /></type><initialValue><simpleValue value="DINT#0" /></initialValue></variable><variable name="LastRowTime"><type><TIME /></type><initialValue><simpleValue value="T#0ms" /></initialValue></variable></localVars></interface><body><FBD><inVariable localId="1" width="130" height="24" executionOrderId="1"><position x="30" y="40" /><connectionPointOut><relPosition x="130" y="12" /></connectionPointOut><expression>Enable</expression></inVariable><inVariable localId="2" width="130" height="24" executionOrderId="2"><position x="30" y="140" /><connectionPointOut><relPosition x="130" y="12" /></connectionPointOut><expression>RequestedDigit</expression></inVariable><inVariable localId="3" width="130" height="24" executionOrderId="3"><position x="30" y="240" /><connectionPointOut><relPosition x="130" y="12" /></connectionPointOut><expression>RotateMode</expression></inVariable><inVariable localId="4" width="130" height="24" executionOrderId="4"><position x="30" y="340" /><connectionPointOut><relPosition x="130" y="12" /></connectionPointOut><expression>Now</expression></inVariable><inVariable localId="5" width="130" height="24" executionOrderId="5"><position x="30" y="440" /><connectionPointOut><relPosition x="130" y="12" /></connectionPointOut><expression>WasEnabled</expression></inVariable><inVariable localId="6" width="130" height="24" executionOrderId="6"><position x="30" y="540" /><connectionPointOut><relPosition x="130" y="12" /></connectionPointOut><expression>PendingDigit</expression></inVariable><inVariable localId="7" width="130" height="24" executionOrderId="7"><position x="30" y="640" /><connectionPointOut><relPosition x="130" y="12" /></connectionPointOut><expression>ActiveDigit</expression></inVariable><inVariable localId="8" width="130" height="24" executionOrderId="8"><position x="30" y="740" /><connectionPointOut><relPosition x="130" y="12" /></connectionPointOut><expression>NextRow</expression></inVariable><inVariable localId="9" width="130" height="24" executionOrderId="9"><position x="30" y="840" /><connectionPointOut><relPosition x="130" y="12" /></connectionPointOut><expression>LastRowTime</expression></inVariable><inVariable localId="10" width="130" height="24" executionOrderId="10"><position x="30" y="940" /><connectionPointOut><relPosition x="130" y="12" /></connectionPointOut><expression>RowIndex</expression></inVariable><inVariable localId="11" width="130" height="24" executionOrderId="11"><position x="30" y="1040" /><connectionPointOut><relPosition x="130" y="12" /></connectionPointOut><expression>SpiWord</expression></inVariable><inVariable localId="12" width="130" height="24" executionOrderId="12"><position x="30" y="1140" /><connectionPointOut><relPosition x="130" y="12" /></connectionPointOut><expression>FrameCount</expression></inVariable><block localId="13" width="140" height="50" executionOrderId="13" typeName="IsValidDigit"><position x="250" y="40" /><inputVariables><variable formalParameter="Candidate"><connectionPointIn><relPosition x="0" y="20" /><connection refLocalId="2" /></connectionPointIn></variable></inputVariables><inOutVariables /><outputVariables><variable formalParameter="OUT"><connectionPointOut><relPosition x="140" y="20" /></connectionPointOut></variable></outputVariables></block><block localId="14" width="140" height="50" executionOrderId="14" typeName="NOT"><position x="470" y="40" /><inputVariables><variable formalParameter="IN"><connectionPointIn><relPosition x="0" y="20" /><connection refLocalId="13" /></connectionPointIn></variable></inputVariables><inOutVariables /><outputVariables><variable formalParameter="OUT"><connectionPointOut><relPosition x="140" y="20" /></connectionPointOut></variable></outputVariables></block><block localId="15" width="140" height="50" executionOrderId="15" typeName="NextPendingDigit"><position x="250" y="140" /><inputVariables><variable formalParameter="Candidate"><connectionPointIn><relPosition x="0" y="20" /><connection refLocalId="2" /></connectionPointIn></variable><variable formalParameter="PrevPending"><connectionPointIn><relPosition x="0" y="42" /><connection refLocalId="6" /></connectionPointIn></variable></inputVariables><inOutVariables /><outputVariables><variable formalParameter="OUT"><connectionPointOut><relPosition x="140" y="20" /></connectionPointOut></variable></outputVariables></block><block localId="16" width="140" height="100" executionOrderId="16" typeName="ShouldEmitRow"><position x="250" y="240" /><inputVariables><variable formalParameter="En"><connectionPointIn><relPosition x="0" y="20" /><connection refLocalId="1" /></connectionPointIn></variable><variable formalParameter="WasEn"><connectionPointIn><relPosition x="0" y="42" /><connection refLocalId="5" /></connectionPointIn></variable><variable formalParameter="NowTime"><connectionPointIn><relPosition x="0" y="64" /><connection refLocalId="4" /></connectionPointIn></variable><variable formalParameter="PrevRowTime"><connectionPointIn><relPosition x="0" y="86" /><connection refLocalId="9" /></connectionPointIn></variable></inputVariables><inOutVariables /><outputVariables><variable formalParameter="OUT"><connectionPointOut><relPosition x="140" y="20" /></connectionPointOut></variable></outputVariables></block><block localId="17" width="140" height="50" executionOrderId="17" typeName="CalcRowToEmit"><position x="250" y="340" /><inputVariables><variable formalParameter="WasEn"><connectionPointIn><relPosition x="0" y="20" /><connection refLocalId="5" /></connectionPointIn></variable><variable formalParameter="PrevNextRow"><connectionPointIn><relPosition x="0" y="42" /><connection refLocalId="8" /></connectionPointIn></variable></inputVariables><inOutVariables /><outputVariables><variable formalParameter="OUT"><connectionPointOut><relPosition x="140" y="20" /></connectionPointOut></variable></outputVariables></block><block localId="18" width="140" height="125" executionOrderId="18" typeName="NextActiveDigit"><position x="470" y="140" /><inputVariables><variable formalParameter="En"><connectionPointIn><relPosition x="0" y="20" /><connection refLocalId="1" /></connectionPointIn></variable><variable formalParameter="Emit"><connectionPointIn><relPosition x="0" y="42" /><connection refLocalId="16" /></connectionPointIn></variable><variable formalParameter="RowToEmit"><connectionPointIn><relPosition x="0" y="64" /><connection refLocalId="17" /></connectionPointIn></variable><variable formalParameter="Pending"><connectionPointIn><relPosition x="0" y="86" /><connection refLocalId="15" /></connectionPointIn></variable><variable formalParameter="PrevActive"><connectionPointIn><relPosition x="0" y="108" /><connection refLocalId="7" /></connectionPointIn></variable></inputVariables><inOutVariables /><outputVariables><variable formalParameter="OUT"><connectionPointOut><relPosition x="140" y="20" /></connectionPointOut></variable></outputVariables></block><block localId="19" width="140" height="150" executionOrderId="19" typeName="NextSpiWord"><position x="690" y="40" /><inputVariables><variable formalParameter="En"><connectionPointIn><relPosition x="0" y="20" /><connection refLocalId="1" /></connectionPointIn></variable><variable formalParameter="Emit"><connectionPointIn><relPosition x="0" y="42" /><connection refLocalId="16" /></connectionPointIn></variable><variable formalParameter="PrevWord"><connectionPointIn><relPosition x="0" y="64" /><connection refLocalId="11" /></connectionPointIn></variable><variable formalParameter="ActiveDig"><connectionPointIn><relPosition x="0" y="86" /><connection refLocalId="18" /></connectionPointIn></variable><variable formalParameter="RowToEmit"><connectionPointIn><relPosition x="0" y="108" /><connection refLocalId="17" /></connectionPointIn></variable><variable formalParameter="Mode"><connectionPointIn><relPosition x="0" y="130" /><connection refLocalId="3" /></connectionPointIn></variable></inputVariables><inOutVariables /><outputVariables><variable formalParameter="OUT"><connectionPointOut><relPosition x="140" y="20" /></connectionPointOut></variable></outputVariables></block><block localId="20" width="140" height="50" executionOrderId="20" typeName="ExtractTxAddr"><position x="910" y="40" /><inputVariables><variable formalParameter="WordVal"><connectionPointIn><relPosition x="0" y="20" /><connection refLocalId="19" /></connectionPointIn></variable></inputVariables><inOutVariables /><outputVariables><variable formalParameter="OUT"><connectionPointOut><relPosition x="140" y="20" /></connectionPointOut></variable></outputVariables></block><block localId="21" width="140" height="50" executionOrderId="21" typeName="ExtractTxMask"><position x="910" y="140" /><inputVariables><variable formalParameter="WordVal"><connectionPointIn><relPosition x="0" y="20" /><connection refLocalId="19" /></connectionPointIn></variable></inputVariables><inOutVariables /><outputVariables><variable formalParameter="OUT"><connectionPointOut><relPosition x="140" y="20" /></connectionPointOut></variable></outputVariables></block><block localId="22" width="140" height="100" executionOrderId="22" typeName="NextRowIndex"><position x="470" y="240" /><inputVariables><variable formalParameter="En"><connectionPointIn><relPosition x="0" y="20" /><connection refLocalId="1" /></connectionPointIn></variable><variable formalParameter="Emit"><connectionPointIn><relPosition x="0" y="42" /><connection refLocalId="16" /></connectionPointIn></variable><variable formalParameter="RowToEmit"><connectionPointIn><relPosition x="0" y="64" /><connection refLocalId="17" /></connectionPointIn></variable><variable formalParameter="PrevRow"><connectionPointIn><relPosition x="0" y="86" /><connection refLocalId="10" /></connectionPointIn></variable></inputVariables><inOutVariables /><outputVariables><variable formalParameter="OUT"><connectionPointOut><relPosition x="140" y="20" /></connectionPointOut></variable></outputVariables></block><block localId="23" width="140" height="100" executionOrderId="23" typeName="NextLastRowTime"><position x="470" y="340" /><inputVariables><variable formalParameter="En"><connectionPointIn><relPosition x="0" y="20" /><connection refLocalId="1" /></connectionPointIn></variable><variable formalParameter="Emit"><connectionPointIn><relPosition x="0" y="42" /><connection refLocalId="16" /></connectionPointIn></variable><variable formalParameter="NowTime"><connectionPointIn><relPosition x="0" y="64" /><connection refLocalId="4" /></connectionPointIn></variable><variable formalParameter="PrevTime"><connectionPointIn><relPosition x="0" y="86" /><connection refLocalId="9" /></connectionPointIn></variable></inputVariables><inOutVariables /><outputVariables><variable formalParameter="OUT"><connectionPointOut><relPosition x="140" y="20" /></connectionPointOut></variable></outputVariables></block><block localId="24" width="140" height="100" executionOrderId="24" typeName="NextFrameCount"><position x="470" y="440" /><inputVariables><variable formalParameter="En"><connectionPointIn><relPosition x="0" y="20" /><connection refLocalId="1" /></connectionPointIn></variable><variable formalParameter="Emit"><connectionPointIn><relPosition x="0" y="42" /><connection refLocalId="16" /></connectionPointIn></variable><variable formalParameter="RowToEmit"><connectionPointIn><relPosition x="0" y="64" /><connection refLocalId="17" /></connectionPointIn></variable><variable formalParameter="PrevFrames"><connectionPointIn><relPosition x="0" y="86" /><connection refLocalId="12" /></connectionPointIn></variable></inputVariables><inOutVariables /><outputVariables><variable formalParameter="OUT"><connectionPointOut><relPosition x="140" y="20" /></connectionPointOut></variable></outputVariables></block><block localId="25" width="140" height="100" executionOrderId="25" typeName="NextRowCursor"><position x="470" y="540" /><inputVariables><variable formalParameter="En"><connectionPointIn><relPosition x="0" y="20" /><connection refLocalId="1" /></connectionPointIn></variable><variable formalParameter="Emit"><connectionPointIn><relPosition x="0" y="42" /><connection refLocalId="16" /></connectionPointIn></variable><variable formalParameter="RowToEmit"><connectionPointIn><relPosition x="0" y="64" /><connection refLocalId="17" /></connectionPointIn></variable><variable formalParameter="PrevNext"><connectionPointIn><relPosition x="0" y="86" /><connection refLocalId="8" /></connectionPointIn></variable></inputVariables><inOutVariables /><outputVariables><variable formalParameter="OUT"><connectionPointOut><relPosition x="140" y="20" /></connectionPointOut></variable></outputVariables></block><outVariable localId="26" width="130" height="24" executionOrderId="26"><position x="1130" y="40" /><connectionPointIn><relPosition x="0" y="12" /><connection refLocalId="14" /></connectionPointIn><expression>InvalidDigit</expression></outVariable><outVariable localId="27" width="130" height="24" executionOrderId="27"><position x="1130" y="140" /><connectionPointIn><relPosition x="0" y="12" /><connection refLocalId="15" /></connectionPointIn><expression>PendingDigit</expression></outVariable><outVariable localId="28" width="130" height="24" executionOrderId="28"><position x="1130" y="240" /><connectionPointIn><relPosition x="0" y="12" /><connection refLocalId="16" /></connectionPointIn><expression>SpiValid</expression></outVariable><outVariable localId="29" width="130" height="24" executionOrderId="29"><position x="1130" y="340" /><connectionPointIn><relPosition x="0" y="12" /><connection refLocalId="1" /></connectionPointIn><expression>WasEnabled</expression></outVariable><outVariable localId="30" width="130" height="24" executionOrderId="30"><position x="1130" y="440" /><connectionPointIn><relPosition x="0" y="12" /><connection refLocalId="18" /></connectionPointIn><expression>ActiveDigit</expression></outVariable><outVariable localId="31" width="130" height="24" executionOrderId="31"><position x="1130" y="540" /><connectionPointIn><relPosition x="0" y="12" /><connection refLocalId="19" /></connectionPointIn><expression>SpiWord</expression></outVariable><outVariable localId="32" width="130" height="24" executionOrderId="32"><position x="1130" y="640" /><connectionPointIn><relPosition x="0" y="12" /><connection refLocalId="20" /></connectionPointIn><expression>TxAddr</expression></outVariable><outVariable localId="33" width="130" height="24" executionOrderId="33"><position x="1130" y="740" /><connectionPointIn><relPosition x="0" y="12" /><connection refLocalId="21" /></connectionPointIn><expression>TxMask</expression></outVariable><outVariable localId="34" width="130" height="24" executionOrderId="34"><position x="1130" y="840" /><connectionPointIn><relPosition x="0" y="12" /><connection refLocalId="22" /></connectionPointIn><expression>RowIndex</expression></outVariable><outVariable localId="35" width="130" height="24" executionOrderId="35"><position x="1130" y="940" /><connectionPointIn><relPosition x="0" y="12" /><connection refLocalId="23" /></connectionPointIn><expression>LastRowTime</expression></outVariable><outVariable localId="36" width="130" height="24" executionOrderId="36"><position x="1130" y="1040" /><connectionPointIn><relPosition x="0" y="12" /><connection refLocalId="24" /></connectionPointIn><expression>FrameCount</expression></outVariable><outVariable localId="37" width="130" height="24" executionOrderId="37"><position x="1130" y="1140" /><connectionPointIn><relPosition x="0" y="12" /><connection refLocalId="25" /></connectionPointIn><expression>NextRow</expression></outVariable></FBD></body></pou><pou name="PackRow" pouType="function"><interface><returnType><BYTE /></returnType><inputVars><variable name="HiNib"><type><BYTE /></type></variable><variable name="LoNib"><type><BYTE /></type></variable></inputVars></interface><body><ST><xhtml:p>PackRow := BIT_OR(BIT_AND(SHL(HiNib, UINT#4), BYTE#16#F0), BIT_AND(LoNib, BYTE#16#0F));</xhtml:p></ST></body></pou><pou name="RotLeft8" pouType="function"><interface><returnType><BYTE /></returnType><inputVars><variable name="Val"><type><BYTE /></type></variable></inputVars></interface><body><ST><xhtml:p>RotLeft8 := BIT_OR(BIT_AND(SHL(Val, UINT#1), BYTE#16#FE), BIT_AND(SHR(Val, UINT#7), BYTE#16#01));</xhtml:p></ST></body></pou><pou name="RotRight8" pouType="function"><interface><returnType><BYTE /></returnType><inputVars><variable name="Val"><type><BYTE /></type></variable></inputVars></interface><body><ST><xhtml:p>RotRight8 := BIT_OR(BIT_AND(SHR(Val, UINT#1), BYTE#16#7F), BIT_AND(SHL(Val, UINT#7), BYTE#16#80));</xhtml:p></ST></body></pou><pou name="ApplyRotate" pouType="function"><interface><returnType><BYTE /></returnType><inputVars><variable name="Val"><type><BYTE /></type></variable><variable name="Mode"><type><DINT /></type></variable></inputVars><localVars><variable name="Result"><type><BYTE /></type><initialValue><simpleValue value="BYTE#16#00" /></initialValue></variable></localVars></interface><body><ST><xhtml:p>CASE Mode OF
+        1: Result := RotLeft8(Val);
+        2: Result := RotRight8(Val);
+    ELSE
+        Result := Val;
+    END_CASE;
+    ApplyRotate := Result;</xhtml:p></ST></body></pou><pou name="PackSpiWord" pouType="function"><interface><returnType><WORD /></returnType><inputVars><variable name="Addr"><type><BYTE /></type></variable><variable name="Mask"><type><BYTE /></type></variable></inputVars></interface><body><ST><xhtml:p>PackSpiWord := UINT_TO_WORD(WORD_TO_UINT(SHL(BYTE_TO_WORD(Addr), UINT#8)) + BYTE_TO_UINT(Mask));</xhtml:p></ST></body></pou><pou name="ExtractTxAddr" pouType="function"><interface><returnType><BYTE /></returnType><inputVars><variable name="WordVal"><type><WORD /></type></variable></inputVars></interface><body><ST><xhtml:p>ExtractTxAddr := WORD_TO_BYTE(SHR(WordVal, UINT#8));</xhtml:p></ST></body></pou><pou name="ExtractTxMask" pouType="function"><interface><returnType><BYTE /></returnType><inputVars><variable name="WordVal"><type><WORD /></type></variable></inputVars></interface><body><ST><xhtml:p>ExtractTxMask := WORD_TO_BYTE(WordVal);</xhtml:p></ST></body></pou><pou name="IsValidDigit" pouType="function"><interface><returnType><BOOL /></returnType><inputVars><variable name="Candidate"><type><DINT /></type></variable></inputVars></interface><body><ST><xhtml:p>IsValidDigit := (Candidate &gt;= DINT#0) AND (Candidate &lt;= DINT#9);</xhtml:p></ST></body></pou><pou name="NextPendingDigit" pouType="function"><interface><returnType><DINT /></returnType><inputVars><variable name="Candidate"><type><DINT /></type></variable><variable name="PrevPending"><type><DINT /></type></variable></inputVars><localVars><variable name="Result"><type><DINT /></type><initialValue><simpleValue value="DINT#0" /></initialValue></variable></localVars></interface><body><ST><xhtml:p>IF IsValidDigit(Candidate) THEN
+        Result := Candidate;
+    ELSE
+        Result := PrevPending;
+    END_IF;
+    NextPendingDigit := Result;</xhtml:p></ST></body></pou><pou name="SelectDint" pouType="function"><interface><returnType><DINT /></returnType><inputVars><variable name="Gate"><type><BOOL /></type></variable><variable name="WhenFalse"><type><DINT /></type></variable><variable name="WhenTrue"><type><DINT /></type></variable></inputVars><localVars><variable name="Result"><type><DINT /></type><initialValue><simpleValue value="DINT#0" /></initialValue></variable></localVars></interface><body><ST><xhtml:p>IF Gate THEN
+        Result := WhenTrue;
+    ELSE
+        Result := WhenFalse;
+    END_IF;
+    SelectDint := Result;</xhtml:p></ST></body></pou><pou name="AdvanceNextRow" pouType="function"><interface><returnType><DINT /></returnType><inputVars><variable name="RowIdx"><type><DINT /></type></variable></inputVars><localVars><variable name="Result"><type><DINT /></type><initialValue><simpleValue value="DINT#0" /></initialValue></variable></localVars></interface><body><ST><xhtml:p>IF RowIdx &lt; DINT#7 THEN
+        Result := RowIdx + DINT#1;
+    END_IF;
+    AdvanceNextRow := Result;</xhtml:p></ST></body></pou><pou name="CalcFrameCount" pouType="function"><interface><returnType><DINT /></returnType><inputVars><variable name="RowIdx"><type><DINT /></type></variable><variable name="PrevFrames"><type><DINT /></type></variable></inputVars><localVars><variable name="Result"><type><DINT /></type><initialValue><simpleValue value="DINT#0" /></initialValue></variable></localVars></interface><body><ST><xhtml:p>IF RowIdx = DINT#7 THEN
+        Result := PrevFrames + DINT#1;
+    ELSE
+        Result := PrevFrames;
+    END_IF;
+    CalcFrameCount := Result;</xhtml:p></ST></body></pou><pou name="GlyphRow" pouType="function"><interface><returnType><BYTE /></returnType><inputVars><variable name="DigitIdx"><type><DINT /></type></variable><variable name="RowPos"><type><DINT /></type></variable></inputVars><localVars><variable name="Result"><type><BYTE /></type><initialValue><simpleValue value="BYTE#16#00" /></initialValue></variable></localVars></interface><body><ST><xhtml:p>CASE DigitIdx OF
+        0:
+            CASE RowPos OF
+                0: Result := PackRow(BYTE#16#03, BYTE#16#0C);
+                1: Result := BYTE#16#66;
+                2: Result := BYTE#16#6E;
+                3: Result := BYTE#16#76;
+                4: Result := BYTE#16#66;
+                5: Result := BYTE#16#66;
+                6: Result := PackRow(BYTE#16#03, BYTE#16#0C);
+            ELSE
+                Result := BYTE#16#00;
+            END_CASE;
+        1:
+            CASE RowPos OF
+                0: Result := BYTE#16#18;
+                1: Result := BYTE#16#38;
+                2: Result := BYTE#16#18;
+                3: Result := BYTE#16#18;
+                4: Result := BYTE#16#18;
+                5: Result := BYTE#16#18;
+                6: Result := BYTE#16#7E;
+            ELSE
+                Result := BYTE#16#00;
+            END_CASE;
+        2:
+            CASE RowPos OF
+                0: Result := BYTE#16#3C;
+                1: Result := BYTE#16#66;
+                2: Result := BYTE#16#06;
+                3: Result := BYTE#16#1C;
+                4: Result := BYTE#16#30;
+                5: Result := BYTE#16#60;
+                6: Result := BYTE#16#7E;
+            ELSE
+                Result := BYTE#16#00;
+            END_CASE;
+        3:
+            CASE RowPos OF
+                0: Result := BYTE#16#3C;
+                1: Result := BYTE#16#66;
+                2: Result := BYTE#16#06;
+                3: Result := BYTE#16#1C;
+                4: Result := BYTE#16#06;
+                5: Result := BYTE#16#66;
+                6: Result := BYTE#16#3C;
+            ELSE
+                Result := BYTE#16#00;
+            END_CASE;
+        4:
+            CASE RowPos OF
+                0: Result := BYTE#16#0C;
+                1: Result := BYTE#16#1C;
+                2: Result := BYTE#16#3C;
+                3: Result := BYTE#16#6C;
+                4: Result := BYTE#16#7E;
+                5: Result := BYTE#16#0C;
+                6: Result := BYTE#16#0C;
+            ELSE
+                Result := BYTE#16#00;
+            END_CASE;
+        5:
+            CASE RowPos OF
+                0: Result := BYTE#16#7E;
+                1: Result := BYTE#16#60;
+                2: Result := BYTE#16#7C;
+                3: Result := BYTE#16#06;
+                4: Result := BYTE#16#06;
+                5: Result := BYTE#16#66;
+                6: Result := BYTE#16#3C;
+            ELSE
+                Result := BYTE#16#00;
+            END_CASE;
+        6:
+            CASE RowPos OF
+                0: Result := BYTE#16#3C;
+                1: Result := BYTE#16#60;
+                2: Result := BYTE#16#7C;
+                3: Result := BYTE#16#66;
+                4: Result := BYTE#16#66;
+                5: Result := BYTE#16#66;
+                6: Result := BYTE#16#3C;
+            ELSE
+                Result := BYTE#16#00;
+            END_CASE;
+        7:
+            CASE RowPos OF
+                0: Result := BYTE#16#7E;
+                1: Result := BYTE#16#06;
+                2: Result := BYTE#16#0C;
+                3: Result := BYTE#16#18;
+                4: Result := BYTE#16#30;
+                5: Result := BYTE#16#30;
+                6: Result := BYTE#16#30;
+            ELSE
+                Result := BYTE#16#00;
+            END_CASE;
+        8:
+            CASE RowPos OF
+                0: Result := BYTE#16#3C;
+                1: Result := BYTE#16#66;
+                2: Result := BYTE#16#66;
+                3: Result := BYTE#16#3C;
+                4: Result := BYTE#16#66;
+                5: Result := BYTE#16#66;
+                6: Result := BYTE#16#3C;
+            ELSE
+                Result := BYTE#16#00;
+            END_CASE;
+        9:
+            CASE RowPos OF
+                0: Result := PackRow(BYTE#16#03, BYTE#16#0C);
+                1: Result := BYTE#16#66;
+                2: Result := BYTE#16#66;
+                3: Result := BYTE#16#3E;
+                4: Result := BYTE#16#06;
+                5: Result := BYTE#16#0C;
+                6: Result := BYTE#16#38;
+            ELSE
+                Result := BYTE#16#00;
+            END_CASE;
+    ELSE
+        Result := BYTE#16#00;
+    END_CASE;
+    GlyphRow := Result;</xhtml:p></ST></body></pou><pou name="ShouldEmitRow" pouType="function"><interface><returnType><BOOL /></returnType><inputVars><variable name="En"><type><BOOL /></type></variable><variable name="WasEn"><type><BOOL /></type></variable><variable name="NowTime"><type><TIME /></type></variable><variable name="PrevRowTime"><type><TIME /></type></variable></inputVars><localVars constant="true"><variable name="RowPeriod"><type><TIME /></type><initialValue><simpleValue value="T#2ms" /></initialValue></variable></localVars></interface><body><ST><xhtml:p>ShouldEmitRow := En AND ((NOT WasEn) OR ((NowTime - PrevRowTime) &gt;= RowPeriod));</xhtml:p></ST></body></pou><pou name="CalcRowToEmit" pouType="function"><interface><returnType><DINT /></returnType><inputVars><variable name="WasEn"><type><BOOL /></type></variable><variable name="PrevNextRow"><type><DINT /></type></variable></inputVars><localVars><variable name="Result"><type><DINT /></type><initialValue><simpleValue value="DINT#0" /></initialValue></variable></localVars></interface><body><ST><xhtml:p>IF WasEn THEN
+        Result := PrevNextRow;
+    END_IF;
+    CalcRowToEmit := Result;</xhtml:p></ST></body></pou><pou name="NextActiveDigit" pouType="function"><interface><returnType><DINT /></returnType><inputVars><variable name="En"><type><BOOL /></type></variable><variable name="Emit"><type><BOOL /></type></variable><variable name="RowToEmit"><type><DINT /></type></variable><variable name="Pending"><type><DINT /></type></variable><variable name="PrevActive"><type><DINT /></type></variable></inputVars><localVars><variable name="Result"><type><DINT /></type><initialValue><simpleValue value="DINT#0" /></initialValue></variable></localVars></interface><body><ST><xhtml:p>IF (NOT En) OR (Emit AND (RowToEmit = DINT#0)) THEN
+        Result := Pending;
+    ELSE
+        Result := PrevActive;
+    END_IF;
+    NextActiveDigit := Result;</xhtml:p></ST></body></pou><pou name="NextRowIndex" pouType="function"><interface><returnType><DINT /></returnType><inputVars><variable name="En"><type><BOOL /></type></variable><variable name="Emit"><type><BOOL /></type></variable><variable name="RowToEmit"><type><DINT /></type></variable><variable name="PrevRow"><type><DINT /></type></variable></inputVars><localVars><variable name="Result"><type><DINT /></type><initialValue><simpleValue value="DINT#0" /></initialValue></variable></localVars></interface><body><ST><xhtml:p>IF En THEN
+        IF Emit THEN
+            Result := RowToEmit;
+        ELSE
+            Result := PrevRow;
+        END_IF;
+    END_IF;
+    NextRowIndex := Result;</xhtml:p></ST></body></pou><pou name="NextSpiWord" pouType="function"><interface><returnType><WORD /></returnType><inputVars><variable name="En"><type><BOOL /></type></variable><variable name="Emit"><type><BOOL /></type></variable><variable name="PrevWord"><type><WORD /></type></variable><variable name="ActiveDig"><type><DINT /></type></variable><variable name="RowToEmit"><type><DINT /></type></variable><variable name="Mode"><type><DINT /></type></variable></inputVars><localVars><variable name="Addr"><type><BYTE /></type></variable><variable name="Mask"><type><BYTE /></type></variable><variable name="Result"><type><WORD /></type><initialValue><simpleValue value="WORD#16#0000" /></initialValue></variable></localVars></interface><body><ST><xhtml:p>IF En THEN
+        IF Emit THEN
+            Addr := UINT_TO_BYTE(DINT_TO_UINT(RowToEmit + DINT#1));
+            Mask := ApplyRotate(GlyphRow(ActiveDig, RowToEmit), Mode);
+            Result := PackSpiWord(Addr, Mask);
+        ELSE
+            Result := PrevWord;
+        END_IF;
+    END_IF;
+    NextSpiWord := Result;</xhtml:p></ST></body></pou><pou name="NextLastRowTime" pouType="function"><interface><returnType><TIME /></returnType><inputVars><variable name="En"><type><BOOL /></type></variable><variable name="Emit"><type><BOOL /></type></variable><variable name="NowTime"><type><TIME /></type></variable><variable name="PrevTime"><type><TIME /></type></variable></inputVars><localVars><variable name="Result"><type><TIME /></type><initialValue><simpleValue value="T#0ms" /></initialValue></variable></localVars></interface><body><ST><xhtml:p>IF (NOT En) OR Emit THEN
+        Result := NowTime;
+    ELSE
+        Result := PrevTime;
+    END_IF;
+    NextLastRowTime := Result;</xhtml:p></ST></body></pou><pou name="NextFrameCount" pouType="function"><interface><returnType><DINT /></returnType><inputVars><variable name="En"><type><BOOL /></type></variable><variable name="Emit"><type><BOOL /></type></variable><variable name="RowToEmit"><type><DINT /></type></variable><variable name="PrevFrames"><type><DINT /></type></variable></inputVars><localVars><variable name="Result"><type><DINT /></type><initialValue><simpleValue value="DINT#0" /></initialValue></variable></localVars></interface><body><ST><xhtml:p>IF En THEN
+        IF Emit THEN
+            Result := CalcFrameCount(RowToEmit, PrevFrames);
+        ELSE
+            Result := PrevFrames;
+        END_IF;
+    END_IF;
+    NextFrameCount := Result;</xhtml:p></ST></body></pou><pou name="NextRowCursor" pouType="function"><interface><returnType><DINT /></returnType><inputVars><variable name="En"><type><BOOL /></type></variable><variable name="Emit"><type><BOOL /></type></variable><variable name="RowToEmit"><type><DINT /></type></variable><variable name="PrevNext"><type><DINT /></type></variable></inputVars><localVars><variable name="Result"><type><DINT /></type><initialValue><simpleValue value="DINT#0" /></initialValue></variable></localVars></interface><body><ST><xhtml:p>IF En THEN
+        IF Emit THEN
+            Result := AdvanceNextRow(RowToEmit);
+        ELSE
+            Result := PrevNext;
+        END_IF;
+    END_IF;
+    NextRowCursor := Result;</xhtml:p></ST></body></pou></pous></types><instances><configurations /></instances></project>

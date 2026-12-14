@@ -1,0 +1,428 @@
+// Multi-sequence pneumatic SFC with parallel AND divergence/convergence.
+VAR_GLOBAL
+    SensorA0 : BOOL := TRUE;
+    SensorA1 : BOOL := FALSE;
+    SensorB0 : BOOL := TRUE;
+    SensorB1 : BOOL := FALSE;
+    StartPb : BOOL := FALSE;
+    StopPb : BOOL := TRUE;
+    EmergencyOk : BOOL := TRUE;
+    ResetPb : BOOL := FALSE;
+    RecipeSelect : DINT := 0;
+    Now : TIME := T#0ms;
+    MoveTimeout : TIME := T#3000ms;
+
+    Phase : DINT := 0;
+    Fault : DINT := 0;
+    StepStart : TIME := T#0ms;
+    PrevStart : BOOL := FALSE;
+    PrevReset : BOOL := FALSE;
+
+    ValveAExt : BOOL := FALSE;
+    ValveARet : BOOL := FALSE;
+    ValveBExt : BOOL := FALSE;
+    ValveBRet : BOOL := FALSE;
+    RunLight : BOOL := FALSE;
+    FaultLight : BOOL := FALSE;
+    TimeoutLight : BOOL := FALSE;
+END_VAR
+
+VAR_GLOBAL RETAIN
+    ActiveRecipe : DINT := 0;
+    RetainedCycles : DINT := 0;
+    LastFault : DINT := 0;
+END_VAR
+
+FUNCTION LatchFault : DINT
+    VAR_INPUT
+        Emergency : BOOL;
+        A0 : BOOL;
+        A1 : BOOL;
+        B0 : BOOL;
+        B1 : BOOL;
+        CurrentPhase : DINT;
+        CurrentFault : DINT;
+    END_VAR
+    IF NOT Emergency THEN
+        RETURN 1;
+    ELSIF (A0 AND A1) OR (B0 AND B1) THEN
+        RETURN 2;
+    ELSIF CurrentPhase = 5 THEN
+        RETURN CurrentFault;
+    ELSIF CurrentPhase = 0 THEN
+        RETURN 4;
+    ELSE
+        RETURN 3;
+    END_IF;
+END_FUNCTION
+
+FUNCTION NextCycles : DINT
+    VAR_INPUT
+        Emergency : BOOL;
+        A0 : BOOL;
+        A1 : BOOL;
+        B0 : BOOL;
+        B1 : BOOL;
+        Stop : BOOL;
+        TargetsMet : BOOL;
+        Cycles : DINT;
+    END_VAR
+    IF Emergency AND (NOT ((A0 AND A1) OR (B0 AND B1))) AND Stop AND TargetsMet THEN
+        RETURN Cycles + 1;
+    ELSE
+        RETURN Cycles;
+    END_IF;
+END_FUNCTION
+
+SFC_CHART OB_MAIN (STABILITY := FALSE)
+    INITIAL_STEP Idle:
+        P1: {
+            Phase := 0;
+            Fault := 0;
+        }
+        N: {
+            ValveAExt := FALSE;
+            ValveARet := FALSE;
+            ValveBExt := FALSE;
+            ValveBRet := FALSE;
+            RunLight := FALSE;
+            FaultLight := FALSE;
+            TimeoutLight := FALSE;
+            PrevStart := StartPb;
+            PrevReset := ResetPb;
+        }
+    END_STEP
+
+    STEP FaultState:
+        N: {
+            Fault := LatchFault(EmergencyOk, SensorA0, SensorA1, SensorB0, SensorB1, Phase, Fault);
+            LastFault := Fault;
+            Phase := 5;
+            ValveAExt := FALSE;
+            ValveARet := FALSE;
+            ValveBExt := FALSE;
+            ValveBRet := FALSE;
+            RunLight := FALSE;
+            FaultLight := TRUE;
+            TimeoutLight := Fault = 3;
+            PrevStart := StartPb;
+            PrevReset := ResetPb;
+        }
+    END_STEP
+
+    STEP CrossAExt:
+        P1: { ActiveRecipe := 0; Phase := 1; StepStart := Now; }
+        N: {
+            ValveAExt := TRUE; ValveARet := FALSE; ValveBExt := FALSE; ValveBRet := FALSE;
+            RunLight := TRUE; FaultLight := FALSE; TimeoutLight := FALSE;
+            PrevStart := StartPb; PrevReset := ResetPb;
+        }
+    END_STEP
+
+    STEP CrossBExt:
+        P1: { Phase := 2; StepStart := Now; }
+        N: {
+            ValveAExt := FALSE; ValveARet := FALSE; ValveBExt := TRUE; ValveBRet := FALSE;
+            RunLight := TRUE; FaultLight := FALSE; TimeoutLight := FALSE;
+            PrevStart := StartPb; PrevReset := ResetPb;
+        }
+    END_STEP
+
+    STEP CrossARet:
+        P1: { Phase := 3; StepStart := Now; }
+        N: {
+            ValveAExt := FALSE; ValveARet := TRUE; ValveBExt := FALSE; ValveBRet := FALSE;
+            RunLight := TRUE; FaultLight := FALSE; TimeoutLight := FALSE;
+            PrevStart := StartPb; PrevReset := ResetPb;
+        }
+    END_STEP
+
+    STEP CrossBRet:
+        P1: { Phase := 4; StepStart := Now; }
+        P0: { RetainedCycles := NextCycles(EmergencyOk, SensorA0, SensorA1, SensorB0, SensorB1, StopPb, (SensorB0 AND (NOT SensorB1)) AND ((Now - StepStart) <= MoveTimeout), RetainedCycles); }
+        N: {
+            ValveAExt := FALSE; ValveARet := FALSE; ValveBExt := FALSE; ValveBRet := TRUE;
+            RunLight := TRUE; FaultLight := FALSE; TimeoutLight := FALSE;
+            PrevStart := StartPb; PrevReset := ResetPb;
+        }
+    END_STEP
+
+    STEP SeqAExt:
+        P1: { ActiveRecipe := 1; Phase := 1; StepStart := Now; }
+        N: {
+            ValveAExt := TRUE; ValveARet := FALSE; ValveBExt := FALSE; ValveBRet := FALSE;
+            RunLight := TRUE; FaultLight := FALSE; TimeoutLight := FALSE;
+            PrevStart := StartPb; PrevReset := ResetPb;
+        }
+    END_STEP
+
+    STEP SeqARet:
+        P1: { Phase := 2; StepStart := Now; }
+        N: {
+            ValveAExt := FALSE; ValveARet := TRUE; ValveBExt := FALSE; ValveBRet := FALSE;
+            RunLight := TRUE; FaultLight := FALSE; TimeoutLight := FALSE;
+            PrevStart := StartPb; PrevReset := ResetPb;
+        }
+    END_STEP
+
+    STEP SeqBExt:
+        P1: { Phase := 3; StepStart := Now; }
+        N: {
+            ValveAExt := FALSE; ValveARet := FALSE; ValveBExt := TRUE; ValveBRet := FALSE;
+            RunLight := TRUE; FaultLight := FALSE; TimeoutLight := FALSE;
+            PrevStart := StartPb; PrevReset := ResetPb;
+        }
+    END_STEP
+
+    STEP SeqBRet:
+        P1: { Phase := 4; StepStart := Now; }
+        P0: { RetainedCycles := NextCycles(EmergencyOk, SensorA0, SensorA1, SensorB0, SensorB1, StopPb, (SensorB0 AND (NOT SensorB1)) AND ((Now - StepStart) <= MoveTimeout), RetainedCycles); }
+        N: {
+            ValveAExt := FALSE; ValveARet := FALSE; ValveBExt := FALSE; ValveBRet := TRUE;
+            RunLight := TRUE; FaultLight := FALSE; TimeoutLight := FALSE;
+            PrevStart := StartPb; PrevReset := ResetPb;
+        }
+    END_STEP
+
+    STEP DualAExt:
+        P1: { ActiveRecipe := 2; Phase := 1; StepStart := Now; }
+        N: {
+            ValveAExt := TRUE; ValveARet := FALSE;
+            RunLight := TRUE; FaultLight := FALSE; TimeoutLight := FALSE;
+        }
+    END_STEP
+
+    STEP DualBExt:
+        N: {
+            ValveBExt := TRUE; ValveBRet := FALSE;
+            PrevStart := StartPb; PrevReset := ResetPb;
+        }
+    END_STEP
+
+    STEP DualARet:
+        P1: { Phase := 2; StepStart := Now; }
+        N: {
+            ValveAExt := FALSE; ValveARet := TRUE; ValveBExt := FALSE; ValveBRet := FALSE;
+            RunLight := TRUE; FaultLight := FALSE; TimeoutLight := FALSE;
+            PrevStart := StartPb; PrevReset := ResetPb;
+        }
+    END_STEP
+
+    STEP DualBRet:
+        P1: { Phase := 3; StepStart := Now; }
+        P0: { RetainedCycles := NextCycles(EmergencyOk, SensorA0, SensorA1, SensorB0, SensorB1, StopPb, (SensorB0 AND (NOT SensorB1)) AND ((Now - StepStart) <= MoveTimeout), RetainedCycles); }
+        N: {
+            ValveAExt := FALSE; ValveARet := FALSE; ValveBExt := FALSE; ValveBRet := TRUE;
+            RunLight := TRUE; FaultLight := FALSE; TimeoutLight := FALSE;
+            PrevStart := StartPb; PrevReset := ResetPb;
+        }
+    END_STEP
+
+    STEP PressAExt:
+        P1: { ActiveRecipe := 3; Phase := 1; StepStart := Now; }
+        N: {
+            ValveAExt := TRUE; ValveARet := FALSE; ValveBExt := FALSE; ValveBRet := FALSE;
+            RunLight := TRUE; FaultLight := FALSE; TimeoutLight := FALSE;
+            PrevStart := StartPb; PrevReset := ResetPb;
+        }
+    END_STEP
+
+    STEP PressBExt:
+        P1: { Phase := 2; StepStart := Now; }
+        N: {
+            ValveAExt := FALSE; ValveARet := FALSE; ValveBExt := TRUE; ValveBRet := FALSE;
+            RunLight := TRUE; FaultLight := FALSE; TimeoutLight := FALSE;
+            PrevStart := StartPb; PrevReset := ResetPb;
+        }
+    END_STEP
+
+    STEP PressBRet:
+        P1: { Phase := 3; StepStart := Now; }
+        N: {
+            ValveAExt := FALSE; ValveARet := FALSE; ValveBExt := FALSE; ValveBRet := TRUE;
+            RunLight := TRUE; FaultLight := FALSE; TimeoutLight := FALSE;
+            PrevStart := StartPb; PrevReset := ResetPb;
+        }
+    END_STEP
+
+    STEP PressARet:
+        P1: { Phase := 4; StepStart := Now; }
+        P0: { RetainedCycles := NextCycles(EmergencyOk, SensorA0, SensorA1, SensorB0, SensorB1, StopPb, (SensorA0 AND (NOT SensorA1)) AND ((Now - StepStart) <= MoveTimeout), RetainedCycles); }
+        N: {
+            ValveAExt := FALSE; ValveARet := TRUE; ValveBExt := FALSE; ValveBRet := FALSE;
+            RunLight := TRUE; FaultLight := FALSE; TimeoutLight := FALSE;
+            PrevStart := StartPb; PrevReset := ResetPb;
+        }
+    END_STEP
+
+    TRANSITION FaultFromIdle FROM Idle TO FaultState :=
+        (NOT EmergencyOk) OR ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1))
+        OR (StartPb AND (NOT PrevStart) AND StopPb AND SensorA0 AND (NOT SensorA1) AND SensorB0 AND (NOT SensorB1) AND ((RecipeSelect < 0) OR (RecipeSelect > 3)));
+    END_TRANSITION
+    TRANSITION ResetFault FROM FaultState TO Idle :=
+        EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1))) AND ResetPb AND (NOT PrevReset);
+    END_TRANSITION
+
+    TRANSITION StartCross FROM Idle TO CrossAExt :=
+        EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1))) AND StartPb AND (NOT PrevStart) AND StopPb AND SensorA0 AND (NOT SensorA1) AND SensorB0 AND (NOT SensorB1) AND (RecipeSelect = 0);
+    END_TRANSITION
+    TRANSITION StartSeq FROM Idle TO SeqAExt :=
+        EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1))) AND StartPb AND (NOT PrevStart) AND StopPb AND SensorA0 AND (NOT SensorA1) AND SensorB0 AND (NOT SensorB1) AND (RecipeSelect = 1);
+    END_TRANSITION
+    TRANSITION StartDual FROM Idle TO (DualAExt, DualBExt) :=
+        EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1))) AND StartPb AND (NOT PrevStart) AND StopPb AND SensorA0 AND (NOT SensorA1) AND SensorB0 AND (NOT SensorB1) AND (RecipeSelect = 2);
+    END_TRANSITION
+    TRANSITION StartPress FROM Idle TO PressAExt :=
+        EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1))) AND StartPb AND (NOT PrevStart) AND StopPb AND SensorA0 AND (NOT SensorA1) AND SensorB0 AND (NOT SensorB1) AND (RecipeSelect = 3);
+    END_TRANSITION
+
+    TRANSITION FaultCross1 FROM CrossAExt TO FaultState :=
+        (NOT EmergencyOk) OR ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)) OR ((Now - StepStart) > MoveTimeout) OR ((NOT (SensorA1 AND (NOT SensorA0))) AND ((Now - StepStart) >= MoveTimeout));
+    END_TRANSITION
+    TRANSITION StopCross1 FROM CrossAExt TO Idle :=
+        EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1))) AND (NOT StopPb);
+    END_TRANSITION
+    TRANSITION NextCross1 FROM CrossAExt TO CrossBExt :=
+        EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1))) AND StopPb AND SensorA1 AND (NOT SensorA0) AND ((Now - StepStart) <= MoveTimeout);
+    END_TRANSITION
+
+    TRANSITION FaultCross2 FROM CrossBExt TO FaultState :=
+        (NOT EmergencyOk) OR ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)) OR ((Now - StepStart) > MoveTimeout) OR ((NOT (SensorB1 AND (NOT SensorB0))) AND ((Now - StepStart) >= MoveTimeout));
+    END_TRANSITION
+    TRANSITION StopCross2 FROM CrossBExt TO Idle :=
+        EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1))) AND (NOT StopPb);
+    END_TRANSITION
+    TRANSITION NextCross2 FROM CrossBExt TO CrossARet :=
+        EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1))) AND StopPb AND SensorB1 AND (NOT SensorB0) AND ((Now - StepStart) <= MoveTimeout);
+    END_TRANSITION
+
+    TRANSITION FaultCross3 FROM CrossARet TO FaultState :=
+        (NOT EmergencyOk) OR ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)) OR ((Now - StepStart) > MoveTimeout) OR ((NOT (SensorA0 AND (NOT SensorA1))) AND ((Now - StepStart) >= MoveTimeout));
+    END_TRANSITION
+    TRANSITION StopCross3 FROM CrossARet TO Idle :=
+        EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1))) AND (NOT StopPb);
+    END_TRANSITION
+    TRANSITION NextCross3 FROM CrossARet TO CrossBRet :=
+        EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1))) AND StopPb AND SensorA0 AND (NOT SensorA1) AND ((Now - StepStart) <= MoveTimeout);
+    END_TRANSITION
+
+    TRANSITION FaultCross4 FROM CrossBRet TO FaultState :=
+        (NOT EmergencyOk) OR ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)) OR ((Now - StepStart) > MoveTimeout) OR ((NOT (SensorB0 AND (NOT SensorB1))) AND ((Now - StepStart) >= MoveTimeout));
+    END_TRANSITION
+    TRANSITION StopCross4 FROM CrossBRet TO Idle :=
+        EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1))) AND (NOT StopPb);
+    END_TRANSITION
+    TRANSITION FinishCross FROM CrossBRet TO Idle :=
+        EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1))) AND StopPb AND SensorB0 AND (NOT SensorB1) AND ((Now - StepStart) <= MoveTimeout);
+    END_TRANSITION
+
+    TRANSITION FaultSeq1 FROM SeqAExt TO FaultState :=
+        (NOT EmergencyOk) OR ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)) OR ((Now - StepStart) > MoveTimeout) OR ((NOT (SensorA1 AND (NOT SensorA0))) AND ((Now - StepStart) >= MoveTimeout));
+    END_TRANSITION
+    TRANSITION StopSeq1 FROM SeqAExt TO Idle :=
+        EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1))) AND (NOT StopPb);
+    END_TRANSITION
+    TRANSITION NextSeq1 FROM SeqAExt TO SeqARet :=
+        EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1))) AND StopPb AND SensorA1 AND (NOT SensorA0) AND ((Now - StepStart) <= MoveTimeout);
+    END_TRANSITION
+
+    TRANSITION FaultSeq2 FROM SeqARet TO FaultState :=
+        (NOT EmergencyOk) OR ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)) OR ((Now - StepStart) > MoveTimeout) OR ((NOT (SensorA0 AND (NOT SensorA1))) AND ((Now - StepStart) >= MoveTimeout));
+    END_TRANSITION
+    TRANSITION StopSeq2 FROM SeqARet TO Idle :=
+        EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1))) AND (NOT StopPb);
+    END_TRANSITION
+    TRANSITION NextSeq2 FROM SeqARet TO SeqBExt :=
+        EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1))) AND StopPb AND SensorA0 AND (NOT SensorA1) AND ((Now - StepStart) <= MoveTimeout);
+    END_TRANSITION
+
+    TRANSITION FaultSeq3 FROM SeqBExt TO FaultState :=
+        (NOT EmergencyOk) OR ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)) OR ((Now - StepStart) > MoveTimeout) OR ((NOT (SensorB1 AND (NOT SensorB0))) AND ((Now - StepStart) >= MoveTimeout));
+    END_TRANSITION
+    TRANSITION StopSeq3 FROM SeqBExt TO Idle :=
+        EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1))) AND (NOT StopPb);
+    END_TRANSITION
+    TRANSITION NextSeq3 FROM SeqBExt TO SeqBRet :=
+        EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1))) AND StopPb AND SensorB1 AND (NOT SensorB0) AND ((Now - StepStart) <= MoveTimeout);
+    END_TRANSITION
+
+    TRANSITION FaultSeq4 FROM SeqBRet TO FaultState :=
+        (NOT EmergencyOk) OR ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)) OR ((Now - StepStart) > MoveTimeout) OR ((NOT (SensorB0 AND (NOT SensorB1))) AND ((Now - StepStart) >= MoveTimeout));
+    END_TRANSITION
+    TRANSITION StopSeq4 FROM SeqBRet TO Idle :=
+        EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1))) AND (NOT StopPb);
+    END_TRANSITION
+    TRANSITION FinishSeq FROM SeqBRet TO Idle :=
+        EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1))) AND StopPb AND SensorB0 AND (NOT SensorB1) AND ((Now - StepStart) <= MoveTimeout);
+    END_TRANSITION
+
+    TRANSITION FaultDual FROM (DualAExt, DualBExt) TO FaultState :=
+        (NOT EmergencyOk) OR ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)) OR ((Now - StepStart) > MoveTimeout) OR ((NOT (SensorA1 AND (NOT SensorA0) AND SensorB1 AND (NOT SensorB0))) AND ((Now - StepStart) >= MoveTimeout));
+    END_TRANSITION
+    TRANSITION StopDual FROM (DualAExt, DualBExt) TO Idle :=
+        EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1))) AND (NOT StopPb);
+    END_TRANSITION
+    TRANSITION JoinDual FROM (DualAExt, DualBExt) TO DualARet :=
+        EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1))) AND StopPb AND SensorA1 AND (NOT SensorA0) AND SensorB1 AND (NOT SensorB0) AND ((Now - StepStart) <= MoveTimeout);
+    END_TRANSITION
+
+    TRANSITION FaultDual2 FROM DualARet TO FaultState :=
+        (NOT EmergencyOk) OR ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)) OR ((Now - StepStart) > MoveTimeout) OR ((NOT (SensorA0 AND (NOT SensorA1))) AND ((Now - StepStart) >= MoveTimeout));
+    END_TRANSITION
+    TRANSITION StopDual2 FROM DualARet TO Idle :=
+        EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1))) AND (NOT StopPb);
+    END_TRANSITION
+    TRANSITION NextDual2 FROM DualARet TO DualBRet :=
+        EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1))) AND StopPb AND SensorA0 AND (NOT SensorA1) AND ((Now - StepStart) <= MoveTimeout);
+    END_TRANSITION
+
+    TRANSITION FaultDual3 FROM DualBRet TO FaultState :=
+        (NOT EmergencyOk) OR ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)) OR ((Now - StepStart) > MoveTimeout) OR ((NOT (SensorB0 AND (NOT SensorB1))) AND ((Now - StepStart) >= MoveTimeout));
+    END_TRANSITION
+    TRANSITION StopDual3 FROM DualBRet TO Idle :=
+        EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1))) AND (NOT StopPb);
+    END_TRANSITION
+    TRANSITION FinishDual FROM DualBRet TO Idle :=
+        EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1))) AND StopPb AND SensorB0 AND (NOT SensorB1) AND ((Now - StepStart) <= MoveTimeout);
+    END_TRANSITION
+
+    TRANSITION FaultPress1 FROM PressAExt TO FaultState :=
+        (NOT EmergencyOk) OR ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)) OR ((Now - StepStart) > MoveTimeout) OR ((NOT (SensorA1 AND (NOT SensorA0))) AND ((Now - StepStart) >= MoveTimeout));
+    END_TRANSITION
+    TRANSITION StopPress1 FROM PressAExt TO Idle :=
+        EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1))) AND (NOT StopPb);
+    END_TRANSITION
+    TRANSITION NextPress1 FROM PressAExt TO PressBExt :=
+        EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1))) AND StopPb AND SensorA1 AND (NOT SensorA0) AND ((Now - StepStart) <= MoveTimeout);
+    END_TRANSITION
+
+    TRANSITION FaultPress2 FROM PressBExt TO FaultState :=
+        (NOT EmergencyOk) OR ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)) OR ((Now - StepStart) > MoveTimeout) OR ((NOT (SensorB1 AND (NOT SensorB0))) AND ((Now - StepStart) >= MoveTimeout));
+    END_TRANSITION
+    TRANSITION StopPress2 FROM PressBExt TO Idle :=
+        EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1))) AND (NOT StopPb);
+    END_TRANSITION
+    TRANSITION NextPress2 FROM PressBExt TO PressBRet :=
+        EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1))) AND StopPb AND SensorB1 AND (NOT SensorB0) AND ((Now - StepStart) <= MoveTimeout);
+    END_TRANSITION
+
+    TRANSITION FaultPress3 FROM PressBRet TO FaultState :=
+        (NOT EmergencyOk) OR ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)) OR ((Now - StepStart) > MoveTimeout) OR ((NOT (SensorB0 AND (NOT SensorB1))) AND ((Now - StepStart) >= MoveTimeout));
+    END_TRANSITION
+    TRANSITION StopPress3 FROM PressBRet TO Idle :=
+        EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1))) AND (NOT StopPb);
+    END_TRANSITION
+    TRANSITION NextPress3 FROM PressBRet TO PressARet :=
+        EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1))) AND StopPb AND SensorB0 AND (NOT SensorB1) AND ((Now - StepStart) <= MoveTimeout);
+    END_TRANSITION
+
+    TRANSITION FaultPress4 FROM PressARet TO FaultState :=
+        (NOT EmergencyOk) OR ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)) OR ((Now - StepStart) > MoveTimeout) OR ((NOT (SensorA0 AND (NOT SensorA1))) AND ((Now - StepStart) >= MoveTimeout));
+    END_TRANSITION
+    TRANSITION StopPress4 FROM PressARet TO Idle :=
+        EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1))) AND (NOT StopPb);
+    END_TRANSITION
+    TRANSITION FinishPress FROM PressARet TO Idle :=
+        EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1))) AND StopPb AND SensorA0 AND (NOT SensorA1) AND ((Now - StepStart) <= MoveTimeout);
+    END_TRANSITION
+END_SFC_CHART

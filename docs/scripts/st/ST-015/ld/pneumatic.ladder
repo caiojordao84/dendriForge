@@ -1,0 +1,443 @@
+// Retained state, recipe helpers, and interlocked Ladder control for ST-015.
+VAR_GLOBAL
+    SensorA0 : BOOL := TRUE;
+    SensorA1 : BOOL := FALSE;
+    SensorB0 : BOOL := TRUE;
+    SensorB1 : BOOL := FALSE;
+    StartPb : BOOL := FALSE;
+    StopPb : BOOL := TRUE;
+    EmergencyOk : BOOL := TRUE;
+    ResetPb : BOOL := FALSE;
+    RecipeSelect : DINT := 0;
+    Now : TIME := T#0ms;
+    MoveTimeout : TIME := T#3000ms;
+
+    Phase : DINT := 0;
+    Fault : DINT := 0;
+    StepStart : TIME := T#0ms;
+    PrevStart : BOOL := FALSE;
+    PrevReset : BOOL := FALSE;
+
+    ValveAExt : BOOL := FALSE;
+    ValveARet : BOOL := FALSE;
+    ValveBExt : BOOL := FALSE;
+    ValveBRet : BOOL := FALSE;
+    RunLight : BOOL := FALSE;
+    FaultLight : BOOL := FALSE;
+    TimeoutLight : BOOL := FALSE;
+END_VAR
+
+VAR_GLOBAL RETAIN
+    ActiveRecipe : DINT := 0;
+    RetainedCycles : DINT := 0;
+    LastFault : DINT := 0;
+END_VAR
+
+STRUCTURED_POU DecodeRecipe (decode_recipe) KIND FC : DINT
+    VAR_INPUT
+        SelectCode : DINT;
+    END_VAR
+    BEGIN
+        CASE SelectCode OF
+            WHEN 0:
+                RETURN 0;
+            WHEN 1:
+                RETURN 1;
+            WHEN 2:
+                RETURN 2;
+            WHEN 3:
+                RETURN 3;
+            ELSE
+                RETURN 0;
+        END_CASE;
+END_STRUCTURED_POU
+
+STRUCTURED_POU StepTargetsMet (step_targets_met) KIND FC : BOOL
+    VAR_INPUT
+        Recipe : DINT;
+        CurrentPhase : DINT;
+        A0 : BOOL;
+        A1 : BOOL;
+        B0 : BOOL;
+        B1 : BOOL;
+    END_VAR
+    BEGIN
+        IF CurrentPhase == 1 THEN
+            IF Recipe == 2 THEN
+                RETURN A1 AND (NOT A0) AND B1 AND (NOT B0);
+            ELSE
+                RETURN A1 AND (NOT A0);
+            END_IF;
+        ELSIF CurrentPhase == 2 THEN
+            IF (Recipe == 1) OR (Recipe == 2) THEN
+                RETURN A0 AND (NOT A1);
+            ELSE
+                RETURN B1 AND (NOT B0);
+            END_IF;
+        ELSIF CurrentPhase == 3 THEN
+            IF Recipe == 0 THEN
+                RETURN A0 AND (NOT A1);
+            ELSIF Recipe == 1 THEN
+                RETURN B1 AND (NOT B0);
+            ELSE
+                RETURN B0 AND (NOT B1);
+            END_IF;
+        ELSIF CurrentPhase == 4 THEN
+            IF (Recipe == 0) OR (Recipe == 1) THEN
+                RETURN B0 AND (NOT B1);
+            ELSIF Recipe == 3 THEN
+                RETURN A0 AND (NOT A1);
+            ELSE
+                RETURN FALSE;
+            END_IF;
+        ELSE
+            RETURN FALSE;
+        END_IF;
+END_STRUCTURED_POU
+
+STRUCTURED_POU IsLastStep (is_last_step) KIND FC : BOOL
+    VAR_INPUT
+        Recipe : DINT;
+        CurrentPhase : DINT;
+    END_VAR
+    BEGIN
+        IF Recipe == 2 THEN
+            RETURN CurrentPhase == 3;
+        ELSE
+            RETURN CurrentPhase == 4;
+        END_IF;
+END_STRUCTURED_POU
+
+STRUCTURED_POU CoilDemand (coil_demand) KIND FC : BOOL
+    VAR_INPUT
+        Recipe : DINT;
+        CurrentPhase : DINT;
+        CoilSlot : DINT;
+    END_VAR
+    BEGIN
+        IF CurrentPhase == 1 THEN
+            IF Recipe == 2 THEN
+                RETURN (CoilSlot == 0) OR (CoilSlot == 2);
+            ELSE
+                RETURN CoilSlot == 0;
+            END_IF;
+        ELSIF CurrentPhase == 2 THEN
+            IF (Recipe == 1) OR (Recipe == 2) THEN
+                RETURN CoilSlot == 1;
+            ELSE
+                RETURN CoilSlot == 2;
+            END_IF;
+        ELSIF CurrentPhase == 3 THEN
+            IF Recipe == 0 THEN
+                RETURN CoilSlot == 1;
+            ELSIF Recipe == 1 THEN
+                RETURN CoilSlot == 2;
+            ELSE
+                RETURN CoilSlot == 3;
+            END_IF;
+        ELSIF CurrentPhase == 4 THEN
+            IF (Recipe == 0) OR (Recipe == 1) THEN
+                RETURN CoilSlot == 3;
+            ELSIF Recipe == 3 THEN
+                RETURN CoilSlot == 1;
+            ELSE
+                RETURN FALSE;
+            END_IF;
+        ELSE
+            RETURN FALSE;
+        END_IF;
+END_STRUCTURED_POU
+
+STRUCTURED_POU EvalPhase (eval_phase) KIND FC : DINT
+    VAR_INPUT
+        Emergency : BOOL;
+        Conflict : BOOL;
+        CurrentPhase : DINT;
+        ResetEdge : BOOL;
+        CycleActive : BOOL;
+        Stop : BOOL;
+        StartEdge : BOOL;
+        Home : BOOL;
+        SelectCode : DINT;
+        TimedOut : BOOL;
+        StepDone : BOOL;
+        Recipe : DINT;
+    END_VAR
+    BEGIN
+        IF (NOT Emergency) OR Conflict THEN
+            RETURN 5;
+        ELSIF CurrentPhase == 5 THEN
+            IF ResetEdge THEN
+                RETURN 0;
+            ELSE
+                RETURN 5;
+            END_IF;
+        ELSIF CycleActive AND (NOT Stop) THEN
+            RETURN 0;
+        ELSIF CurrentPhase == 0 THEN
+            IF StartEdge AND Stop AND Home THEN
+                IF (SelectCode < 0) OR (SelectCode > 3) THEN
+                    RETURN 5;
+                ELSE
+                    RETURN 1;
+                END_IF;
+            ELSE
+                RETURN 0;
+            END_IF;
+        ELSIF TimedOut THEN
+            RETURN 5;
+        ELSIF StepDone THEN
+            IF IsLastStep(Recipe, CurrentPhase) THEN
+                RETURN 0;
+            ELSIF CurrentPhase == 1 THEN
+                RETURN 2;
+            ELSIF CurrentPhase == 2 THEN
+                RETURN 3;
+            ELSIF CurrentPhase == 3 THEN
+                RETURN 4;
+            ELSE
+                RETURN 0;
+            END_IF;
+        ELSE
+            RETURN CurrentPhase;
+        END_IF;
+END_STRUCTURED_POU
+
+STRUCTURED_POU EvalFault (eval_fault) KIND FC : DINT
+    VAR_INPUT
+        Emergency : BOOL;
+        Conflict : BOOL;
+        CurrentPhase : DINT;
+        CurrentFault : DINT;
+        ResetEdge : BOOL;
+        CycleActive : BOOL;
+        Stop : BOOL;
+        StartEdge : BOOL;
+        Home : BOOL;
+        SelectCode : DINT;
+        TimedOut : BOOL;
+    END_VAR
+    BEGIN
+        IF NOT Emergency THEN
+            RETURN 1;
+        ELSIF Conflict THEN
+            RETURN 2;
+        ELSIF CurrentPhase == 5 THEN
+            IF ResetEdge THEN
+                RETURN 0;
+            ELSE
+                RETURN CurrentFault;
+            END_IF;
+        ELSIF CycleActive AND (NOT Stop) THEN
+            RETURN CurrentFault;
+        ELSIF CurrentPhase == 0 THEN
+            IF StartEdge AND Stop AND Home AND ((SelectCode < 0) OR (SelectCode > 3)) THEN
+                RETURN 4;
+            ELSE
+                RETURN CurrentFault;
+            END_IF;
+        ELSIF TimedOut THEN
+            RETURN 3;
+        ELSE
+            RETURN CurrentFault;
+        END_IF;
+END_STRUCTURED_POU
+
+STRUCTURED_POU EvalLastFault (eval_last_fault) KIND FC : DINT
+    VAR_INPUT
+        Emergency : BOOL;
+        Conflict : BOOL;
+        CurrentPhase : DINT;
+        PreviousLast : DINT;
+        CycleActive : BOOL;
+        Stop : BOOL;
+        StartEdge : BOOL;
+        Home : BOOL;
+        SelectCode : DINT;
+        TimedOut : BOOL;
+    END_VAR
+    BEGIN
+        IF NOT Emergency THEN
+            RETURN 1;
+        ELSIF Conflict THEN
+            RETURN 2;
+        ELSIF CurrentPhase == 5 THEN
+            RETURN PreviousLast;
+        ELSIF CycleActive AND (NOT Stop) THEN
+            RETURN PreviousLast;
+        ELSIF CurrentPhase == 0 THEN
+            IF StartEdge AND Stop AND Home AND ((SelectCode < 0) OR (SelectCode > 3)) THEN
+                RETURN 4;
+            ELSE
+                RETURN PreviousLast;
+            END_IF;
+        ELSIF TimedOut THEN
+            RETURN 3;
+        ELSE
+            RETURN PreviousLast;
+        END_IF;
+END_STRUCTURED_POU
+
+STRUCTURED_POU EvalRecipe (eval_recipe) KIND FC : DINT
+    VAR_INPUT
+        Emergency : BOOL;
+        Conflict : BOOL;
+        CurrentPhase : DINT;
+        CurrentRecipe : DINT;
+        StartEdge : BOOL;
+        Stop : BOOL;
+        Home : BOOL;
+        SelectCode : DINT;
+    END_VAR
+    BEGIN
+        IF Emergency AND (NOT Conflict) AND (CurrentPhase == 0) AND StartEdge AND Stop AND Home AND (SelectCode >= 0) AND (SelectCode <= 3) THEN
+            RETURN DecodeRecipe(SelectCode);
+        ELSE
+            RETURN CurrentRecipe;
+        END_IF;
+END_STRUCTURED_POU
+
+STRUCTURED_POU EvalCycles (eval_cycles) KIND FC : DINT
+    VAR_INPUT
+        Emergency : BOOL;
+        Conflict : BOOL;
+        CurrentPhase : DINT;
+        Stop : BOOL;
+        TimedOut : BOOL;
+        StepDone : BOOL;
+        Recipe : DINT;
+        Cycles : DINT;
+    END_VAR
+    BEGIN
+        IF Emergency AND (NOT Conflict) AND (CurrentPhase != 5) AND (CurrentPhase != 0) AND Stop AND (NOT TimedOut) AND StepDone AND IsLastStep(Recipe, CurrentPhase) THEN
+            RETURN Cycles + 1;
+        ELSE
+            RETURN Cycles;
+        END_IF;
+END_STRUCTURED_POU
+
+STRUCTURED_POU EvalStepStart (eval_step_start) KIND FC : TIME
+    VAR_INPUT
+        Emergency : BOOL;
+        Conflict : BOOL;
+        CurrentPhase : DINT;
+        StartEdge : BOOL;
+        Stop : BOOL;
+        Home : BOOL;
+        SelectCode : DINT;
+        TimedOut : BOOL;
+        StepDone : BOOL;
+        Recipe : DINT;
+        PrevStepStart : TIME;
+        CurrentNow : TIME;
+    END_VAR
+    BEGIN
+        IF (NOT Emergency) OR Conflict OR (CurrentPhase == 5) THEN
+            RETURN PrevStepStart;
+        ELSIF (CurrentPhase == 0) AND StartEdge AND Stop AND Home AND (SelectCode >= 0) AND (SelectCode <= 3) THEN
+            RETURN CurrentNow;
+        ELSIF (CurrentPhase != 0) AND Stop AND (NOT TimedOut) AND StepDone AND (NOT IsLastStep(Recipe, CurrentPhase)) THEN
+            RETURN CurrentNow;
+        ELSE
+            RETURN PrevStepStart;
+        END_IF;
+END_STRUCTURED_POU
+
+STRUCTURED_POU CopyDint (copy_dint) KIND FC : DINT
+    VAR_INPUT
+        Val : DINT;
+    END_VAR
+    BEGIN
+        RETURN Val;
+END_STRUCTURED_POU
+
+STRUCTURED_POU CopyTime (copy_time) KIND FC : TIME
+    VAR_INPUT
+        Val : TIME;
+    END_VAR
+    BEGIN
+        RETURN Val;
+END_STRUCTURED_POU
+
+NETWORK OB_MAIN
+    VAR
+        StartEdge : BOOL;
+        ResetEdge : BOOL;
+        SensorConflict : BOOL;
+        AtHome : BOOL;
+        CycleActive : BOOL;
+        StepDone : BOOL;
+        TimedOut : BOOL;
+        NextPhaseVal : DINT;
+        NextFaultVal : DINT;
+        NextLastVal : DINT;
+        NextRecipeVal : DINT;
+        NextCyclesVal : DINT;
+        NextStartVal : TIME;
+        RawAExt : BOOL;
+        RawARet : BOOL;
+        RawBExt : BOOL;
+        RawBRet : BOOL;
+    END_VAR
+
+    RUNG 1 (start_edge): | | StartPb @(0,0) -- |/| PrevStart @(0,1) -- ( ) StartEdge @(0,2);
+    RUNG 2 (reset_edge): | | ResetPb @(0,0) -- |/| PrevReset @(0,1) -- ( ) ResetEdge @(0,2);
+
+    RUNG 3 (sensor_conflict): BRANCH @(0,0) {
+            | | SensorA0 @(0,0) -- | | SensorA1 @(0,1)
+            || | | SensorB0 @(1,0) -- | | SensorB1 @(1,1)
+        } -- ( ) SensorConflict @(0,2);
+
+    RUNG 4 (at_home): | | SensorA0 @(0,0) -- |/| SensorA1 @(0,1) --
+        | | SensorB0 @(0,2) -- |/| SensorB1 @(0,3) -- ( ) AtHome @(0,4);
+
+    RUNG 5 (cycle_active): BRANCH @(0,0) {
+            CMP EQ (Phase, 1) @(0,0)
+            || CMP EQ (Phase, 2) @(1,0)
+            || CMP EQ (Phase, 3) @(2,0)
+            || CMP EQ (Phase, 4) @(3,0)
+        } -- ( ) CycleActive @(0,1);
+
+    RUNG 6 (step_done): CALL StepTargetsMet (ActiveRecipe, Phase, SensorA0, SensorA1, SensorB0, SensorB1) => StepDone @(0,0);
+
+    RUNG 7 (timed_out): | | CycleActive @(0,0) -- BRANCH @(0,1) {
+            CMP GT (Now - StepStart, MoveTimeout) @(0,1)
+            || |/| StepDone @(1,1) -- CMP GE (Now - StepStart, MoveTimeout) @(1,2)
+        } -- ( ) TimedOut @(0,3);
+
+    RUNG 8 (rung_eval_phase): CALL EvalPhase (EmergencyOk, SensorConflict, Phase, ResetEdge, CycleActive, StopPb, StartEdge, AtHome, RecipeSelect, TimedOut, StepDone, ActiveRecipe) => NextPhaseVal @(0,0);
+    RUNG 9 (rung_eval_fault): CALL EvalFault (EmergencyOk, SensorConflict, Phase, Fault, ResetEdge, CycleActive, StopPb, StartEdge, AtHome, RecipeSelect, TimedOut) => NextFaultVal @(0,0);
+    RUNG 10 (rung_eval_last): CALL EvalLastFault (EmergencyOk, SensorConflict, Phase, LastFault, CycleActive, StopPb, StartEdge, AtHome, RecipeSelect, TimedOut) => NextLastVal @(0,0);
+    RUNG 11 (rung_eval_recipe): CALL EvalRecipe (EmergencyOk, SensorConflict, Phase, ActiveRecipe, StartEdge, StopPb, AtHome, RecipeSelect) => NextRecipeVal @(0,0);
+    RUNG 12 (rung_eval_cycles): CALL EvalCycles (EmergencyOk, SensorConflict, Phase, StopPb, TimedOut, StepDone, ActiveRecipe, RetainedCycles) => NextCyclesVal @(0,0);
+    RUNG 13 (rung_eval_step_start): CALL EvalStepStart (EmergencyOk, SensorConflict, Phase, StartEdge, StopPb, AtHome, RecipeSelect, TimedOut, StepDone, ActiveRecipe, StepStart, Now) => NextStartVal @(0,0);
+
+    RUNG 14 (commit_phase): CALL CopyDint (NextPhaseVal) => Phase @(0,0);
+    RUNG 15 (commit_fault): CALL CopyDint (NextFaultVal) => Fault @(0,0);
+    RUNG 16 (commit_last): CALL CopyDint (NextLastVal) => LastFault @(0,0);
+    RUNG 17 (commit_recipe): CALL CopyDint (NextRecipeVal) => ActiveRecipe @(0,0);
+    RUNG 18 (commit_cycles): CALL CopyDint (NextCyclesVal) => RetainedCycles @(0,0);
+    RUNG 19 (commit_start): CALL CopyTime (NextStartVal) => StepStart @(0,0);
+
+    RUNG 20 (coil_a_ext_raw): CALL CoilDemand (ActiveRecipe, Phase, 0) => RawAExt @(0,0);
+    RUNG 21 (coil_a_ret_raw): CALL CoilDemand (ActiveRecipe, Phase, 1) => RawARet @(0,0);
+    RUNG 22 (coil_b_ext_raw): CALL CoilDemand (ActiveRecipe, Phase, 2) => RawBExt @(0,0);
+    RUNG 23 (coil_b_ret_raw): CALL CoilDemand (ActiveRecipe, Phase, 3) => RawBRet @(0,0);
+
+    RUNG 24 (valve_a_ext): | | RawAExt @(0,0) -- |/| RawARet @(0,1) -- ( ) ValveAExt @(0,2);
+    RUNG 25 (valve_a_ret): | | RawARet @(0,0) -- |/| RawAExt @(0,1) -- ( ) ValveARet @(0,2);
+    RUNG 26 (valve_b_ext): | | RawBExt @(0,0) -- |/| RawBRet @(0,1) -- ( ) ValveBExt @(0,2);
+    RUNG 27 (valve_b_ret): | | RawBRet @(0,0) -- |/| RawBExt @(0,1) -- ( ) ValveBRet @(0,2);
+
+    RUNG 28 (run_light): BRANCH @(0,0) {
+            CMP EQ (Phase, 1) @(0,0)
+            || CMP EQ (Phase, 2) @(1,0)
+            || CMP EQ (Phase, 3) @(2,0)
+            || CMP EQ (Phase, 4) @(3,0)
+        } -- ( ) RunLight @(0,1);
+
+    RUNG 29 (fault_light): CMP EQ (Phase, 5) @(0,0) -- ( ) FaultLight @(0,1);
+    RUNG 30 (timeout_light): CMP EQ (Phase, 5) @(0,0) -- CMP EQ (Fault, 3) @(0,1) -- ( ) TimeoutLight @(0,2);
+    RUNG 31 (prev_start): | | StartPb @(0,0) -- ( ) PrevStart @(0,1);
+    RUNG 32 (prev_reset): | | ResetPb @(0,0) -- ( ) PrevReset @(0,1);
+END_NETWORK

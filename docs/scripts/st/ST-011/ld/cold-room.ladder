@@ -1,0 +1,157 @@
+VAR_GLOBAL
+    (* Logical I/O and TON guards for ST-011 cold-room thermostat controller. *)
+    Enable (st_0031) : BOOL := false;
+    TempTenths (st_0032) : DINT := 50;
+    FaultReset (st_0033) : BOOL := false;
+    RestartGuard (st_0034) : TON;
+    MaxRunGuard (st_0035) : TON;
+    CompressorOn (st_0036) : BOOL := false;
+    SensorFault (st_0037) : BOOL := false;
+    RunLockout (st_0038) : BOOL := false;
+    RestartBlocked (st_0039) : BOOL := false;
+    FaultCount (st_0040) : DINT := 0;
+    OffElapsed (st_0041) : TIME := T#0us;
+    RunElapsed (st_0042) : TIME := T#0us;
+    HadRun (st_0043) : BOOL := false;
+    PrevSensorFault (st_0044) : BOOL := false;
+END_VAR
+
+STRUCTURED_POU CheckSensorFault (st_0001) KIND FC : BOOL
+    VAR_INPUT
+        TempVal : DINT;
+    END_VAR
+    VAR CONSTANT
+        SensorMin (st_0002) : DINT := -400;
+        SensorMax (st_0003) : DINT := 800;
+    END_VAR
+    BEGIN
+        #st_0004: RETURN TempVal < SensorMin OR TempVal > SensorMax;
+END_STRUCTURED_POU
+
+STRUCTURED_POU NextFaultCount (st_0005) KIND FC : DINT
+    VAR_INPUT
+        FaultNow : BOOL;
+        PrevFault : BOOL;
+        PrevCount : DINT;
+    END_VAR
+    VAR_TEMP
+        Result (st_0006) : DINT := 0;
+    END_VAR
+    BEGIN
+        #st_0009: IF FaultNow AND NOT PrevFault THEN
+            #st_0007: Result := PrevCount + 1;
+        ELSIF PrevCount != 0 THEN
+            #st_0008: Result := PrevCount;
+        END_IF;
+        #st_0010: RETURN Result;
+END_STRUCTURED_POU
+
+STRUCTURED_POU NextRunLockout (st_0011) KIND FC : BOOL
+    VAR_INPUT
+        En : BOOL;
+        CurLockout : BOOL;
+        Rst : BOOL;
+        FaultNow : BOOL;
+        MaxRunQ : BOOL;
+    END_VAR
+    VAR_TEMP
+        Result (st_0012) : BOOL := false;
+    END_VAR
+    BEGIN
+        #st_0017: IF NOT En THEN
+            #st_0013: Result := false;
+        ELSIF MaxRunQ THEN
+            #st_0014: Result := true;
+        ELSIF Rst AND NOT FaultNow THEN
+            #st_0015: Result := false;
+        ELSE
+            #st_0016: Result := CurLockout;
+        END_IF;
+        #st_0018: RETURN Result;
+END_STRUCTURED_POU
+
+STRUCTURED_POU WantCooling (st_0019) KIND FC : BOOL
+    VAR_INPUT
+        TempVal : DINT;
+        PrevComp : BOOL;
+        Blocked : BOOL;
+    END_VAR
+    VAR CONSTANT
+        CoolOnThresh (st_0020) : DINT := 80;
+        CoolOffThresh (st_0021) : DINT := 20;
+    END_VAR
+    VAR_TEMP
+        Result (st_0022) : BOOL := false;
+    END_VAR
+    BEGIN
+        #st_0027: IF Blocked THEN
+            #st_0023: Result := false;
+        ELSIF TempVal >= CoolOnThresh THEN
+            #st_0024: Result := true;
+        ELSIF TempVal <= CoolOffThresh THEN
+            #st_0025: Result := false;
+        ELSE
+            #st_0026: Result := PrevComp;
+        END_IF;
+        #st_0028: RETURN Result;
+END_STRUCTURED_POU
+
+STRUCTURED_POU CalcRestartBlocked (st_0029) KIND FC : BOOL
+    VAR_INPUT
+        En : BOOL;
+        WantCool : BOOL;
+        PrevComp : BOOL;
+        HadRunVal : BOOL;
+        RestartQ : BOOL;
+    END_VAR
+    BEGIN
+        #st_0030: RETURN En AND WantCool AND NOT PrevComp AND HadRunVal AND NOT RestartQ;
+END_STRUCTURED_POU
+
+
+STRUCTURED_POU CopyTime (copy_time) KIND FC : TIME
+    VAR_INPUT
+        Value : TIME;
+    END_VAR
+    BEGIN
+        RETURN Value;
+END_STRUCTURED_POU
+
+NETWORK OB_MAIN
+    VAR
+        FaultNow : BOOL := false;
+        RestartReady : BOOL := false;
+        MaxRunReached : BOOL := false;
+        WantRaw : BOOL := false;
+        WantCool : BOOL := false;
+    END_VAR
+
+    RUNG 1 (fault_detect):
+        CALL CheckSensorFault (TempTenths) => FaultNow @(0,0) --
+        CALL NextFaultCount (FaultNow, PrevSensorFault, FaultCount) => FaultCount @(0,1);
+    RUNG 2 (fault_commit):
+        | | FaultNow @(0,0) -- ( ) PrevSensorFault @(0,1) -- ( ) SensorFault @(0,2);
+    RUNG 3 (restart_guard):
+        | | Enable @(0,0) -- | | HadRun @(0,1) -- |/| CompressorOn @(0,2) --
+        FB TON RestartGuard(PT := T#3000ms) @(0,3) -- ( ) RestartReady @(0,4);
+    RUNG 4 (max_run_guard):
+        | | Enable @(0,0) -- | | CompressorOn @(0,1) --
+        FB TON MaxRunGuard(PT := T#10000ms) @(0,2) -- ( ) MaxRunReached @(0,3);
+    RUNG 5 (lockout):
+        CALL NextRunLockout (Enable, RunLockout, FaultReset, FaultNow, MaxRunReached) => RunLockout @(0,0);
+    RUNG 6 (want_cool):
+        CALL WantCooling (TempTenths, CompressorOn, FaultNow OR RunLockout) => WantRaw @(0,0);
+    RUNG 7 (want_enable):
+        | | Enable @(0,0) -- | | WantRaw @(0,1) -- ( ) WantCool @(0,2);
+    RUNG 8 (restart_block):
+        CALL CalcRestartBlocked (Enable, WantCool, CompressorOn, HadRun, RestartReady) => RestartBlocked @(0,0);
+    RUNG 9 (compressor):
+        | | WantCool @(0,0) -- |/| RestartBlocked @(0,1) -- ( ) CompressorOn @(0,2);
+    RUNG 10 (had_run):
+        | | Enable @(0,0) -- BRANCH @(0,1) {
+            | | HadRun @(0,1)
+            || | | CompressorOn @(1,1)
+        } -- ( ) HadRun @(0,2);
+    RUNG 11 (off_et): CALL CopyTime (RestartGuard.ET) => OffElapsed @(0,0);
+    RUNG 12 (run_et): CALL CopyTime (MaxRunGuard.ET) => RunElapsed @(0,0);
+END_NETWORK

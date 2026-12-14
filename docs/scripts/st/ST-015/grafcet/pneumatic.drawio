@@ -1,0 +1,1066 @@
+<?xml version='1.0' encoding='utf-8'?>
+<mxfile host="app.diagrams.net">
+  <diagram id="st015-grafcet" name="Pneumatic Station GRAFCET">
+    <mxGraphModel grid="1" gridSize="10" page="1">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <object id="n1" label="Idle" kind="step" initial="1">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="40" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="n2" label="Idle action" kind="action" onEntry="Phase := 0; Fault := 0" onScan="ValveAExt := FALSE; ValveARet := FALSE; ValveBExt := FALSE; ValveBRet := FALSE; RunLight := FALSE; FaultLight := FALSE; TimeoutLight := FALSE; PrevStart := StartPb; PrevReset := ResetPb" onExit="">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="250" y="40" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e3" label="" kind="actionLink">
+          <mxCell edge="1" parent="1" source="n1" target="n2" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n4" label="FaultState" kind="step" initial="0">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="130" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="n5" label="FaultState action" kind="action" onEntry="" onScan="Fault := LatchFault(EmergencyOk, SensorA0, SensorA1, SensorB0, SensorB1, Phase, Fault); LastFault := Fault; Phase := 5; ValveAExt := FALSE; ValveARet := FALSE; ValveBExt := FALSE; ValveBRet := FALSE; RunLight := FALSE; FaultLight := TRUE; TimeoutLight := Fault = 3; PrevStart := StartPb; PrevReset := ResetPb" onExit="">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="250" y="130" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e6" label="" kind="actionLink">
+          <mxCell edge="1" parent="1" source="n4" target="n5" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n7" label="CrossAExt" kind="step" initial="0">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="220" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="n8" label="CrossAExt action" kind="action" onEntry="ActiveRecipe := 0; Phase := 1; StepStart := Now" onScan="ValveAExt := TRUE; ValveARet := FALSE; ValveBExt := FALSE; ValveBRet := FALSE; RunLight := TRUE; FaultLight := FALSE; TimeoutLight := FALSE; PrevStart := StartPb; PrevReset := ResetPb" onExit="">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="250" y="220" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e9" label="" kind="actionLink">
+          <mxCell edge="1" parent="1" source="n7" target="n8" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n10" label="CrossBExt" kind="step" initial="0">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="310" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="n11" label="CrossBExt action" kind="action" onEntry="Phase := 2; StepStart := Now" onScan="ValveAExt := FALSE; ValveARet := FALSE; ValveBExt := TRUE; ValveBRet := FALSE; RunLight := TRUE; FaultLight := FALSE; TimeoutLight := FALSE; PrevStart := StartPb; PrevReset := ResetPb" onExit="">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="250" y="310" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e12" label="" kind="actionLink">
+          <mxCell edge="1" parent="1" source="n10" target="n11" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n13" label="CrossARet" kind="step" initial="0">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="400" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="n14" label="CrossARet action" kind="action" onEntry="Phase := 3; StepStart := Now" onScan="ValveAExt := FALSE; ValveARet := TRUE; ValveBExt := FALSE; ValveBRet := FALSE; RunLight := TRUE; FaultLight := FALSE; TimeoutLight := FALSE; PrevStart := StartPb; PrevReset := ResetPb" onExit="">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="250" y="400" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e15" label="" kind="actionLink">
+          <mxCell edge="1" parent="1" source="n13" target="n14" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n16" label="CrossBRet" kind="step" initial="0">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="490" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="n17" label="CrossBRet action" kind="action" onEntry="Phase := 4; StepStart := Now" onScan="ValveAExt := FALSE; ValveARet := FALSE; ValveBExt := FALSE; ValveBRet := TRUE; RunLight := TRUE; FaultLight := FALSE; TimeoutLight := FALSE; PrevStart := StartPb; PrevReset := ResetPb" onExit="RetainedCycles := NextCycles(EmergencyOk, SensorA0, SensorA1, SensorB0, SensorB1, StopPb, SensorB0 AND (NOT SensorB1) AND ((Now - StepStart) &lt;= MoveTimeout), RetainedCycles)">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="250" y="490" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e18" label="" kind="actionLink">
+          <mxCell edge="1" parent="1" source="n16" target="n17" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n19" label="SeqAExt" kind="step" initial="0">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="580" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="n20" label="SeqAExt action" kind="action" onEntry="ActiveRecipe := 1; Phase := 1; StepStart := Now" onScan="ValveAExt := TRUE; ValveARet := FALSE; ValveBExt := FALSE; ValveBRet := FALSE; RunLight := TRUE; FaultLight := FALSE; TimeoutLight := FALSE; PrevStart := StartPb; PrevReset := ResetPb" onExit="">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="250" y="580" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e21" label="" kind="actionLink">
+          <mxCell edge="1" parent="1" source="n19" target="n20" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n22" label="SeqARet" kind="step" initial="0">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="670" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="n23" label="SeqARet action" kind="action" onEntry="Phase := 2; StepStart := Now" onScan="ValveAExt := FALSE; ValveARet := TRUE; ValveBExt := FALSE; ValveBRet := FALSE; RunLight := TRUE; FaultLight := FALSE; TimeoutLight := FALSE; PrevStart := StartPb; PrevReset := ResetPb" onExit="">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="250" y="670" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e24" label="" kind="actionLink">
+          <mxCell edge="1" parent="1" source="n22" target="n23" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n25" label="SeqBExt" kind="step" initial="0">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="760" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="n26" label="SeqBExt action" kind="action" onEntry="Phase := 3; StepStart := Now" onScan="ValveAExt := FALSE; ValveARet := FALSE; ValveBExt := TRUE; ValveBRet := FALSE; RunLight := TRUE; FaultLight := FALSE; TimeoutLight := FALSE; PrevStart := StartPb; PrevReset := ResetPb" onExit="">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="250" y="760" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e27" label="" kind="actionLink">
+          <mxCell edge="1" parent="1" source="n25" target="n26" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n28" label="SeqBRet" kind="step" initial="0">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="850" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="n29" label="SeqBRet action" kind="action" onEntry="Phase := 4; StepStart := Now" onScan="ValveAExt := FALSE; ValveARet := FALSE; ValveBExt := FALSE; ValveBRet := TRUE; RunLight := TRUE; FaultLight := FALSE; TimeoutLight := FALSE; PrevStart := StartPb; PrevReset := ResetPb" onExit="RetainedCycles := NextCycles(EmergencyOk, SensorA0, SensorA1, SensorB0, SensorB1, StopPb, SensorB0 AND (NOT SensorB1) AND ((Now - StepStart) &lt;= MoveTimeout), RetainedCycles)">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="250" y="850" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e30" label="" kind="actionLink">
+          <mxCell edge="1" parent="1" source="n28" target="n29" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n31" label="DualAExt" kind="step" initial="0">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="940" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="n32" label="DualAExt action" kind="action" onEntry="ActiveRecipe := 2; Phase := 1; StepStart := Now" onScan="ValveAExt := TRUE; ValveARet := FALSE; RunLight := TRUE; FaultLight := FALSE; TimeoutLight := FALSE" onExit="">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="250" y="940" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e33" label="" kind="actionLink">
+          <mxCell edge="1" parent="1" source="n31" target="n32" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n34" label="DualBExt" kind="step" initial="0">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="1030" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="n35" label="DualBExt action" kind="action" onEntry="" onScan="ValveBExt := TRUE; ValveBRet := FALSE; PrevStart := StartPb; PrevReset := ResetPb" onExit="">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="250" y="1030" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e36" label="" kind="actionLink">
+          <mxCell edge="1" parent="1" source="n34" target="n35" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n37" label="DualARet" kind="step" initial="0">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="1120" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="n38" label="DualARet action" kind="action" onEntry="Phase := 2; StepStart := Now" onScan="ValveAExt := FALSE; ValveARet := TRUE; ValveBExt := FALSE; ValveBRet := FALSE; RunLight := TRUE; FaultLight := FALSE; TimeoutLight := FALSE; PrevStart := StartPb; PrevReset := ResetPb" onExit="">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="250" y="1120" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e39" label="" kind="actionLink">
+          <mxCell edge="1" parent="1" source="n37" target="n38" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n40" label="DualBRet" kind="step" initial="0">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="1210" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="n41" label="DualBRet action" kind="action" onEntry="Phase := 3; StepStart := Now" onScan="ValveAExt := FALSE; ValveARet := FALSE; ValveBExt := FALSE; ValveBRet := TRUE; RunLight := TRUE; FaultLight := FALSE; TimeoutLight := FALSE; PrevStart := StartPb; PrevReset := ResetPb" onExit="RetainedCycles := NextCycles(EmergencyOk, SensorA0, SensorA1, SensorB0, SensorB1, StopPb, SensorB0 AND (NOT SensorB1) AND ((Now - StepStart) &lt;= MoveTimeout), RetainedCycles)">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="250" y="1210" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e42" label="" kind="actionLink">
+          <mxCell edge="1" parent="1" source="n40" target="n41" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n43" label="PressAExt" kind="step" initial="0">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="1300" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="n44" label="PressAExt action" kind="action" onEntry="ActiveRecipe := 3; Phase := 1; StepStart := Now" onScan="ValveAExt := TRUE; ValveARet := FALSE; ValveBExt := FALSE; ValveBRet := FALSE; RunLight := TRUE; FaultLight := FALSE; TimeoutLight := FALSE; PrevStart := StartPb; PrevReset := ResetPb" onExit="">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="250" y="1300" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e45" label="" kind="actionLink">
+          <mxCell edge="1" parent="1" source="n43" target="n44" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n46" label="PressBExt" kind="step" initial="0">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="1390" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="n47" label="PressBExt action" kind="action" onEntry="Phase := 2; StepStart := Now" onScan="ValveAExt := FALSE; ValveARet := FALSE; ValveBExt := TRUE; ValveBRet := FALSE; RunLight := TRUE; FaultLight := FALSE; TimeoutLight := FALSE; PrevStart := StartPb; PrevReset := ResetPb" onExit="">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="250" y="1390" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e48" label="" kind="actionLink">
+          <mxCell edge="1" parent="1" source="n46" target="n47" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n49" label="PressBRet" kind="step" initial="0">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="1480" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="n50" label="PressBRet action" kind="action" onEntry="Phase := 3; StepStart := Now" onScan="ValveAExt := FALSE; ValveARet := FALSE; ValveBExt := FALSE; ValveBRet := TRUE; RunLight := TRUE; FaultLight := FALSE; TimeoutLight := FALSE; PrevStart := StartPb; PrevReset := ResetPb" onExit="">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="250" y="1480" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e51" label="" kind="actionLink">
+          <mxCell edge="1" parent="1" source="n49" target="n50" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n52" label="PressARet" kind="step" initial="0">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="1570" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="n53" label="PressARet action" kind="action" onEntry="Phase := 4; StepStart := Now" onScan="ValveAExt := FALSE; ValveARet := TRUE; ValveBExt := FALSE; ValveBRet := FALSE; RunLight := TRUE; FaultLight := FALSE; TimeoutLight := FALSE; PrevStart := StartPb; PrevReset := ResetPb" onExit="RetainedCycles := NextCycles(EmergencyOk, SensorA0, SensorA1, SensorB0, SensorB1, StopPb, SensorA0 AND (NOT SensorA1) AND ((Now - StepStart) &lt;= MoveTimeout), RetainedCycles)">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="250" y="1570" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e54" label="" kind="actionLink">
+          <mxCell edge="1" parent="1" source="n52" target="n53" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n55" label="(NOT EmergencyOk) OR ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)) OR ((StartPb AND (NOT PrevStart)) AND StopPb AND (SensorA0 AND (NOT SensorA1) AND SensorB0 AND (NOT SensorB1)) AND ((RecipeSelect &lt; 0) OR (RecipeSelect &gt; 3)))" kind="transition" receptivity="(NOT EmergencyOk) OR ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)) OR ((StartPb AND (NOT PrevStart)) AND StopPb AND (SensorA0 AND (NOT SensorA1) AND SensorB0 AND (NOT SensorB1)) AND ((RecipeSelect &lt; 0) OR (RecipeSelect &gt; 3)))">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="1660" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e56" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n1" target="n55" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e57" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n55" target="n4" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n58" label="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND (ResetPb AND (NOT PrevReset))" kind="transition" receptivity="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND (ResetPb AND (NOT PrevReset))">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="1750" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e59" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n4" target="n58" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e60" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n58" target="n1" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n61" label="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND (StartPb AND (NOT PrevStart)) AND StopPb AND (SensorA0 AND (NOT SensorA1) AND SensorB0 AND (NOT SensorB1)) AND (RecipeSelect = 0)" kind="transition" receptivity="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND (StartPb AND (NOT PrevStart)) AND StopPb AND (SensorA0 AND (NOT SensorA1) AND SensorB0 AND (NOT SensorB1)) AND (RecipeSelect = 0)">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="1840" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e62" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n1" target="n61" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e63" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n61" target="n7" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n64" label="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND (StartPb AND (NOT PrevStart)) AND StopPb AND (SensorA0 AND (NOT SensorA1) AND SensorB0 AND (NOT SensorB1)) AND (RecipeSelect = 1)" kind="transition" receptivity="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND (StartPb AND (NOT PrevStart)) AND StopPb AND (SensorA0 AND (NOT SensorA1) AND SensorB0 AND (NOT SensorB1)) AND (RecipeSelect = 1)">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="1930" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e65" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n1" target="n64" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e66" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n64" target="n19" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n67" label="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND (StartPb AND (NOT PrevStart)) AND StopPb AND (SensorA0 AND (NOT SensorA1) AND SensorB0 AND (NOT SensorB1)) AND (RecipeSelect = 2)" kind="transition" receptivity="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND (StartPb AND (NOT PrevStart)) AND StopPb AND (SensorA0 AND (NOT SensorA1) AND SensorB0 AND (NOT SensorB1)) AND (RecipeSelect = 2)">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="2020" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e68" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n1" target="n67" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e69" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n67" target="n31" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e70" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n67" target="n34" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n71" label="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND (StartPb AND (NOT PrevStart)) AND StopPb AND (SensorA0 AND (NOT SensorA1) AND SensorB0 AND (NOT SensorB1)) AND (RecipeSelect = 3)" kind="transition" receptivity="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND (StartPb AND (NOT PrevStart)) AND StopPb AND (SensorA0 AND (NOT SensorA1) AND SensorB0 AND (NOT SensorB1)) AND (RecipeSelect = 3)">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="2110" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e72" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n1" target="n71" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e73" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n71" target="n43" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n74" label="(NOT EmergencyOk) OR ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)) OR ((Now - StepStart) &gt; MoveTimeout) OR ((NOT (SensorA1 AND (NOT SensorA0))) AND ((Now - StepStart) &gt;= MoveTimeout))" kind="transition" receptivity="(NOT EmergencyOk) OR ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)) OR ((Now - StepStart) &gt; MoveTimeout) OR ((NOT (SensorA1 AND (NOT SensorA0))) AND ((Now - StepStart) &gt;= MoveTimeout))">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="2200" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e75" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n7" target="n74" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e76" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n74" target="n4" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n77" label="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND (NOT StopPb)" kind="transition" receptivity="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND (NOT StopPb)">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="2290" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e78" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n7" target="n77" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e79" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n77" target="n1" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n80" label="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND StopPb AND (SensorA1 AND (NOT SensorA0)) AND (((Now - StepStart) &lt;= MoveTimeout))" kind="transition" receptivity="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND StopPb AND (SensorA1 AND (NOT SensorA0)) AND (((Now - StepStart) &lt;= MoveTimeout))">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="2380" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e81" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n7" target="n80" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e82" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n80" target="n10" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n83" label="(NOT EmergencyOk) OR ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)) OR ((Now - StepStart) &gt; MoveTimeout) OR ((NOT (SensorB1 AND (NOT SensorB0))) AND ((Now - StepStart) &gt;= MoveTimeout))" kind="transition" receptivity="(NOT EmergencyOk) OR ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)) OR ((Now - StepStart) &gt; MoveTimeout) OR ((NOT (SensorB1 AND (NOT SensorB0))) AND ((Now - StepStart) &gt;= MoveTimeout))">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="2470" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e84" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n10" target="n83" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e85" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n83" target="n4" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n86" label="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND (NOT StopPb)" kind="transition" receptivity="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND (NOT StopPb)">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="2560" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e87" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n10" target="n86" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e88" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n86" target="n1" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n89" label="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND StopPb AND (SensorB1 AND (NOT SensorB0)) AND (((Now - StepStart) &lt;= MoveTimeout))" kind="transition" receptivity="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND StopPb AND (SensorB1 AND (NOT SensorB0)) AND (((Now - StepStart) &lt;= MoveTimeout))">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="2650" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e90" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n10" target="n89" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e91" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n89" target="n13" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n92" label="(NOT EmergencyOk) OR ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)) OR ((Now - StepStart) &gt; MoveTimeout) OR ((NOT (SensorA0 AND (NOT SensorA1))) AND ((Now - StepStart) &gt;= MoveTimeout))" kind="transition" receptivity="(NOT EmergencyOk) OR ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)) OR ((Now - StepStart) &gt; MoveTimeout) OR ((NOT (SensorA0 AND (NOT SensorA1))) AND ((Now - StepStart) &gt;= MoveTimeout))">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="2740" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e93" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n13" target="n92" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e94" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n92" target="n4" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n95" label="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND (NOT StopPb)" kind="transition" receptivity="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND (NOT StopPb)">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="2830" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e96" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n13" target="n95" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e97" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n95" target="n1" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n98" label="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND StopPb AND (SensorA0 AND (NOT SensorA1)) AND (((Now - StepStart) &lt;= MoveTimeout))" kind="transition" receptivity="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND StopPb AND (SensorA0 AND (NOT SensorA1)) AND (((Now - StepStart) &lt;= MoveTimeout))">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="2920" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e99" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n13" target="n98" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e100" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n98" target="n16" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n101" label="(NOT EmergencyOk) OR ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)) OR ((Now - StepStart) &gt; MoveTimeout) OR ((NOT (SensorB0 AND (NOT SensorB1))) AND ((Now - StepStart) &gt;= MoveTimeout))" kind="transition" receptivity="(NOT EmergencyOk) OR ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)) OR ((Now - StepStart) &gt; MoveTimeout) OR ((NOT (SensorB0 AND (NOT SensorB1))) AND ((Now - StepStart) &gt;= MoveTimeout))">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="3010" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e102" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n16" target="n101" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e103" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n101" target="n4" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n104" label="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND (NOT StopPb)" kind="transition" receptivity="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND (NOT StopPb)">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="3100" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e105" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n16" target="n104" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e106" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n104" target="n1" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n107" label="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND StopPb AND (SensorB0 AND (NOT SensorB1)) AND (((Now - StepStart) &lt;= MoveTimeout))" kind="transition" receptivity="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND StopPb AND (SensorB0 AND (NOT SensorB1)) AND (((Now - StepStart) &lt;= MoveTimeout))">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="3190" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e108" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n16" target="n107" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e109" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n107" target="n1" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n110" label="(NOT EmergencyOk) OR ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)) OR ((Now - StepStart) &gt; MoveTimeout) OR ((NOT (SensorA1 AND (NOT SensorA0))) AND ((Now - StepStart) &gt;= MoveTimeout))" kind="transition" receptivity="(NOT EmergencyOk) OR ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)) OR ((Now - StepStart) &gt; MoveTimeout) OR ((NOT (SensorA1 AND (NOT SensorA0))) AND ((Now - StepStart) &gt;= MoveTimeout))">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="3280" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e111" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n19" target="n110" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e112" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n110" target="n4" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n113" label="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND (NOT StopPb)" kind="transition" receptivity="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND (NOT StopPb)">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="3370" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e114" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n19" target="n113" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e115" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n113" target="n1" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n116" label="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND StopPb AND (SensorA1 AND (NOT SensorA0)) AND (((Now - StepStart) &lt;= MoveTimeout))" kind="transition" receptivity="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND StopPb AND (SensorA1 AND (NOT SensorA0)) AND (((Now - StepStart) &lt;= MoveTimeout))">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="3460" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e117" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n19" target="n116" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e118" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n116" target="n22" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n119" label="(NOT EmergencyOk) OR ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)) OR ((Now - StepStart) &gt; MoveTimeout) OR ((NOT (SensorA0 AND (NOT SensorA1))) AND ((Now - StepStart) &gt;= MoveTimeout))" kind="transition" receptivity="(NOT EmergencyOk) OR ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)) OR ((Now - StepStart) &gt; MoveTimeout) OR ((NOT (SensorA0 AND (NOT SensorA1))) AND ((Now - StepStart) &gt;= MoveTimeout))">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="3550" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e120" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n22" target="n119" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e121" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n119" target="n4" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n122" label="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND (NOT StopPb)" kind="transition" receptivity="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND (NOT StopPb)">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="3640" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e123" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n22" target="n122" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e124" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n122" target="n1" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n125" label="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND StopPb AND (SensorA0 AND (NOT SensorA1)) AND (((Now - StepStart) &lt;= MoveTimeout))" kind="transition" receptivity="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND StopPb AND (SensorA0 AND (NOT SensorA1)) AND (((Now - StepStart) &lt;= MoveTimeout))">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="3730" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e126" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n22" target="n125" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e127" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n125" target="n25" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n128" label="(NOT EmergencyOk) OR ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)) OR ((Now - StepStart) &gt; MoveTimeout) OR ((NOT (SensorB1 AND (NOT SensorB0))) AND ((Now - StepStart) &gt;= MoveTimeout))" kind="transition" receptivity="(NOT EmergencyOk) OR ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)) OR ((Now - StepStart) &gt; MoveTimeout) OR ((NOT (SensorB1 AND (NOT SensorB0))) AND ((Now - StepStart) &gt;= MoveTimeout))">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="3820" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e129" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n25" target="n128" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e130" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n128" target="n4" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n131" label="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND (NOT StopPb)" kind="transition" receptivity="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND (NOT StopPb)">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="3910" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e132" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n25" target="n131" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e133" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n131" target="n1" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n134" label="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND StopPb AND (SensorB1 AND (NOT SensorB0)) AND (((Now - StepStart) &lt;= MoveTimeout))" kind="transition" receptivity="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND StopPb AND (SensorB1 AND (NOT SensorB0)) AND (((Now - StepStart) &lt;= MoveTimeout))">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="4000" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e135" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n25" target="n134" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e136" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n134" target="n28" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n137" label="(NOT EmergencyOk) OR ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)) OR ((Now - StepStart) &gt; MoveTimeout) OR ((NOT (SensorB0 AND (NOT SensorB1))) AND ((Now - StepStart) &gt;= MoveTimeout))" kind="transition" receptivity="(NOT EmergencyOk) OR ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)) OR ((Now - StepStart) &gt; MoveTimeout) OR ((NOT (SensorB0 AND (NOT SensorB1))) AND ((Now - StepStart) &gt;= MoveTimeout))">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="4090" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e138" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n28" target="n137" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e139" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n137" target="n4" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n140" label="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND (NOT StopPb)" kind="transition" receptivity="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND (NOT StopPb)">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="4180" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e141" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n28" target="n140" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e142" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n140" target="n1" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n143" label="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND StopPb AND (SensorB0 AND (NOT SensorB1)) AND (((Now - StepStart) &lt;= MoveTimeout))" kind="transition" receptivity="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND StopPb AND (SensorB0 AND (NOT SensorB1)) AND (((Now - StepStart) &lt;= MoveTimeout))">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="4270" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e144" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n28" target="n143" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e145" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n143" target="n1" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n146" label="(NOT EmergencyOk) OR ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)) OR ((Now - StepStart) &gt; MoveTimeout) OR ((NOT ((SensorA1 AND (NOT SensorA0)) AND (SensorB1 AND (NOT SensorB0)))) AND ((Now - StepStart) &gt;= MoveTimeout))" kind="transition" receptivity="(NOT EmergencyOk) OR ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)) OR ((Now - StepStart) &gt; MoveTimeout) OR ((NOT ((SensorA1 AND (NOT SensorA0)) AND (SensorB1 AND (NOT SensorB0)))) AND ((Now - StepStart) &gt;= MoveTimeout))">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="4360" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e147" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n31" target="n146" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e148" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n34" target="n146" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e149" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n146" target="n4" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n150" label="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND (NOT StopPb)" kind="transition" receptivity="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND (NOT StopPb)">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="4450" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e151" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n31" target="n150" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e152" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n34" target="n150" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e153" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n150" target="n1" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n154" label="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND StopPb AND ((SensorA1 AND (NOT SensorA0)) AND (SensorB1 AND (NOT SensorB0))) AND (((Now - StepStart) &lt;= MoveTimeout))" kind="transition" receptivity="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND StopPb AND ((SensorA1 AND (NOT SensorA0)) AND (SensorB1 AND (NOT SensorB0))) AND (((Now - StepStart) &lt;= MoveTimeout))">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="4540" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e155" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n31" target="n154" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e156" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n34" target="n154" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e157" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n154" target="n37" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n158" label="(NOT EmergencyOk) OR ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)) OR ((Now - StepStart) &gt; MoveTimeout) OR ((NOT (SensorA0 AND (NOT SensorA1))) AND ((Now - StepStart) &gt;= MoveTimeout))" kind="transition" receptivity="(NOT EmergencyOk) OR ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)) OR ((Now - StepStart) &gt; MoveTimeout) OR ((NOT (SensorA0 AND (NOT SensorA1))) AND ((Now - StepStart) &gt;= MoveTimeout))">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="4630" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e159" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n37" target="n158" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e160" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n158" target="n4" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n161" label="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND (NOT StopPb)" kind="transition" receptivity="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND (NOT StopPb)">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="4720" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e162" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n37" target="n161" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e163" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n161" target="n1" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n164" label="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND StopPb AND (SensorA0 AND (NOT SensorA1)) AND (((Now - StepStart) &lt;= MoveTimeout))" kind="transition" receptivity="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND StopPb AND (SensorA0 AND (NOT SensorA1)) AND (((Now - StepStart) &lt;= MoveTimeout))">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="4810" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e165" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n37" target="n164" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e166" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n164" target="n40" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n167" label="(NOT EmergencyOk) OR ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)) OR ((Now - StepStart) &gt; MoveTimeout) OR ((NOT (SensorB0 AND (NOT SensorB1))) AND ((Now - StepStart) &gt;= MoveTimeout))" kind="transition" receptivity="(NOT EmergencyOk) OR ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)) OR ((Now - StepStart) &gt; MoveTimeout) OR ((NOT (SensorB0 AND (NOT SensorB1))) AND ((Now - StepStart) &gt;= MoveTimeout))">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="4900" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e168" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n40" target="n167" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e169" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n167" target="n4" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n170" label="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND (NOT StopPb)" kind="transition" receptivity="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND (NOT StopPb)">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="4990" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e171" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n40" target="n170" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e172" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n170" target="n1" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n173" label="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND StopPb AND (SensorB0 AND (NOT SensorB1)) AND (((Now - StepStart) &lt;= MoveTimeout))" kind="transition" receptivity="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND StopPb AND (SensorB0 AND (NOT SensorB1)) AND (((Now - StepStart) &lt;= MoveTimeout))">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="5080" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e174" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n40" target="n173" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e175" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n173" target="n1" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n176" label="(NOT EmergencyOk) OR ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)) OR ((Now - StepStart) &gt; MoveTimeout) OR ((NOT (SensorA1 AND (NOT SensorA0))) AND ((Now - StepStart) &gt;= MoveTimeout))" kind="transition" receptivity="(NOT EmergencyOk) OR ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)) OR ((Now - StepStart) &gt; MoveTimeout) OR ((NOT (SensorA1 AND (NOT SensorA0))) AND ((Now - StepStart) &gt;= MoveTimeout))">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="5170" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e177" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n43" target="n176" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e178" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n176" target="n4" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n179" label="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND (NOT StopPb)" kind="transition" receptivity="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND (NOT StopPb)">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="5260" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e180" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n43" target="n179" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e181" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n179" target="n1" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n182" label="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND StopPb AND (SensorA1 AND (NOT SensorA0)) AND (((Now - StepStart) &lt;= MoveTimeout))" kind="transition" receptivity="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND StopPb AND (SensorA1 AND (NOT SensorA0)) AND (((Now - StepStart) &lt;= MoveTimeout))">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="5350" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e183" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n43" target="n182" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e184" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n182" target="n46" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n185" label="(NOT EmergencyOk) OR ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)) OR ((Now - StepStart) &gt; MoveTimeout) OR ((NOT (SensorB1 AND (NOT SensorB0))) AND ((Now - StepStart) &gt;= MoveTimeout))" kind="transition" receptivity="(NOT EmergencyOk) OR ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)) OR ((Now - StepStart) &gt; MoveTimeout) OR ((NOT (SensorB1 AND (NOT SensorB0))) AND ((Now - StepStart) &gt;= MoveTimeout))">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="5440" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e186" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n46" target="n185" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e187" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n185" target="n4" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n188" label="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND (NOT StopPb)" kind="transition" receptivity="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND (NOT StopPb)">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="5530" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e189" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n46" target="n188" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e190" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n188" target="n1" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n191" label="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND StopPb AND (SensorB1 AND (NOT SensorB0)) AND (((Now - StepStart) &lt;= MoveTimeout))" kind="transition" receptivity="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND StopPb AND (SensorB1 AND (NOT SensorB0)) AND (((Now - StepStart) &lt;= MoveTimeout))">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="5620" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e192" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n46" target="n191" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e193" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n191" target="n49" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n194" label="(NOT EmergencyOk) OR ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)) OR ((Now - StepStart) &gt; MoveTimeout) OR ((NOT (SensorB0 AND (NOT SensorB1))) AND ((Now - StepStart) &gt;= MoveTimeout))" kind="transition" receptivity="(NOT EmergencyOk) OR ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)) OR ((Now - StepStart) &gt; MoveTimeout) OR ((NOT (SensorB0 AND (NOT SensorB1))) AND ((Now - StepStart) &gt;= MoveTimeout))">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="5710" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e195" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n49" target="n194" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e196" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n194" target="n4" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n197" label="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND (NOT StopPb)" kind="transition" receptivity="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND (NOT StopPb)">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="5800" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e198" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n49" target="n197" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e199" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n197" target="n1" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n200" label="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND StopPb AND (SensorB0 AND (NOT SensorB1)) AND (((Now - StepStart) &lt;= MoveTimeout))" kind="transition" receptivity="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND StopPb AND (SensorB0 AND (NOT SensorB1)) AND (((Now - StepStart) &lt;= MoveTimeout))">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="5890" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e201" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n49" target="n200" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e202" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n200" target="n52" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n203" label="(NOT EmergencyOk) OR ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)) OR ((Now - StepStart) &gt; MoveTimeout) OR ((NOT (SensorA0 AND (NOT SensorA1))) AND ((Now - StepStart) &gt;= MoveTimeout))" kind="transition" receptivity="(NOT EmergencyOk) OR ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)) OR ((Now - StepStart) &gt; MoveTimeout) OR ((NOT (SensorA0 AND (NOT SensorA1))) AND ((Now - StepStart) &gt;= MoveTimeout))">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="5980" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e204" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n52" target="n203" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e205" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n203" target="n4" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n206" label="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND (NOT StopPb)" kind="transition" receptivity="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND (NOT StopPb)">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="6070" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e207" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n52" target="n206" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e208" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n206" target="n1" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n209" label="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND StopPb AND (SensorA0 AND (NOT SensorA1)) AND (((Now - StepStart) &lt;= MoveTimeout))" kind="transition" receptivity="(EmergencyOk AND (NOT ((SensorA0 AND SensorA1) OR (SensorB0 AND SensorB1)))) AND StopPb AND (SensorA0 AND (NOT SensorA1)) AND (((Now - StepStart) &lt;= MoveTimeout))">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="6160" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e210" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n52" target="n209" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e211" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="n209" target="n1" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

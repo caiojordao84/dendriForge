@@ -1,0 +1,283 @@
+(* Logical I/O and state memory for ST-017 dual-variant industrial level controller. *)
+
+VAR_GLOBAL
+    PlantVariant : DINT := 0;
+    StartPb : BOOL := FALSE;
+    StopPb : BOOL := TRUE;
+    EmergencyOk : BOOL := TRUE;
+    ResetPb : BOOL := FALSE;
+    SilencePb : BOOL := FALSE;
+    HighCapacity : BOOL := FALSE;
+    EnablePurge : BOOL := TRUE;
+    LevelPercent : DINT := 50;
+    SensorLow : BOOL := FALSE;
+    SensorHigh : BOOL := FALSE;
+    SensorCrit : BOOL := FALSE;
+    State : DINT := 0;
+    FillCmd : BOOL := FALSE;
+    PurgeCmd : BOOL := FALSE;
+    FillLight : BOOL := FALSE;
+    LevelOkLight : BOOL := FALSE;
+    AlarmLight : BOOL := FALSE;
+    Buzzer : BOOL := FALSE;
+    FaultLatched : BOOL := FALSE;
+    BuzzerMuted : BOOL := FALSE;
+    PrevReset : BOOL := FALSE;
+    PrevSilence : BOOL := FALSE;
+    PrevAlarmCode : DINT := 0;
+END_VAR
+
+(* Detect physically contradictory floats or analog out-of-range faults with early RETURN. *)
+FUNCTION DetectSensorFault : BOOL
+    VAR_INPUT
+        Variant : DINT;
+        LevelPct : DINT;
+        LowS : BOOL;
+        HighS : BOOL;
+        CritS : BOOL;
+    END_VAR
+    IF HighS AND NOT LowS THEN
+        RETURN TRUE;
+    END_IF;
+    IF CritS AND (NOT HighS OR NOT LowS) THEN
+        RETURN TRUE;
+    END_IF;
+    IF Variant = 0 AND (LevelPct < 0 OR LevelPct > 100) THEN
+        RETURN TRUE;
+    END_IF;
+    RETURN FALSE;
+END_FUNCTION
+
+(* Evaluate Reservoir (Variant 0) next state with configurable hysteresis and early RETURN. *)
+FUNCTION EvaluateReservoirNext : DINT
+    VAR_INPUT
+        CurState : DINT;
+        LevelPct : DINT;
+        CritS : BOOL;
+        HighCap : BOOL;
+    END_VAR
+    VAR_TEMP
+        LowTh : DINT;
+        HighTh : DINT;
+        MaxTh : DINT;
+    END_VAR
+    LowTh := 25;
+    HighTh := 75;
+    MaxTh := 90;
+    IF HighCap THEN
+        LowTh := 35;
+        HighTh := 85;
+        MaxTh := 92;
+    END_IF;
+    IF LevelPct >= MaxTh OR CritS THEN
+        RETURN 3;
+    END_IF;
+    IF CurState = 3 AND LevelPct > HighTh THEN
+        RETURN 3;
+    END_IF;
+    IF LevelPct < LowTh THEN
+        RETURN 1;
+    END_IF;
+    IF LevelPct >= HighTh THEN
+        RETURN 2;
+    END_IF;
+    IF CurState = 1 THEN
+        RETURN 1;
+    END_IF;
+    RETURN 2;
+END_FUNCTION
+
+(* Evaluate Port Grain Silo (Variant 1) next state over 3 discrete floats with early RETURN. *)
+FUNCTION EvaluateSiloNext : DINT
+    VAR_INPUT
+        CurState : DINT;
+        LowS : BOOL;
+        HighS : BOOL;
+        CritS : BOOL;
+        PurgeEn : BOOL;
+    END_VAR
+    IF CritS AND PurgeEn THEN
+        RETURN 3;
+    END_IF;
+    IF CurState = 3 AND HighS AND PurgeEn THEN
+        RETURN 3;
+    END_IF;
+    IF NOT LowS THEN
+        RETURN 1;
+    END_IF;
+    IF HighS THEN
+        RETURN 2;
+    END_IF;
+    IF CurState = 1 THEN
+        RETURN 1;
+    END_IF;
+    RETURN 2;
+END_FUNCTION
+
+(* Enforce break-before-make mutual exclusion for the fill valve / feed conveyor. *)
+FUNCTION SafeFillCmd : BOOL
+    VAR_INPUT
+        NextState : DINT;
+        PurgeOut : BOOL;
+    END_VAR
+    IF PurgeOut THEN
+        RETURN FALSE;
+    END_IF;
+    RETURN NextState = 1;
+END_FUNCTION
+
+(* Enforce break-before-make mutual exclusion for the discard valve / purge gate. *)
+FUNCTION SafePurgeCmd : BOOL
+    VAR_INPUT
+        NextState : DINT;
+        PurgeEn : BOOL;
+    END_VAR
+    IF NOT PurgeEn THEN
+        RETURN FALSE;
+    END_IF;
+    RETURN NextState = 3;
+END_FUNCTION
+
+(* Execute one deterministic industrial level control scan and update all outputs. *)
+FUNCTION StepLevelCycle : DINT
+    VAR_INPUT
+        Variant : DINT;
+        StartIn : BOOL;
+        StopIn : BOOL;
+        EmergIn : BOOL;
+        ResetIn : BOOL;
+        SilenceIn : BOOL;
+        HighCap : BOOL;
+        PurgeEn : BOOL;
+        LevelPct : DINT;
+        LowS : BOOL;
+        HighS : BOOL;
+        CritS : BOOL;
+    END_VAR
+    VAR_TEMP
+        ResetRise : BOOL;
+        SilenceRise : BOOL;
+        SensorBad : BOOL;
+        NextState : DINT;
+        AlarmCode : DINT;
+        AlarmNow : BOOL;
+        PurgeActive : BOOL;
+    END_VAR
+    ResetRise := ResetIn AND NOT PrevReset;
+    SilenceRise := SilenceIn AND NOT PrevSilence;
+    SensorBad := DetectSensorFault(Variant, LevelPct, LowS, HighS, CritS);
+    NextState := State;
+    IF NOT EmergIn THEN
+        NextState := 5;
+        FaultLatched := TRUE;
+    ELSIF SensorBad THEN
+        NextState := 4;
+        FaultLatched := TRUE;
+    ELSIF State = 5 OR State = 4 OR FaultLatched THEN
+        IF ResetRise THEN
+            FaultLatched := FALSE;
+            IF Variant = 0 AND NOT StopIn THEN
+                NextState := 0;
+            ELSIF Variant = 0 THEN
+                IF StartIn THEN
+                    NextState := EvaluateReservoirNext(2, LevelPct, CritS, HighCap);
+                ELSE
+                    NextState := 0;
+                END_IF;
+            ELSE
+                NextState := EvaluateSiloNext(2, LowS, HighS, CritS, PurgeEn);
+            END_IF;
+        END_IF;
+    ELSIF Variant = 0 THEN
+        IF NOT StopIn THEN
+            NextState := 0;
+        ELSIF State = 0 AND NOT StartIn THEN
+            NextState := 0;
+        ELSE
+            NextState := EvaluateReservoirNext(State, LevelPct, CritS, HighCap);
+        END_IF;
+    ELSE
+        NextState := EvaluateSiloNext(State, LowS, HighS, CritS, PurgeEn);
+    END_IF;
+    PurgeActive := SafePurgeCmd(NextState, PurgeEn OR Variant = 0);
+    PurgeCmd := PurgeActive;
+    FillCmd := SafeFillCmd(NextState, PurgeActive);
+    AlarmCode := 0;
+    IF NextState = 5 OR NextState = 4 OR NextState = 3 THEN
+        AlarmCode := NextState;
+    ELSIF Variant = 1 AND CritS THEN
+        AlarmCode := 6;
+    END_IF;
+    AlarmNow := AlarmCode <> 0;
+    IF NOT AlarmNow THEN
+        BuzzerMuted := FALSE;
+    ELSIF AlarmCode <> PrevAlarmCode THEN
+        BuzzerMuted := FALSE;
+    ELSIF SilenceRise THEN
+        BuzzerMuted := TRUE;
+    END_IF;
+    State := NextState;
+    FillLight := FillCmd;
+    LevelOkLight := NextState = 2 AND NOT AlarmNow;
+    AlarmLight := AlarmNow;
+    Buzzer := AlarmNow AND NOT BuzzerMuted;
+    PrevReset := ResetIn;
+    PrevSilence := SilenceIn;
+    PrevAlarmCode := AlarmCode;
+    RETURN NextState;
+END_FUNCTION
+
+SFC_CHART OB_MAIN (STABILITY := FALSE)
+    INITIAL_STEP Stopped:
+        N: { State := StepLevelCycle(PlantVariant, StartPb, StopPb, EmergencyOk, ResetPb, SilencePb, HighCapacity, EnablePurge, LevelPercent, SensorLow, SensorHigh, SensorCrit); }
+    END_STEP
+    STEP Filling:
+        N: { State := StepLevelCycle(PlantVariant, StartPb, StopPb, EmergencyOk, ResetPb, SilencePb, HighCapacity, EnablePurge, LevelPercent, SensorLow, SensorHigh, SensorCrit); }
+    END_STEP
+    STEP Holding:
+        N: { State := StepLevelCycle(PlantVariant, StartPb, StopPb, EmergencyOk, ResetPb, SilencePb, HighCapacity, EnablePurge, LevelPercent, SensorLow, SensorHigh, SensorCrit); }
+    END_STEP
+    STEP Purging:
+        N: { State := StepLevelCycle(PlantVariant, StartPb, StopPb, EmergencyOk, ResetPb, SilencePb, HighCapacity, EnablePurge, LevelPercent, SensorLow, SensorHigh, SensorCrit); }
+    END_STEP
+    STEP Faulted:
+        N: { State := StepLevelCycle(PlantVariant, StartPb, StopPb, EmergencyOk, ResetPb, SilencePb, HighCapacity, EnablePurge, LevelPercent, SensorLow, SensorHigh, SensorCrit); }
+    END_STEP
+
+    TRANSITION StopToFault FROM Stopped TO Faulted := (NOT EmergencyOk) OR FaultLatched OR (State = 4) OR (State = 5);
+    END_TRANSITION
+    TRANSITION StopToFill FROM Stopped TO Filling := (State = 1);
+    END_TRANSITION
+    TRANSITION StopToHold FROM Stopped TO Holding := (State = 2);
+    END_TRANSITION
+    TRANSITION StopToPurge FROM Stopped TO Purging := (State = 3);
+    END_TRANSITION
+    TRANSITION FillToFault FROM Filling TO Faulted := (State = 4) OR (State = 5);
+    END_TRANSITION
+    TRANSITION FillToHold FROM Filling TO Holding := (State = 2);
+    END_TRANSITION
+    TRANSITION FillToPurge FROM Filling TO Purging := (State = 3);
+    END_TRANSITION
+    TRANSITION FillToStop FROM Filling TO Stopped := (State = 0);
+    END_TRANSITION
+    TRANSITION HoldToFault FROM Holding TO Faulted := (State = 4) OR (State = 5);
+    END_TRANSITION
+    TRANSITION HoldToFill FROM Holding TO Filling := (State = 1);
+    END_TRANSITION
+    TRANSITION HoldToPurge FROM Holding TO Purging := (State = 3);
+    END_TRANSITION
+    TRANSITION HoldToStop FROM Holding TO Stopped := (State = 0);
+    END_TRANSITION
+    TRANSITION PurgeToFault FROM Purging TO Faulted := (State = 4) OR (State = 5);
+    END_TRANSITION
+    TRANSITION PurgeToHold FROM Purging TO Holding := (State = 2);
+    END_TRANSITION
+    TRANSITION PurgeToStop FROM Purging TO Stopped := (State = 0);
+    END_TRANSITION
+    TRANSITION FaultToStop FROM Faulted TO Stopped := (State = 0);
+    END_TRANSITION
+    TRANSITION FaultToHold FROM Faulted TO Holding := (State = 2);
+    END_TRANSITION
+    TRANSITION FaultToFill FROM Faulted TO Filling := (State = 1);
+    END_TRANSITION
+END_SFC_CHART

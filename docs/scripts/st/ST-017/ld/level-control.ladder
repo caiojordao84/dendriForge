@@ -1,0 +1,188 @@
+(* Logical I/O and state memory for ST-017 dual-variant industrial level controller. *)
+VAR_GLOBAL
+    PlantVariant (st_0001) : DINT := 0;
+    StartPb (st_0002) : BOOL := false;
+    StopPb (st_0003) : BOOL := true;
+    EmergencyOk (st_0004) : BOOL := true;
+    ResetPb (st_0005) : BOOL := false;
+    SilencePb (st_0006) : BOOL := false;
+    HighCapacity (st_0007) : BOOL := false;
+    EnablePurge (st_0008) : BOOL := true;
+    LevelPercent (st_0009) : DINT := 50;
+    SensorLow (st_0010) : BOOL := false;
+    SensorHigh (st_0011) : BOOL := false;
+    SensorCrit (st_0012) : BOOL := false;
+    State (st_0013) : DINT := 0;
+    FillCmd (st_0014) : BOOL := false;
+    PurgeCmd (st_0015) : BOOL := false;
+    FillLight (st_0016) : BOOL := false;
+    LevelOkLight (st_0017) : BOOL := false;
+    AlarmLight (st_0018) : BOOL := false;
+    Buzzer (st_0019) : BOOL := false;
+    FaultLatched (st_0020) : BOOL := false;
+    BuzzerMuted (st_0021) : BOOL := false;
+    PrevReset (st_0022) : BOOL := false;
+    PrevSilence (st_0023) : BOOL := false;
+    PrevAlarmCode (st_0024) : DINT := 0;
+END_VAR
+
+(* Copy a typed DINT value for rung state transitions. *)
+STRUCTURED_POU CopyDint (st_0025) KIND FC : DINT
+    VAR_INPUT
+        Val : DINT;
+    END_VAR
+    BEGIN
+        #st_0026: RETURN Val;
+END_STRUCTURED_POU
+
+(* Evaluate Reservoir (Variant 0) next state with configurable hysteresis and early RETURN. *)
+STRUCTURED_POU EvaluateReservoirNext (st_0033) KIND FC : DINT
+    VAR_INPUT
+        CurState : DINT;
+        LevelPct : DINT;
+        CritS : BOOL;
+        HighCap : BOOL;
+    END_VAR
+    VAR_TEMP
+        LowTh (st_0034) : DINT;
+        HighTh (st_0035) : DINT;
+        MaxTh (st_0036) : DINT;
+    END_VAR
+    BEGIN
+        #st_0037: LowTh := 25;
+        #st_0038: HighTh := 75;
+        #st_0039: MaxTh := 90;
+        #st_0043: IF HighCap THEN
+            #st_0040: LowTh := 35;
+            #st_0041: HighTh := 85;
+            #st_0042: MaxTh := 92;
+        END_IF;
+        #st_0045: IF LevelPct >= MaxTh OR CritS THEN
+            #st_0044: RETURN 3;
+        END_IF;
+        #st_0047: IF CurState == 3 AND LevelPct > HighTh THEN
+            #st_0046: RETURN 3;
+        END_IF;
+        #st_0049: IF LevelPct < LowTh THEN
+            #st_0048: RETURN 1;
+        END_IF;
+        #st_0051: IF LevelPct >= HighTh THEN
+            #st_0050: RETURN 2;
+        END_IF;
+        #st_0053: IF CurState == 1 THEN
+            #st_0052: RETURN 1;
+        END_IF;
+        #st_0054: RETURN 2;
+END_STRUCTURED_POU
+
+(* Evaluate Port Grain Silo (Variant 1) next state over 3 discrete floats with early RETURN. *)
+STRUCTURED_POU EvaluateSiloNext (st_0055) KIND FC : DINT
+    VAR_INPUT
+        CurState : DINT;
+        LowS : BOOL;
+        HighS : BOOL;
+        CritS : BOOL;
+        PurgeEn : BOOL;
+    END_VAR
+    BEGIN
+        #st_0057: IF CritS AND PurgeEn THEN
+            #st_0056: RETURN 3;
+        END_IF;
+        #st_0059: IF CurState == 3 AND HighS AND PurgeEn THEN
+            #st_0058: RETURN 3;
+        END_IF;
+        #st_0061: IF NOT LowS THEN
+            #st_0060: RETURN 1;
+        END_IF;
+        #st_0063: IF HighS THEN
+            #st_0062: RETURN 2;
+        END_IF;
+        #st_0065: IF CurState == 1 THEN
+            #st_0064: RETURN 1;
+        END_IF;
+        #st_0066: RETURN 2;
+END_STRUCTURED_POU
+
+NETWORK OB_MAIN
+    VAR
+        ResetRise : BOOL := false;
+        SilenceRise : BOOL := false;
+        SensorBad : BOOL := false;
+        JustReset : BOOL := false;
+        NewAlarmClass : BOOL := false;
+        EvalBase : DINT := 0;
+        NextState : DINT := 0;
+        AlarmCode : DINT := 0;
+    END_VAR
+
+    RUNG 1 (reset_edge): | | ResetPb @(0,0) -- |/| PrevReset @(0,1) -- ( ) ResetRise @(0,2);
+    RUNG 2 (silence_edge): | | SilencePb @(0,0) -- |/| PrevSilence @(0,1) -- ( ) SilenceRise @(0,2);
+    RUNG 3 (sensor_fault_detect):
+        BRANCH @(0,0) {
+            | | SensorHigh @(0,0) -- |/| SensorLow @(0,1) ||
+            | | SensorCrit @(1,0) -- BRANCH @(1,1) { |/| SensorHigh @(1,1) || |/| SensorLow @(2,1) } ||
+            CMP EQ(PlantVariant, 0) @(2,0) -- BRANCH @(2,1) { CMP LT(LevelPercent, 0) @(2,1) || CMP GT(LevelPercent, 100) @(3,1) }
+        } -- ( ) SensorBad @(0,2);
+    RUNG 4 (fault_latch_set):
+        BRANCH @(0,0) { |/| EmergencyOk @(0,0) || | | SensorBad @(1,0) } -- (S) FaultLatched @(0,1);
+    RUNG 5 (fault_state_emergency): |/| EmergencyOk @(0,0) -- CALL CopyDint (5) => NextState @(0,1);
+    RUNG 6 (fault_state_sensor): | | EmergencyOk @(0,0) -- | | SensorBad @(0,1) -- CALL CopyDint (4) => NextState @(0,2);
+    RUNG 7 (fault_hold_latched):
+        | | EmergencyOk @(0,0) -- |/| SensorBad @(0,1) -- | | FaultLatched @(0,2) -- |/| ResetRise @(0,3) --
+        CALL CopyDint (State) => NextState @(0,4);
+    RUNG 8 (fault_latch_reset):
+        | | EmergencyOk @(0,0) -- |/| SensorBad @(0,1) -- | | FaultLatched @(0,2) -- | | ResetRise @(0,3) --
+        (R) FaultLatched @(0,4) -- ( ) JustReset @(0,5);
+    RUNG 9 (eval_base_normal): |/| JustReset @(0,0) -- CALL CopyDint (State) => EvalBase @(0,1);
+    RUNG 10 (eval_base_reset): | | JustReset @(0,0) -- CALL CopyDint (2) => EvalBase @(0,1);
+    RUNG 11 (reservoir_stopped):
+        | | EmergencyOk @(0,0) -- |/| SensorBad @(0,1) -- |/| FaultLatched @(0,2) -- CMP EQ(PlantVariant, 0) @(0,3) --
+        BRANCH @(0,4) {
+            |/| StopPb @(0,4) ||
+            CMP EQ(State, 0) @(1,4) -- |/| StartPb @(1,5) ||
+            | | JustReset @(2,4) -- |/| StartPb @(2,5)
+        } -- CALL CopyDint (0) => NextState @(0,6);
+    RUNG 12 (reservoir_auto):
+        | | EmergencyOk @(0,0) -- |/| SensorBad @(0,1) -- |/| FaultLatched @(0,2) -- CMP EQ(PlantVariant, 0) @(0,3) --
+        | | StopPb @(0,4) --
+        BRANCH @(0,5) {
+            |/| JustReset @(0,5) -- BRANCH @(0,6) { CMP NE(State, 0) @(0,6) || | | StartPb @(1,6) } ||
+            | | JustReset @(2,5) -- | | StartPb @(2,6)
+        } -- CALL EvaluateReservoirNext (EvalBase, LevelPercent, SensorCrit, HighCapacity) => NextState @(0,7);
+    RUNG 13 (silo_auto):
+        | | EmergencyOk @(0,0) -- |/| SensorBad @(0,1) -- |/| FaultLatched @(0,2) -- CMP NE(PlantVariant, 0) @(0,3) --
+        CALL EvaluateSiloNext (EvalBase, SensorLow, SensorHigh, SensorCrit, EnablePurge) => NextState @(0,4);
+    RUNG 14 (commit_state): CALL CopyDint (NextState) => State @(0,0);
+    RUNG 15 (purge_interlock):
+        CMP EQ(State, 3) @(0,0) --
+        BRANCH @(0,1) { | | EnablePurge @(0,1) || CMP EQ(PlantVariant, 0) @(1,1) } --
+        ( ) PurgeCmd @(0,2);
+    RUNG 16 (fill_interlock): CMP EQ(State, 1) @(0,0) -- |/| PurgeCmd @(0,1) -- ( ) FillCmd @(0,2);
+    RUNG 17 (fill_lamp): | | FillCmd @(0,0) -- ( ) FillLight @(0,1);
+    RUNG 18 (alarm_lamp):
+        BRANCH @(0,0) {
+            CMP EQ(State, 3) @(0,0) ||
+            CMP EQ(State, 4) @(1,0) ||
+            CMP EQ(State, 5) @(2,0) ||
+            CMP EQ(PlantVariant, 1) @(3,0) -- | | SensorCrit @(3,1)
+        } -- ( ) AlarmLight @(0,2);
+    RUNG 19 (level_ok_lamp): CMP EQ(State, 2) @(0,0) -- |/| AlarmLight @(0,1) -- ( ) LevelOkLight @(0,2);
+    RUNG 20 (alarm_code_none): |/| AlarmLight @(0,0) -- CALL CopyDint (0) => AlarmCode @(0,1);
+    RUNG 21 (alarm_code_state):
+        | | AlarmLight @(0,0) --
+        BRANCH @(0,1) { CMP EQ(State, 3) @(0,1) || CMP EQ(State, 4) @(1,1) || CMP EQ(State, 5) @(2,1) } --
+        CALL CopyDint (State) => AlarmCode @(0,2);
+    RUNG 22 (alarm_code_silo_crit):
+        | | AlarmLight @(0,0) -- CMP EQ(PlantVariant, 1) @(0,1) -- | | SensorCrit @(0,2) --
+        CMP NE(State, 3) @(0,3) -- CMP NE(State, 4) @(0,4) -- CMP NE(State, 5) @(0,5) --
+        CALL CopyDint (6) => AlarmCode @(0,6);
+    RUNG 23 (alarm_class_changed): CMP NE(AlarmCode, PrevAlarmCode) @(0,0) -- ( ) NewAlarmClass @(0,1);
+    RUNG 24 (buzzer_unmute):
+        BRANCH @(0,0) { |/| AlarmLight @(0,0) || | | NewAlarmClass @(1,0) } -- (R) BuzzerMuted @(0,1);
+    RUNG 25 (buzzer_mute_latch):
+        | | AlarmLight @(0,0) -- |/| NewAlarmClass @(0,1) -- | | SilenceRise @(0,2) -- (S) BuzzerMuted @(0,3);
+    RUNG 26 (buzzer_drive): | | AlarmLight @(0,0) -- |/| BuzzerMuted @(0,1) -- ( ) Buzzer @(0,2);
+    RUNG 27 (save_reset_prev): | | ResetPb @(0,0) -- ( ) PrevReset @(0,1);
+    RUNG 28 (save_silence_prev): | | SilencePb @(0,0) -- ( ) PrevSilence @(0,1);
+    RUNG 29 (save_alarm_prev): CALL CopyDint (AlarmCode) => PrevAlarmCode @(0,0);
+END_NETWORK

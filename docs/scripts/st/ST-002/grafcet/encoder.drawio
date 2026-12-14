@@ -16,7 +16,7 @@
             <mxGeometry as="geometry" x="345" y="130" width="108" height="58" />
           </mxCell>
         </object>
-        <object id="WaitLow_action" label="When LoadPosition: apply the bounded preset and clear status.&#10;When Publish: latch the frame from Position and Status." kind="action" onEntry="" scan="PresetAndTransmit">
+        <object id="WaitLow_action" label="When LoadPosition: apply the bounded preset and clear status.&#10;When Publish: latch the frame from Position and Status." kind="action" onScan="PresetAndTransmit()">
           <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;fillColor=#e8f5f0;strokeColor=#518772;align=left;spacingLeft=8;">
             <mxGeometry as="geometry" x="515" y="127" width="515" height="68" />
           </mxCell>
@@ -31,7 +31,7 @@
             <mxGeometry as="geometry" x="345" y="330" width="108" height="58" />
           </mxCell>
         </object>
-        <object id="WaitRise_action" label="When LoadPosition: apply the bounded preset and clear status.&#10;When Publish: latch the frame from Position and Status." kind="action" onEntry="" scan="PresetAndTransmit">
+        <object id="WaitRise_action" label="When LoadPosition: apply the bounded preset and clear status.&#10;When Publish: latch the frame from Position and Status." kind="action" onScan="PresetAndTransmit()">
           <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;fillColor=#e8f5f0;strokeColor=#518772;align=left;spacingLeft=8;">
             <mxGeometry as="geometry" x="515" y="327" width="515" height="68" />
           </mxCell>
@@ -46,7 +46,7 @@
             <mxGeometry as="geometry" x="345" y="540" width="108" height="58" />
           </mxCell>
         </object>
-        <object id="High_action" label="On activation, unless LoadPosition: count one edge using B.&#10;When LoadPosition: apply the bounded preset and clear status.&#10;When Publish: latch the frame from Position and Status." kind="action" onEntry="SampleEdge" scan="PresetAndTransmit">
+        <object id="High_action" label="On activation, unless LoadPosition: count one edge using B.&#10;When LoadPosition: apply the bounded preset and clear status.&#10;When Publish: latch the frame from Position and Status." kind="action" onEntry="SampleEdge()" onScan="PresetAndTransmit()">
           <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;fillColor=#e8f5f0;strokeColor=#518772;align=left;spacingLeft=8;">
             <mxGeometry as="geometry" x="515" y="537" width="515" height="68" />
           </mxCell>
@@ -56,7 +56,7 @@
             <mxGeometry as="geometry" relative="1" />
           </mxCell>
         </object>
-        <object id="Arm" label="" kind="transition" channelA="0">
+        <object id="Arm" label="" kind="transition" receptivity="ChannelA == 0">
           <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;fillColor=#284e64;strokeColor=#284e64;">
             <mxGeometry as="geometry" x="371" y="235" width="54" height="7" />
           </mxCell>
@@ -74,7 +74,7 @@
             <mxGeometry as="geometry" relative="1" />
           </mxCell>
         </object>
-        <object id="Sample" label="" kind="transition" channelA="1">
+        <object id="Sample" label="" kind="transition" receptivity="ChannelA == 1">
           <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;fillColor=#284e64;strokeColor=#284e64;">
             <mxGeometry as="geometry" x="371" y="445" width="54" height="7" />
           </mxCell>
@@ -92,7 +92,7 @@
             <mxGeometry as="geometry" relative="1" />
           </mxCell>
         </object>
-        <object id="Rearm" label="" kind="transition" channelA="0">
+        <object id="Rearm" label="" kind="transition" receptivity="ChannelA == 0">
           <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;fillColor=#284e64;strokeColor=#284e64;">
             <mxGeometry as="geometry" x="155" y="450" width="54" height="7" />
           </mxCell>

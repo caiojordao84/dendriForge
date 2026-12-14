@@ -73,9 +73,9 @@ reativação e alteração de polaridade. Os tempos do CSV estão em
 microssegundos.
 
 ```sh
-cat docs/scripts/st/ST-001/st/andon.decl.st.inc docs/scripts/st/ST-001/st/andon.body.st.inc > docs/scripts/st/ST-001/st/andon.st
+python3 docs/scripts/st/oracles/run_001.py --compose
 cargo +1.100.0 build --offline --locked -p dendri-cli --bin dendri
-cargo +1.100.0 test --offline --locked -p dendri-sync --test cross_language_contracts st_001_andon
+cargo +1.100.0 test --offline --locked -p dendri-sync --test st_bank_contracts st_001_andon
 python3 docs/scripts/st/oracles/run_001.py
 ```
 
@@ -101,5 +101,5 @@ O teste abaixo reproduz a divergência e está marcado como ignorado na
 execução normal da suíte.
 
 ```sh
-cargo +1.100.0 test --offline --locked -p dendri-sync --test cross_language_contracts st_001_andon_sfc_projected_as_st_preserves_step_state_on_vm -- --ignored
+cargo +1.100.0 test --offline --locked -p dendri-sync --test st_bank_contracts st_001_andon_sfc_projected_as_st_preserves_step_state_on_vm -- --ignored
 ```

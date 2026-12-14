@@ -1,0 +1,325 @@
+[project]
+asl_version = "0.0.1"
+requires = ["asl-core@1"]
+name = "Contract_calibration"
+author = ""
+description = ""
+
+[[boards]]
+id = "calibration"
+profile = "plc-1200-open-1214"
+authoring_language = "st"
+execution = "plc_scan"
+scan_period_us = 10000
+
+[boards.layout]
+x = 0.0
+y = 0.0
+rotation = 0
+mirror_x = false
+mirror_y = false
+
+[boards.program]
+imports = ["std.iec.math"]
+
+[[boards.program.data]]
+id = "st_0001"
+name = "Raw"
+scope = "var"
+
+[boards.program.data.ty]
+kind = "scalar"
+
+[boards.program.data.ty.ty]
+name = "dint"
+
+[[boards.program.data]]
+id = "st_0002"
+name = "Compact"
+scope = "var"
+
+[boards.program.data.ty]
+kind = "scalar"
+
+[boards.program.data.ty.ty]
+name = "bool"
+
+[[boards.program.data]]
+id = "st_0003"
+name = "Enable"
+scope = "var"
+
+[boards.program.data.ty]
+kind = "scalar"
+
+[boards.program.data.ty.ty]
+name = "bool"
+
+[[boards.program.data]]
+id = "st_0004"
+name = "UnderRange"
+scope = "var"
+
+[boards.program.data.ty]
+kind = "scalar"
+
+[boards.program.data.ty.ty]
+name = "bool"
+
+[[boards.program.data]]
+id = "st_0005"
+name = "OverRange"
+scope = "var"
+
+[boards.program.data.ty]
+kind = "scalar"
+
+[boards.program.data.ty.ty]
+name = "bool"
+
+[[boards.program.data]]
+id = "st_0006"
+name = "PressureBar"
+scope = "var"
+
+[boards.program.data.ty]
+kind = "scalar"
+
+[boards.program.data.ty.ty]
+name = "real"
+
+[[boards.program.data]]
+id = "st_0007"
+name = "FrequencyHz"
+scope = "var"
+
+[boards.program.data.ty]
+kind = "scalar"
+
+[boards.program.data.ty.ty]
+name = "lreal"
+
+[[boards.program.data]]
+id = "st_0008"
+name = "DriveCode"
+scope = "var"
+
+[boards.program.data.ty]
+kind = "scalar"
+
+[boards.program.data.ty.ty]
+name = "dint"
+
+[[boards.program.pous]]
+id = "st_0009"
+name = "OB_MAIN"
+body_kind = "statements"
+
+[boards.program.pous.kind]
+pou_kind = "ob"
+
+[boards.program.pous.kind.ob]
+type = "main"
+
+[[boards.program.pous.locals]]
+id = "st_0010"
+name = "ClampedRaw"
+scope = "var"
+
+[boards.program.pous.locals.ty]
+kind = "scalar"
+
+[boards.program.pous.locals.ty.ty]
+name = "dint"
+
+[[boards.program.pous.locals]]
+id = "st_0011"
+name = "Span"
+scope = "var"
+
+[boards.program.pous.locals.ty]
+kind = "scalar"
+
+[boards.program.pous.locals.ty.ty]
+name = "dint"
+
+[[boards.program.pous.locals]]
+id = "st_0012"
+name = "OffsetCounts"
+scope = "var"
+
+[boards.program.pous.locals.ty]
+kind = "scalar"
+
+[boards.program.pous.locals.ty.ty]
+name = "dint"
+
+[[boards.program.pous.locals]]
+id = "st_0013"
+name = "Fraction"
+scope = "var"
+
+[boards.program.pous.locals.ty]
+kind = "scalar"
+
+[boards.program.pous.locals.ty.ty]
+name = "lreal"
+
+[[boards.program.pous.body]]
+kind = "assign"
+id = "st_0014"
+target = "UnderRange"
+value = "Raw < 4000"
+
+[[boards.program.pous.body]]
+kind = "assign"
+id = "st_0015"
+target = "OverRange"
+value = "Raw > 20000"
+
+[[boards.program.pous.body]]
+kind = "assign"
+id = "st_0016"
+target = "ClampedRaw"
+value = "LIMIT(4000, Raw, 20000)"
+
+[[boards.program.pous.body]]
+kind = "if"
+id = "st_0019"
+condition = "Compact"
+
+[[boards.program.pous.body.then_body]]
+kind = "assign"
+id = "st_0017"
+target = "Span"
+value = "4095"
+
+[[boards.program.pous.body.else_body]]
+kind = "assign"
+id = "st_0018"
+target = "Span"
+value = "27648"
+
+[[boards.program.pous.body]]
+kind = "assign"
+id = "st_0020"
+target = "OffsetCounts"
+value = "ClampedRaw - 4000"
+
+[[boards.program.pous.body]]
+kind = "assign"
+id = "st_0021"
+target = "Fraction"
+value = "DINT_TO_LREAL(OffsetCounts) / 16000.0"
+
+[[boards.program.pous.body]]
+kind = "assign"
+id = "st_0022"
+target = "PressureBar"
+value = "LREAL_TO_REAL(Fraction * 10.0)"
+
+[[boards.program.pous.body]]
+kind = "if"
+id = "st_0027"
+condition = "Enable"
+
+[[boards.program.pous.body.then_body]]
+kind = "assign"
+id = "st_0023"
+target = "FrequencyHz"
+value = "Fraction * 50.0"
+
+[[boards.program.pous.body.then_body]]
+kind = "assign"
+id = "st_0024"
+target = "DriveCode"
+value = "(OffsetCounts * Span + 8000) / 16000"
+
+[[boards.program.pous.body.else_body]]
+kind = "assign"
+id = "st_0025"
+target = "FrequencyHz"
+value = "0.0"
+
+[[boards.program.pous.body.else_body]]
+kind = "assign"
+id = "st_0026"
+target = "DriveCode"
+value = "0"
+
+[[boards.comments]]
+id = "c_0001"
+placement = "leading"
+text = " Pressure transmitter, 4 to 20 mA in microamps, and two drive profiles. "
+
+[boards.comments.anchor]
+kind = "node"
+id = "st_0001"
+
+[boards.comments.origin]
+language = "st"
+style = "paren_block"
+
+[[boards.comments]]
+id = "c_0002"
+placement = "leading"
+text = " Check the original reading. Saturation would hide both range faults. "
+
+[boards.comments.anchor]
+kind = "node"
+id = "st_0014"
+
+[boards.comments.origin]
+language = "st"
+style = "paren_block"
+
+[[boards.comments]]
+id = "c_0003"
+placement = "leading"
+text = " Select the output span before using it, even on a live profile change. "
+
+[boards.comments.anchor]
+kind = "node"
+id = "st_0019"
+
+[boards.comments.origin]
+language = "st"
+style = "paren_block"
+
+[[boards.comments]]
+id = "c_0004"
+placement = "leading"
+text = " The pressure display stays active while the drive is disabled. "
+
+[boards.comments.anchor]
+kind = "node"
+id = "st_0020"
+
+[boards.comments.origin]
+language = "st"
+style = "paren_block"
+
+[[boards.comments]]
+id = "c_0005"
+placement = "leading"
+text = " Add half the input span to round ties up before integer division. "
+
+[boards.comments.anchor]
+kind = "node"
+id = "st_0024"
+
+[boards.comments.origin]
+language = "st"
+style = "paren_block"
+
+[boards.presentation]
+eol_style = "lf"
+
+[boards.presentation.blank_lines_before]
+st_0004 = 1
+st_0009 = 1
+st_0027 = 1
+
+[boards.presentation.origin_files]
+
+[boards.presentation.node_coords]

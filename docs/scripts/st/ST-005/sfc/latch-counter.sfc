@@ -1,0 +1,103 @@
+// Retained alarm (SR), reset-dominant run (RS), edge detection, and CTU counting in SFC.
+VAR_GLOBAL
+    StartBtn : BOOL := FALSE;
+    StopBtn : BOOL := FALSE;
+    AlarmTrip : BOOL := FALSE;
+    AlarmAck : BOOL := FALSE;
+    PartSensor : BOOL := FALSE;
+    CountReset : BOOL := FALSE;
+    BatchLimit : DINT := 3;
+
+    PressEdge : R_TRIG;
+    ReleaseEdge : F_TRIG;
+    AlarmLatch : SR;
+    RunLatch : RS;
+    PressCounter : CTU;
+
+    AlarmActive : BOOL := FALSE;
+    MotorRun : BOOL := FALSE;
+    CountPulse : BOOL := FALSE;
+    ReleasePulse : BOOL := FALSE;
+    BatchReached : BOOL := FALSE;
+    BatchCount : DINT := 0;
+END_VAR
+
+VAR_GLOBAL RETAIN
+    RetainedTotal : DINT := 0;
+    ReleaseCount : DINT := 0;
+END_VAR
+
+FUNCTION IncIf : DINT
+    VAR_INPUT
+        Current : DINT;
+        Enable : BOOL;
+    END_VAR
+    IF Enable THEN
+        RETURN Current + 1;
+    ELSE
+        RETURN Current;
+    END_IF;
+END_FUNCTION
+
+SFC_CHART OB_MAIN (STABILITY := FALSE)
+    INITIAL_STEP Idle:
+        N: {
+            AlarmLatch(S1 := AlarmTrip, R := AlarmAck);
+            RunLatch(S := StartBtn AND (NOT AlarmLatch.Q1), R1 := StopBtn OR AlarmLatch.Q1);
+            PressEdge(CLK := PartSensor);
+            ReleaseEdge(CLK := PartSensor);
+            CountPulse := PressEdge.Q AND RunLatch.Q1;
+            ReleasePulse := ReleaseEdge.Q AND RunLatch.Q1;
+            PressCounter(CU := CountPulse, R := CountReset, PV := BatchLimit);
+            RetainedTotal := IncIf(RetainedTotal, CountPulse);
+            ReleaseCount := IncIf(ReleaseCount, ReleasePulse);
+            AlarmActive := AlarmLatch.Q1;
+            MotorRun := RunLatch.Q1;
+            BatchReached := PressCounter.Q;
+            BatchCount := PressCounter.CV;
+        }
+    END_STEP
+
+    STEP Running:
+        N: {
+            AlarmLatch(S1 := AlarmTrip, R := AlarmAck);
+            RunLatch(S := StartBtn AND (NOT AlarmLatch.Q1), R1 := StopBtn OR AlarmLatch.Q1);
+            PressEdge(CLK := PartSensor);
+            ReleaseEdge(CLK := PartSensor);
+            CountPulse := PressEdge.Q AND RunLatch.Q1;
+            ReleasePulse := ReleaseEdge.Q AND RunLatch.Q1;
+            PressCounter(CU := CountPulse, R := CountReset, PV := BatchLimit);
+            RetainedTotal := IncIf(RetainedTotal, CountPulse);
+            ReleaseCount := IncIf(ReleaseCount, ReleasePulse);
+            AlarmActive := AlarmLatch.Q1;
+            MotorRun := RunLatch.Q1;
+            BatchReached := PressCounter.Q;
+            BatchCount := PressCounter.CV;
+        }
+    END_STEP
+
+    STEP Alarmed:
+        N: {
+            AlarmLatch(S1 := AlarmTrip, R := AlarmAck);
+            RunLatch(S := StartBtn AND (NOT AlarmLatch.Q1), R1 := StopBtn OR AlarmLatch.Q1);
+            PressEdge(CLK := PartSensor);
+            ReleaseEdge(CLK := PartSensor);
+            CountPulse := PressEdge.Q AND RunLatch.Q1;
+            ReleasePulse := ReleaseEdge.Q AND RunLatch.Q1;
+            PressCounter(CU := CountPulse, R := CountReset, PV := BatchLimit);
+            RetainedTotal := IncIf(RetainedTotal, CountPulse);
+            ReleaseCount := IncIf(ReleaseCount, ReleasePulse);
+            AlarmActive := AlarmLatch.Q1;
+            MotorRun := RunLatch.Q1;
+            BatchReached := PressCounter.Q;
+            BatchCount := PressCounter.CV;
+        }
+    END_STEP
+
+    TRANSITION TripFromIdle FROM Idle TO Alarmed := AlarmTrip; END_TRANSITION
+    TRANSITION StartFromIdle FROM Idle TO Running := (NOT AlarmTrip) AND ((NOT AlarmActive) OR AlarmAck) AND StartBtn AND (NOT StopBtn); END_TRANSITION
+    TRANSITION TripFromRunning FROM Running TO Alarmed := AlarmTrip; END_TRANSITION
+    TRANSITION StopFromRunning FROM Running TO Idle := (NOT AlarmTrip) AND StopBtn; END_TRANSITION
+    TRANSITION ClearToRunning FROM Alarmed TO Running := (NOT AlarmTrip) AND AlarmAck AND StartBtn AND (NOT StopBtn); END_TRANSITION
+    TRANSITION ClearToIdle FROM Alarmed TO Idle := (NOT AlarmTrip) AND AlarmAck AND ((NOT StartBtn) OR StopBtn); END_TRANSITION
+END_SFC_CHART

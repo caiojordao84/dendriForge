@@ -1,0 +1,73 @@
+// Logical I/O and timer instances for a cyclic star-delta starter.
+VAR_GLOBAL
+    StartCmd : BOOL := FALSE;
+    EmergencyOk : BOOL := TRUE;
+    HornTime : TIME := T#500ms;
+    StarTime : TIME := T#3000ms;
+    DeadTime : TIME := T#200ms;
+    FanTime : TIME := T#2000ms;
+
+    HornTimer : TP;
+    StarTimer : TON;
+    DeltaTimer : TON;
+    FanTimer : TOF;
+
+    MainContactor : BOOL := FALSE;
+    StarContactor : BOOL := FALSE;
+    DeltaContactor : BOOL := FALSE;
+    WarningHorn : BOOL := FALSE;
+    CoolingFan : BOOL := FALSE;
+    HornElapsed : TIME := T#0ms;
+    StarElapsed : TIME := T#0ms;
+    DeltaElapsed : TIME := T#0ms;
+    FanElapsed : TIME := T#0ms;
+END_VAR
+
+// Expose timer elapsed values cleanly on dedicated output rungs.
+STRUCTURED_POU CopyTime (copy_time) KIND FC : TIME
+    VAR_INPUT
+        Value : TIME;
+    END_VAR
+    BEGIN
+        RETURN Value;
+END_STRUCTURED_POU
+
+NETWORK OB_MAIN
+    VAR
+        RunEnabled : BOOL;
+        StarDone : BOOL;
+        DeltaDone : BOOL;
+    END_VAR
+
+    RUNG 1 (enable): | | StartCmd @(0,0) -- | | EmergencyOk @(0,1) --
+        CMP GT (StarTime, T#0ms) @(0,2) -- CMP GT (DeadTime, T#0ms) @(0,3) --
+        CMP GE (HornTime, T#0ms) @(0,4) -- CMP GE (FanTime, T#0ms) @(0,5) --
+        ( ) RunEnabled @(0,6);
+
+    RUNG 2 (horn): | | RunEnabled @(0,0) -- FB TP HornTimer(PT := HornTime) @(0,1) --
+        ( ) WarningHorn @(0,2);
+
+    RUNG 3 (star_timer): | | RunEnabled @(0,0) -- FB TON StarTimer(PT := StarTime) @(0,1) --
+        ( ) StarDone @(0,2);
+
+    RUNG 4 (delta_timer): | | RunEnabled @(0,0) --
+        FB TON DeltaTimer(PT := StarTime + DeadTime) @(0,1) --
+        ( ) DeltaDone @(0,2);
+
+    RUNG 5 (main_contactor): | | RunEnabled @(0,0) -- ( ) MainContactor @(0,1);
+
+    RUNG 6 (star_contactor): | | RunEnabled @(0,0) -- |/| StarDone @(0,1) --
+        ( ) StarContactor @(0,2);
+
+    RUNG 7 (delta_contactor): | | RunEnabled @(0,0) -- | | StarDone @(0,1) --
+        | | DeltaDone @(0,2) -- |/| StarContactor @(0,3) --
+        ( ) DeltaContactor @(0,4);
+
+    RUNG 8 (fan_timer): | | MainContactor @(0,0) -- FB TOF FanTimer(PT := FanTime) @(0,1) --
+        ( ) CoolingFan @(0,2);
+
+    RUNG 9 (horn_et): CALL CopyTime (HornTimer.ET) => HornElapsed @(0,0);
+    RUNG 10 (star_et): CALL CopyTime (StarTimer.ET) => StarElapsed @(0,0);
+    RUNG 11 (delta_et): CALL CopyTime (DeltaTimer.ET) => DeltaElapsed @(0,0);
+    RUNG 12 (fan_et): CALL CopyTime (FanTimer.ET) => FanElapsed @(0,0);
+END_NETWORK

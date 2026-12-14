@@ -1,0 +1,401 @@
+<?xml version='1.0' encoding='utf-8'?>
+<mxfile host="app.diagrams.net">
+  <diagram id="st004-cfc" name="Star-Delta CFC">
+    <mxGraphModel grid="1" gridSize="10" page="1">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <object id="n1" label="StartCmd" kind="source" variable="StartCmd" initial="FALSE">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="40" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="n2" label="EmergencyOk" kind="source" variable="EmergencyOk" initial="TRUE">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="130" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="n3" label="HornTime" kind="source" variable="HornTime" initial="T#500ms">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="220" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="n4" label="StarTime" kind="source" variable="StarTime" initial="T#3000ms">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="310" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="n5" label="DeadTime" kind="source" variable="DeadTime" initial="T#200ms">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="400" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="n6" label="FanTime" kind="source" variable="FanTime" initial="T#2000ms">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="490" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="n7" label="Now" kind="source" variable="Now" initial="T#0ms">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="580" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="n8" label="T#0ms" kind="source" variable="T#0ms" initial="T#0ms">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="30" y="670" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="n9" label="GT" kind="block" operator="GT" order="1">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="250" y="40" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e10" label="" kind="wire" port="IN1">
+          <mxCell edge="1" parent="1" source="n4" target="n9" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e11" label="" kind="wire" port="IN2">
+          <mxCell edge="1" parent="1" source="n8" target="n9" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n12" label="GT" kind="block" operator="GT" order="2">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="250" y="130" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e13" label="" kind="wire" port="IN1">
+          <mxCell edge="1" parent="1" source="n5" target="n12" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e14" label="" kind="wire" port="IN2">
+          <mxCell edge="1" parent="1" source="n8" target="n12" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n15" label="GE" kind="block" operator="GE" order="3">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="250" y="220" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e16" label="" kind="wire" port="IN1">
+          <mxCell edge="1" parent="1" source="n3" target="n15" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e17" label="" kind="wire" port="IN2">
+          <mxCell edge="1" parent="1" source="n8" target="n15" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n18" label="GE" kind="block" operator="GE" order="4">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="250" y="310" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e19" label="" kind="wire" port="IN1">
+          <mxCell edge="1" parent="1" source="n6" target="n18" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e20" label="" kind="wire" port="IN2">
+          <mxCell edge="1" parent="1" source="n8" target="n18" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n21" label="ADD_TIME" kind="block" operator="ADD_TIME" order="5">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="250" y="400" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e22" label="" kind="wire" port="IN1">
+          <mxCell edge="1" parent="1" source="n4" target="n21" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e23" label="" kind="wire" port="IN2">
+          <mxCell edge="1" parent="1" source="n5" target="n21" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n24" label="AND" kind="block" operator="AND" order="6">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="250" y="490" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e25" label="" kind="wire" port="IN1">
+          <mxCell edge="1" parent="1" source="n9" target="n24" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e26" label="" kind="wire" port="IN2">
+          <mxCell edge="1" parent="1" source="n12" target="n24" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e27" label="" kind="wire" port="IN3">
+          <mxCell edge="1" parent="1" source="n15" target="n24" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e28" label="" kind="wire" port="IN4">
+          <mxCell edge="1" parent="1" source="n18" target="n24" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n29" label="AND" kind="block" operator="AND" order="7">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="250" y="580" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e30" label="" kind="wire" port="IN1">
+          <mxCell edge="1" parent="1" source="n1" target="n29" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e31" label="" kind="wire" port="IN2">
+          <mxCell edge="1" parent="1" source="n2" target="n29" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e32" label="" kind="wire" port="IN3">
+          <mxCell edge="1" parent="1" source="n24" target="n29" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n33" label="TP" kind="block" operator="TP" order="8" instance="HornTimer" outputs="Q,ET">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="250" y="670" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e34" label="" kind="wire" port="IN">
+          <mxCell edge="1" parent="1" source="n29" target="n33" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e35" label="" kind="wire" port="PT">
+          <mxCell edge="1" parent="1" source="n3" target="n33" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e36" label="" kind="wire" port="Now">
+          <mxCell edge="1" parent="1" source="n7" target="n33" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n37" label="TON" kind="block" operator="TON" order="9" instance="StarTimer" outputs="Q,ET">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="250" y="760" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e38" label="" kind="wire" port="IN">
+          <mxCell edge="1" parent="1" source="n29" target="n37" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e39" label="" kind="wire" port="PT">
+          <mxCell edge="1" parent="1" source="n4" target="n37" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e40" label="" kind="wire" port="Now">
+          <mxCell edge="1" parent="1" source="n7" target="n37" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n41" label="TON" kind="block" operator="TON" order="10" instance="DeltaTimer" outputs="Q,ET">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="250" y="850" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e42" label="" kind="wire" port="IN">
+          <mxCell edge="1" parent="1" source="n29" target="n41" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e43" label="" kind="wire" port="PT">
+          <mxCell edge="1" parent="1" source="n21" target="n41" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e44" label="" kind="wire" port="Now">
+          <mxCell edge="1" parent="1" source="n7" target="n41" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n45" label="TOF" kind="block" operator="TOF" order="11" instance="FanTimer" outputs="Q,ET">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="250" y="940" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e46" label="" kind="wire" port="IN">
+          <mxCell edge="1" parent="1" source="n29" target="n45" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e47" label="" kind="wire" port="PT">
+          <mxCell edge="1" parent="1" source="n6" target="n45" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e48" label="" kind="wire" port="Now">
+          <mxCell edge="1" parent="1" source="n7" target="n45" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n49" label="NOT" kind="block" operator="NOT" order="12">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="250" y="1030" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e50" label="" kind="wire" port="IN" outPort="Q">
+          <mxCell edge="1" parent="1" source="n37" target="n49" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n51" label="AND" kind="block" operator="AND" order="13">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="250" y="1120" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e52" label="" kind="wire" port="IN1">
+          <mxCell edge="1" parent="1" source="n29" target="n51" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e53" label="" kind="wire" port="IN2">
+          <mxCell edge="1" parent="1" source="n49" target="n51" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n54" label="NOT" kind="block" operator="NOT" order="14">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="250" y="1210" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e55" label="" kind="wire" port="IN">
+          <mxCell edge="1" parent="1" source="n51" target="n54" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n56" label="AND" kind="block" operator="AND" order="15">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="250" y="1300" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e57" label="" kind="wire" port="IN1">
+          <mxCell edge="1" parent="1" source="n29" target="n56" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e58" label="" kind="wire" port="IN2" outPort="Q">
+          <mxCell edge="1" parent="1" source="n37" target="n56" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e59" label="" kind="wire" port="IN3" outPort="Q">
+          <mxCell edge="1" parent="1" source="n41" target="n56" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="e60" label="" kind="wire" port="IN4">
+          <mxCell edge="1" parent="1" source="n54" target="n56" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n61" label="MainContactor" kind="sink" variable="MainContactor" order="16">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="470" y="40" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e62" label="" kind="wire" port="IN">
+          <mxCell edge="1" parent="1" source="n29" target="n61" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n63" label="StarContactor" kind="sink" variable="StarContactor" order="17">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="470" y="130" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e64" label="" kind="wire" port="IN">
+          <mxCell edge="1" parent="1" source="n51" target="n63" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n65" label="DeltaContactor" kind="sink" variable="DeltaContactor" order="18">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="470" y="220" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e66" label="" kind="wire" port="IN">
+          <mxCell edge="1" parent="1" source="n56" target="n65" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n67" label="WarningHorn" kind="sink" variable="WarningHorn" order="19">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="470" y="310" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e68" label="" kind="wire" port="IN" outPort="Q">
+          <mxCell edge="1" parent="1" source="n33" target="n67" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n69" label="CoolingFan" kind="sink" variable="CoolingFan" order="20">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="470" y="400" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e70" label="" kind="wire" port="IN" outPort="Q">
+          <mxCell edge="1" parent="1" source="n45" target="n69" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n71" label="HornElapsed" kind="sink" variable="HornElapsed" order="21">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="470" y="490" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e72" label="" kind="wire" port="IN" outPort="ET">
+          <mxCell edge="1" parent="1" source="n33" target="n71" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n73" label="StarElapsed" kind="sink" variable="StarElapsed" order="22">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="470" y="580" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e74" label="" kind="wire" port="IN" outPort="ET">
+          <mxCell edge="1" parent="1" source="n37" target="n73" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n75" label="DeltaElapsed" kind="sink" variable="DeltaElapsed" order="23">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="470" y="670" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e76" label="" kind="wire" port="IN" outPort="ET">
+          <mxCell edge="1" parent="1" source="n41" target="n75" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="n77" label="FanElapsed" kind="sink" variable="FanElapsed" order="24">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;rounded=0;">
+            <mxGeometry as="geometry" x="470" y="760" width="140" height="50" />
+          </mxCell>
+        </object>
+        <object id="e78" label="" kind="wire" port="IN" outPort="ET">
+          <mxCell edge="1" parent="1" source="n45" target="n77" style="endArrow=none;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

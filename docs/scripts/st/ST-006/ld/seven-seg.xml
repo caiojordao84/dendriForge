@@ -1,0 +1,1630 @@
+<?xml version='1.0' encoding='utf-8'?>
+<project xmlns="http://www.plcopen.org/xml/tc6_0201" xmlns:xhtml="http://www.w3.org/1999/xhtml">
+  <fileHeader companyName="dendriForge" productName="ST-006 seven-seg" productVersion="1" creationDateTime="2026-12-14T00:00:00Z" />
+  <contentHeader name="ST-006 seven-seg" language="en">
+    <coordinateInfo>
+      <fbd>
+        <scaling x="10" y="10" />
+      </fbd>
+      <ld>
+        <scaling x="10" y="10" />
+      </ld>
+      <sfc>
+        <scaling x="10" y="10" />
+      </sfc>
+    </coordinateInfo>
+  </contentHeader>
+  <types>
+    <dataTypes />
+    <pous>
+      <pou name="ClampDisplay" pouType="function">
+        <interface>
+          <returnType>
+            <DINT />
+          </returnType>
+          <inputVars>
+            <variable name="Candidate">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </inputVars>
+          <localVars>
+            <variable name="MinVal">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+            <variable name="MaxVal">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="9999" />
+              </initialValue>
+            </variable>
+          </localVars>
+          <tempVars>
+            <variable name="Result">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+          </tempVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>IF Candidate &lt; MinVal THEN
+Result := MinVal;
+        ELSIF Candidate &gt; MaxVal THEN
+Result := MaxVal;
+        ELSE
+Result := Candidate;
+        END_IF;
+RETURN Result;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="CalcOutOfRange" pouType="function">
+        <interface>
+          <returnType>
+            <BOOL />
+          </returnType>
+          <inputVars>
+            <variable name="En">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="Candidate">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </inputVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>RETURN En AND (Candidate &lt; 0 OR Candidate &gt; 9999);</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="ExtractDigit" pouType="function">
+        <interface>
+          <returnType>
+            <DINT />
+          </returnType>
+          <inputVars>
+            <variable name="Candidate">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="Pos">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </inputVars>
+          <tempVars>
+            <variable name="Clamped">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="Result">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+          </tempVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>Clamped := ClampDisplay(Candidate);
+CASE Pos OF
+            WHEN 0:
+Result := Clamped / 1000 MOD 10;
+            WHEN 1:
+Result := Clamped / 100 MOD 10;
+            WHEN 2:
+Result := Clamped / 10 MOD 10;
+            WHEN 3:
+Result := Clamped MOD 10;
+            ELSE
+Result := 0;
+        END_CASE;
+RETURN Result;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="CalcCurrentGlyph" pouType="function">
+        <interface>
+          <returnType>
+            <DINT />
+          </returnType>
+          <inputVars>
+            <variable name="En">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="Candidate">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="DigitIdx">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </inputVars>
+          <tempVars>
+            <variable name="Result">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+          </tempVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>IF En THEN
+Result := ExtractDigit(Candidate, DigitIdx);
+        END_IF;
+RETURN Result;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="BuildSegmentMask" pouType="function">
+        <interface>
+          <returnType>
+            <BYTE />
+          </returnType>
+          <inputVars>
+            <variable name="RawMask">
+              <type>
+                <BYTE />
+              </type>
+            </variable>
+            <variable name="ShowDp">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="ToggleDp">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="Invert">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+          </inputVars>
+          <localVars>
+            <variable name="DpMask">
+              <type>
+                <BYTE />
+              </type>
+              <initialValue>
+                <simpleValue value="128" />
+              </initialValue>
+            </variable>
+            <variable name="FullMask">
+              <type>
+                <BYTE />
+              </type>
+              <initialValue>
+                <simpleValue value="255" />
+              </initialValue>
+            </variable>
+          </localVars>
+          <tempVars>
+            <variable name="Mask">
+              <type>
+                <BYTE />
+              </type>
+            </variable>
+          </tempVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>Mask := RawMask;
+IF ShowDp THEN
+Mask := Mask BIT_OR DpMask;
+        END_IF;
+IF ToggleDp THEN
+Mask := Mask BIT_XOR DpMask;
+        END_IF;
+IF Invert THEN
+Mask := BIT_NOT Mask BIT_AND FullMask;
+        END_IF;
+RETURN Mask;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="BlankSegmentMask" pouType="function">
+        <interface>
+          <returnType>
+            <BYTE />
+          </returnType>
+          <inputVars>
+            <variable name="Invert">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+          </inputVars>
+          <tempVars>
+            <variable name="Result">
+              <type>
+                <BYTE />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+          </tempVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>IF Invert THEN
+Result := 255;
+        END_IF;
+RETURN Result;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="CalcSegmentOut" pouType="function">
+        <interface>
+          <returnType>
+            <BYTE />
+          </returnType>
+          <inputVars>
+            <variable name="En">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="Invert">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="RawMask">
+              <type>
+                <BYTE />
+              </type>
+            </variable>
+            <variable name="DpPos">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="DigitIdx">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="HbState">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+          </inputVars>
+          <tempVars>
+            <variable name="Result">
+              <type>
+                <BYTE />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+          </tempVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>IF En THEN
+Result := BuildSegmentMask(RawMask, DpPos == DigitIdx, HbState AND DigitIdx == 3, Invert);
+        ELSE
+Result := BlankSegmentMask(Invert);
+        END_IF;
+RETURN Result;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="CalcSelectMask" pouType="function">
+        <interface>
+          <returnType>
+            <BYTE />
+          </returnType>
+          <inputVars>
+            <variable name="En">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="DigitIdx">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </inputVars>
+          <localVars>
+            <variable name="OneBit">
+              <type>
+                <BYTE />
+              </type>
+              <initialValue>
+                <simpleValue value="1" />
+              </initialValue>
+            </variable>
+            <variable name="NibbleMask">
+              <type>
+                <BYTE />
+              </type>
+              <initialValue>
+                <simpleValue value="15" />
+              </initialValue>
+            </variable>
+          </localVars>
+          <tempVars>
+            <variable name="Result">
+              <type>
+                <BYTE />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+          </tempVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>IF En THEN
+CASE DigitIdx OF
+                WHEN 0:
+Result := OneBit BIT_AND NibbleMask;
+                WHEN 1:
+Result := (OneBit SHL 1) BIT_AND NibbleMask;
+                WHEN 2:
+Result := (OneBit SHL 2) BIT_AND NibbleMask;
+                WHEN 3:
+Result := (OneBit SHL 3) BIT_AND NibbleMask;
+                ELSE
+Result := 0;
+            END_CASE;
+        END_IF;
+RETURN Result;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="LookupDigitMask" pouType="function">
+        <interface>
+          <returnType>
+            <BYTE />
+          </returnType>
+          <inputVars>
+            <variable name="GlyphVal">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </inputVars>
+          <tempVars>
+            <variable name="Result">
+              <type>
+                <BYTE />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+          </tempVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>CASE GlyphVal OF
+            WHEN 0:
+Result := 63;
+            WHEN 1:
+Result := 6;
+            WHEN 2:
+Result := 91;
+            WHEN 3:
+Result := 79;
+            WHEN 4:
+Result := 102;
+            WHEN 5:
+Result := 109;
+            WHEN 6:
+Result := 125;
+            WHEN 7:
+Result := 7;
+            WHEN 8:
+Result := 127;
+            WHEN 9:
+Result := 111;
+            ELSE
+Result := 0;
+        END_CASE;
+RETURN Result;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="NextScanDigit" pouType="function">
+        <interface>
+          <returnType>
+            <DINT />
+          </returnType>
+          <inputVars>
+            <variable name="En">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="WasEn">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="NowTime">
+              <type>
+                <TIME />
+              </type>
+            </variable>
+            <variable name="LastScanTime">
+              <type>
+                <TIME />
+              </type>
+            </variable>
+            <variable name="PrevDigit">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </inputVars>
+          <localVars>
+            <variable name="ScanPeriod">
+              <type>
+                <TIME />
+              </type>
+              <initialValue>
+                <simpleValue value="T#4ms" />
+              </initialValue>
+            </variable>
+          </localVars>
+          <tempVars>
+            <variable name="Result">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+          </tempVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>IF En AND WasEn THEN
+IF NowTime - LastScanTime &gt;= ScanPeriod THEN
+Result := (PrevDigit + 1) MOD 4;
+            ELSE
+Result := PrevDigit;
+            END_IF;
+        END_IF;
+RETURN Result;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="NextScanTime" pouType="function">
+        <interface>
+          <returnType>
+            <TIME />
+          </returnType>
+          <inputVars>
+            <variable name="En">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="WasEn">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="NowTime">
+              <type>
+                <TIME />
+              </type>
+            </variable>
+            <variable name="LastScanTime">
+              <type>
+                <TIME />
+              </type>
+            </variable>
+          </inputVars>
+          <localVars>
+            <variable name="ScanPeriod">
+              <type>
+                <TIME />
+              </type>
+              <initialValue>
+                <simpleValue value="T#4ms" />
+              </initialValue>
+            </variable>
+          </localVars>
+          <tempVars>
+            <variable name="Result">
+              <type>
+                <TIME />
+              </type>
+              <initialValue>
+                <simpleValue value="T#0us" />
+              </initialValue>
+            </variable>
+          </tempVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>IF NOT En OR NOT WasEn THEN
+Result := NowTime;
+        ELSIF NowTime - LastScanTime &gt;= ScanPeriod THEN
+Result := NowTime;
+        ELSE
+Result := LastScanTime;
+        END_IF;
+RETURN Result;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="NextHeartbeatState" pouType="function">
+        <interface>
+          <returnType>
+            <BOOL />
+          </returnType>
+          <inputVars>
+            <variable name="En">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="WasEn">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="NowTime">
+              <type>
+                <TIME />
+              </type>
+            </variable>
+            <variable name="LastHbTime">
+              <type>
+                <TIME />
+              </type>
+            </variable>
+            <variable name="PrevHbState">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+          </inputVars>
+          <localVars>
+            <variable name="HbPeriod">
+              <type>
+                <TIME />
+              </type>
+              <initialValue>
+                <simpleValue value="T#500ms" />
+              </initialValue>
+            </variable>
+          </localVars>
+          <tempVars>
+            <variable name="Result">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+          </tempVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>IF En AND WasEn THEN
+IF NowTime - LastHbTime &gt;= HbPeriod THEN
+Result := NOT PrevHbState;
+            ELSE
+Result := PrevHbState;
+            END_IF;
+        END_IF;
+RETURN Result;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="NextHeartbeatTime" pouType="function">
+        <interface>
+          <returnType>
+            <TIME />
+          </returnType>
+          <inputVars>
+            <variable name="En">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="WasEn">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="NowTime">
+              <type>
+                <TIME />
+              </type>
+            </variable>
+            <variable name="LastHbTime">
+              <type>
+                <TIME />
+              </type>
+            </variable>
+          </inputVars>
+          <localVars>
+            <variable name="HbPeriod">
+              <type>
+                <TIME />
+              </type>
+              <initialValue>
+                <simpleValue value="T#500ms" />
+              </initialValue>
+            </variable>
+          </localVars>
+          <tempVars>
+            <variable name="Result">
+              <type>
+                <TIME />
+              </type>
+              <initialValue>
+                <simpleValue value="T#0us" />
+              </initialValue>
+            </variable>
+          </tempVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>IF NOT En OR NOT WasEn THEN
+Result := NowTime;
+        ELSIF NowTime - LastHbTime &gt;= HbPeriod THEN
+Result := NowTime;
+        ELSE
+Result := LastHbTime;
+        END_IF;
+RETURN Result;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="OB_MAIN" pouType="program">
+        <interface>
+          <localVars>
+            <variable name="DisplayEnable">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="CommonAnode">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="DisplayValue">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+            <variable name="DpDigit">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="-1" />
+              </initialValue>
+            </variable>
+            <variable name="Now">
+              <type>
+                <TIME />
+              </type>
+              <initialValue>
+                <simpleValue value="T#0us" />
+              </initialValue>
+            </variable>
+            <variable name="ActiveDigit">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+            <variable name="CurrentGlyph">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+            <variable name="SegmentMask">
+              <type>
+                <BYTE />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+            <variable name="DigitSelectMask">
+              <type>
+                <BYTE />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+            <variable name="HeartbeatOn">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="OutOfRange">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="TableInit">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="DigitMasks">
+              <type>
+                <array>
+                  <dimension lower="0" upper="9" />
+                  <baseType>
+                    <BYTE />
+                  </baseType>
+                </array>
+              </type>
+            </variable>
+            <variable name="Digits">
+              <type>
+                <array>
+                  <dimension lower="0" upper="3" />
+                  <baseType>
+                    <DINT />
+                  </baseType>
+                </array>
+              </type>
+            </variable>
+            <variable name="WasEnabled">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="LastScan">
+              <type>
+                <TIME />
+              </type>
+              <initialValue>
+                <simpleValue value="T#0us" />
+              </initialValue>
+            </variable>
+            <variable name="LastHeartbeat">
+              <type>
+                <TIME />
+              </type>
+              <initialValue>
+                <simpleValue value="T#0us" />
+              </initialValue>
+            </variable>
+            <variable name="RawMask">
+              <type>
+                <BYTE />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+          </localVars>
+        </interface>
+        <body>
+          <LD>
+            <leftPowerRail localId="1" executionOrderId="1" width="10" height="500">
+              <position x="20" y="30" />
+              <connectionPointOut formalParameter="out">
+                <relPosition x="10" y="20" />
+              </connectionPointOut>
+            </leftPowerRail>
+            <inVariable localId="2" executionOrderId="2" width="120" height="24">
+              <position x="90" y="78" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>DisplayEnable</expression>
+            </inVariable>
+            <inVariable localId="3" executionOrderId="3" width="120" height="24">
+              <position x="90" y="106" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>WasEnabled</expression>
+            </inVariable>
+            <inVariable localId="4" executionOrderId="4" width="120" height="24">
+              <position x="90" y="134" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>Now</expression>
+            </inVariable>
+            <inVariable localId="5" executionOrderId="5" width="120" height="24">
+              <position x="90" y="162" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>LastScan</expression>
+            </inVariable>
+            <inVariable localId="6" executionOrderId="6" width="120" height="24">
+              <position x="90" y="190" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>ActiveDigit</expression>
+            </inVariable>
+            <block localId="7" executionOrderId="7" typeName="NextScanDigit" width="140" height="182">
+              <position x="230" y="50" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="1" formalParameter="out" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="En">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="2" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="WasEn">
+                  <connectionPointIn>
+                    <relPosition x="0" y="58" />
+                    <connection refLocalId="3" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="NowTime">
+                  <connectionPointIn>
+                    <relPosition x="0" y="78" />
+                    <connection refLocalId="4" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="LastScanTime">
+                  <connectionPointIn>
+                    <relPosition x="0" y="98" />
+                    <connection refLocalId="5" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="PrevDigit">
+                  <connectionPointIn>
+                    <relPosition x="0" y="118" />
+                    <connection refLocalId="6" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="ENO">
+                  <connectionPointOut>
+                    <relPosition x="140" y="18" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="38" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="8" executionOrderId="8" width="120" height="24">
+              <position x="390" y="82" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="7" formalParameter="OUT" />
+              </connectionPointIn>
+              <expression>ActiveDigit</expression>
+            </outVariable>
+            <inVariable localId="9" executionOrderId="9" width="120" height="24">
+              <position x="530" y="78" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>DisplayEnable</expression>
+            </inVariable>
+            <inVariable localId="10" executionOrderId="10" width="120" height="24">
+              <position x="530" y="106" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>WasEnabled</expression>
+            </inVariable>
+            <inVariable localId="11" executionOrderId="11" width="120" height="24">
+              <position x="530" y="134" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>Now</expression>
+            </inVariable>
+            <inVariable localId="12" executionOrderId="12" width="120" height="24">
+              <position x="530" y="162" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>LastScan</expression>
+            </inVariable>
+            <block localId="13" executionOrderId="13" typeName="NextScanTime" width="140" height="156">
+              <position x="670" y="50" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="7" formalParameter="ENO" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="En">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="9" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="WasEn">
+                  <connectionPointIn>
+                    <relPosition x="0" y="58" />
+                    <connection refLocalId="10" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="NowTime">
+                  <connectionPointIn>
+                    <relPosition x="0" y="78" />
+                    <connection refLocalId="11" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="LastScanTime">
+                  <connectionPointIn>
+                    <relPosition x="0" y="98" />
+                    <connection refLocalId="12" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="ENO">
+                  <connectionPointOut>
+                    <relPosition x="140" y="18" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="38" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="14" executionOrderId="14" width="120" height="24">
+              <position x="830" y="82" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="13" formalParameter="OUT" />
+              </connectionPointIn>
+              <expression>LastScan</expression>
+            </outVariable>
+            <inVariable localId="15" executionOrderId="15" width="120" height="24">
+              <position x="970" y="78" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>DisplayEnable</expression>
+            </inVariable>
+            <inVariable localId="16" executionOrderId="16" width="120" height="24">
+              <position x="970" y="106" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>WasEnabled</expression>
+            </inVariable>
+            <inVariable localId="17" executionOrderId="17" width="120" height="24">
+              <position x="970" y="134" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>Now</expression>
+            </inVariable>
+            <inVariable localId="18" executionOrderId="18" width="120" height="24">
+              <position x="970" y="162" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>LastHeartbeat</expression>
+            </inVariable>
+            <inVariable localId="19" executionOrderId="19" width="120" height="24">
+              <position x="970" y="190" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>HeartbeatOn</expression>
+            </inVariable>
+            <block localId="20" executionOrderId="20" typeName="NextHeartbeatState" width="140" height="182">
+              <position x="1110" y="50" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="13" formalParameter="ENO" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="En">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="15" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="WasEn">
+                  <connectionPointIn>
+                    <relPosition x="0" y="58" />
+                    <connection refLocalId="16" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="NowTime">
+                  <connectionPointIn>
+                    <relPosition x="0" y="78" />
+                    <connection refLocalId="17" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="LastHbTime">
+                  <connectionPointIn>
+                    <relPosition x="0" y="98" />
+                    <connection refLocalId="18" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="PrevHbState">
+                  <connectionPointIn>
+                    <relPosition x="0" y="118" />
+                    <connection refLocalId="19" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="ENO">
+                  <connectionPointOut>
+                    <relPosition x="140" y="18" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="38" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="21" executionOrderId="21" width="120" height="24">
+              <position x="1270" y="82" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="20" formalParameter="OUT" />
+              </connectionPointIn>
+              <expression>HeartbeatOn</expression>
+            </outVariable>
+            <inVariable localId="22" executionOrderId="22" width="120" height="24">
+              <position x="1410" y="78" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>DisplayEnable</expression>
+            </inVariable>
+            <inVariable localId="23" executionOrderId="23" width="120" height="24">
+              <position x="1410" y="106" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>WasEnabled</expression>
+            </inVariable>
+            <inVariable localId="24" executionOrderId="24" width="120" height="24">
+              <position x="1410" y="134" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>Now</expression>
+            </inVariable>
+            <inVariable localId="25" executionOrderId="25" width="120" height="24">
+              <position x="1410" y="162" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>LastHeartbeat</expression>
+            </inVariable>
+            <block localId="26" executionOrderId="26" typeName="NextHeartbeatTime" width="140" height="156">
+              <position x="1550" y="50" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="20" formalParameter="ENO" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="En">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="22" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="WasEn">
+                  <connectionPointIn>
+                    <relPosition x="0" y="58" />
+                    <connection refLocalId="23" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="NowTime">
+                  <connectionPointIn>
+                    <relPosition x="0" y="78" />
+                    <connection refLocalId="24" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="LastHbTime">
+                  <connectionPointIn>
+                    <relPosition x="0" y="98" />
+                    <connection refLocalId="25" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="ENO">
+                  <connectionPointOut>
+                    <relPosition x="140" y="18" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="38" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="27" executionOrderId="27" width="120" height="24">
+              <position x="1710" y="82" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="26" formalParameter="OUT" />
+              </connectionPointIn>
+              <expression>LastHeartbeat</expression>
+            </outVariable>
+            <contact localId="28" executionOrderId="28" width="40" height="24" negated="false">
+              <position x="90" y="160" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="1" formalParameter="out" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>DisplayEnable</variable>
+            </contact>
+            <coil localId="29" executionOrderId="29" width="40" height="24" negated="false">
+              <position x="180" y="160" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="28" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>WasEnabled</variable>
+            </coil>
+            <inVariable localId="30" executionOrderId="30" width="120" height="24">
+              <position x="90" y="298" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>DisplayEnable</expression>
+            </inVariable>
+            <inVariable localId="31" executionOrderId="31" width="120" height="24">
+              <position x="90" y="326" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>DisplayValue</expression>
+            </inVariable>
+            <block localId="32" executionOrderId="32" typeName="CalcOutOfRange" width="140" height="104">
+              <position x="230" y="270" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="1" formalParameter="out" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="En">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="30" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Candidate">
+                  <connectionPointIn>
+                    <relPosition x="0" y="58" />
+                    <connection refLocalId="31" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="ENO">
+                  <connectionPointOut>
+                    <relPosition x="140" y="18" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="38" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="33" executionOrderId="33" width="120" height="24">
+              <position x="390" y="302" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="32" formalParameter="OUT" />
+              </connectionPointIn>
+              <expression>OutOfRange</expression>
+            </outVariable>
+            <inVariable localId="34" executionOrderId="34" width="120" height="24">
+              <position x="530" y="298" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>DisplayEnable</expression>
+            </inVariable>
+            <inVariable localId="35" executionOrderId="35" width="120" height="24">
+              <position x="530" y="326" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>DisplayValue</expression>
+            </inVariable>
+            <inVariable localId="36" executionOrderId="36" width="120" height="24">
+              <position x="530" y="354" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>ActiveDigit</expression>
+            </inVariable>
+            <block localId="37" executionOrderId="37" typeName="CalcCurrentGlyph" width="140" height="130">
+              <position x="670" y="270" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="32" formalParameter="ENO" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="En">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="34" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Candidate">
+                  <connectionPointIn>
+                    <relPosition x="0" y="58" />
+                    <connection refLocalId="35" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="DigitIdx">
+                  <connectionPointIn>
+                    <relPosition x="0" y="78" />
+                    <connection refLocalId="36" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="ENO">
+                  <connectionPointOut>
+                    <relPosition x="140" y="18" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="38" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="38" executionOrderId="38" width="120" height="24">
+              <position x="830" y="302" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="37" formalParameter="OUT" />
+              </connectionPointIn>
+              <expression>CurrentGlyph</expression>
+            </outVariable>
+            <inVariable localId="39" executionOrderId="39" width="120" height="24">
+              <position x="90" y="408" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>CurrentGlyph</expression>
+            </inVariable>
+            <block localId="40" executionOrderId="40" typeName="LookupDigitMask" width="140" height="78">
+              <position x="230" y="380" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="1" formalParameter="out" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="GlyphVal">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="39" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="ENO">
+                  <connectionPointOut>
+                    <relPosition x="140" y="18" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="38" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="41" executionOrderId="41" width="120" height="24">
+              <position x="390" y="412" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="40" formalParameter="OUT" />
+              </connectionPointIn>
+              <expression>RawMask</expression>
+            </outVariable>
+            <inVariable localId="42" executionOrderId="42" width="120" height="24">
+              <position x="530" y="408" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>DisplayEnable</expression>
+            </inVariable>
+            <inVariable localId="43" executionOrderId="43" width="120" height="24">
+              <position x="530" y="436" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>CommonAnode</expression>
+            </inVariable>
+            <inVariable localId="44" executionOrderId="44" width="120" height="24">
+              <position x="530" y="464" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>RawMask</expression>
+            </inVariable>
+            <inVariable localId="45" executionOrderId="45" width="120" height="24">
+              <position x="530" y="492" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>DpDigit</expression>
+            </inVariable>
+            <inVariable localId="46" executionOrderId="46" width="120" height="24">
+              <position x="530" y="520" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>ActiveDigit</expression>
+            </inVariable>
+            <inVariable localId="47" executionOrderId="47" width="120" height="24">
+              <position x="530" y="548" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>HeartbeatOn</expression>
+            </inVariable>
+            <block localId="48" executionOrderId="48" typeName="CalcSegmentOut" width="140" height="208">
+              <position x="670" y="380" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="40" formalParameter="ENO" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="En">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="42" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Invert">
+                  <connectionPointIn>
+                    <relPosition x="0" y="58" />
+                    <connection refLocalId="43" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="RawMask">
+                  <connectionPointIn>
+                    <relPosition x="0" y="78" />
+                    <connection refLocalId="44" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="DpPos">
+                  <connectionPointIn>
+                    <relPosition x="0" y="98" />
+                    <connection refLocalId="45" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="DigitIdx">
+                  <connectionPointIn>
+                    <relPosition x="0" y="118" />
+                    <connection refLocalId="46" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="HbState">
+                  <connectionPointIn>
+                    <relPosition x="0" y="138" />
+                    <connection refLocalId="47" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="ENO">
+                  <connectionPointOut>
+                    <relPosition x="140" y="18" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="38" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="49" executionOrderId="49" width="120" height="24">
+              <position x="830" y="412" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="48" formalParameter="OUT" />
+              </connectionPointIn>
+              <expression>SegmentMask</expression>
+            </outVariable>
+            <inVariable localId="50" executionOrderId="50" width="120" height="24">
+              <position x="970" y="408" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>DisplayEnable</expression>
+            </inVariable>
+            <inVariable localId="51" executionOrderId="51" width="120" height="24">
+              <position x="970" y="436" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>ActiveDigit</expression>
+            </inVariable>
+            <block localId="52" executionOrderId="52" typeName="CalcSelectMask" width="140" height="104">
+              <position x="1110" y="380" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="48" formalParameter="ENO" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="En">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="50" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="DigitIdx">
+                  <connectionPointIn>
+                    <relPosition x="0" y="58" />
+                    <connection refLocalId="51" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="ENO">
+                  <connectionPointOut>
+                    <relPosition x="140" y="18" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="38" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="53" executionOrderId="53" width="120" height="24">
+              <position x="1270" y="412" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="52" formalParameter="OUT" />
+              </connectionPointIn>
+              <expression>DigitSelectMask</expression>
+            </outVariable>
+            <rightPowerRail localId="54" executionOrderId="54" width="10" height="500">
+              <position x="1890" y="30" />
+              <connectionPointIn>
+                <relPosition x="0" y="20" />
+                <connection refLocalId="26" formalParameter="ENO" />
+                <connection refLocalId="29" />
+                <connection refLocalId="37" formalParameter="ENO" />
+                <connection refLocalId="52" formalParameter="ENO" />
+              </connectionPointIn>
+            </rightPowerRail>
+          </LD>
+        </body>
+      </pou>
+    </pous>
+  </types>
+  <instances>
+    <configurations />
+  </instances>
+</project>

@@ -1,0 +1,1224 @@
+<?xml version='1.0' encoding='utf-8'?>
+<project xmlns="http://www.plcopen.org/xml/tc6_0201" xmlns:xhtml="http://www.w3.org/1999/xhtml">
+  <fileHeader companyName="dendriForge" productName="ST-011 cold-room" productVersion="1" creationDateTime="2026-12-14T00:00:00Z" />
+  <contentHeader name="ST-011 cold-room" language="en">
+    <coordinateInfo>
+      <fbd>
+        <scaling x="10" y="10" />
+      </fbd>
+      <ld>
+        <scaling x="10" y="10" />
+      </ld>
+      <sfc>
+        <scaling x="10" y="10" />
+      </sfc>
+    </coordinateInfo>
+  </contentHeader>
+  <types>
+    <dataTypes />
+    <pous>
+      <pou name="CheckSensorFault" pouType="function">
+        <interface>
+          <returnType>
+            <BOOL />
+          </returnType>
+          <inputVars>
+            <variable name="TempVal">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </inputVars>
+          <localVars>
+            <variable name="SensorMin">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="-400" />
+              </initialValue>
+            </variable>
+            <variable name="SensorMax">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="800" />
+              </initialValue>
+            </variable>
+          </localVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>RETURN TempVal &lt; SensorMin OR TempVal &gt; SensorMax;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="NextFaultCount" pouType="function">
+        <interface>
+          <returnType>
+            <DINT />
+          </returnType>
+          <inputVars>
+            <variable name="FaultNow">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="PrevFault">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="PrevCount">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </inputVars>
+          <tempVars>
+            <variable name="Result">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+          </tempVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>IF FaultNow AND NOT PrevFault THEN
+Result := PrevCount + 1;
+        ELSIF PrevCount != 0 THEN
+Result := PrevCount;
+        END_IF;
+RETURN Result;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="NextRunLockout" pouType="function">
+        <interface>
+          <returnType>
+            <BOOL />
+          </returnType>
+          <inputVars>
+            <variable name="En">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="CurLockout">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="Rst">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="FaultNow">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="MaxRunQ">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+          </inputVars>
+          <tempVars>
+            <variable name="Result">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+          </tempVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>IF NOT En THEN
+Result := false;
+        ELSIF MaxRunQ THEN
+Result := true;
+        ELSIF Rst AND NOT FaultNow THEN
+Result := false;
+        ELSE
+Result := CurLockout;
+        END_IF;
+RETURN Result;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="WantCooling" pouType="function">
+        <interface>
+          <returnType>
+            <BOOL />
+          </returnType>
+          <inputVars>
+            <variable name="TempVal">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="PrevComp">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="Blocked">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+          </inputVars>
+          <localVars>
+            <variable name="CoolOnThresh">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="80" />
+              </initialValue>
+            </variable>
+            <variable name="CoolOffThresh">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="20" />
+              </initialValue>
+            </variable>
+          </localVars>
+          <tempVars>
+            <variable name="Result">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+          </tempVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>IF Blocked THEN
+Result := false;
+        ELSIF TempVal &gt;= CoolOnThresh THEN
+Result := true;
+        ELSIF TempVal &lt;= CoolOffThresh THEN
+Result := false;
+        ELSE
+Result := PrevComp;
+        END_IF;
+RETURN Result;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="CalcRestartBlocked" pouType="function">
+        <interface>
+          <returnType>
+            <BOOL />
+          </returnType>
+          <inputVars>
+            <variable name="En">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="WantCool">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="PrevComp">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="HadRunVal">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="RestartQ">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+          </inputVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>RETURN En AND WantCool AND NOT PrevComp AND HadRunVal AND NOT RestartQ;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="CopyTime" pouType="function">
+        <interface>
+          <returnType>
+            <TIME />
+          </returnType>
+          <inputVars>
+            <variable name="Value">
+              <type>
+                <TIME />
+              </type>
+            </variable>
+          </inputVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>RETURN Value;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="OB_MAIN" pouType="program">
+        <interface>
+          <localVars>
+            <variable name="Enable">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="TempTenths">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="50" />
+              </initialValue>
+            </variable>
+            <variable name="FaultReset">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="RestartGuard">
+              <type>
+                <derived name="TON" />
+              </type>
+            </variable>
+            <variable name="MaxRunGuard">
+              <type>
+                <derived name="TON" />
+              </type>
+            </variable>
+            <variable name="CompressorOn">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="SensorFault">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="RunLockout">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="RestartBlocked">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="FaultCount">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+            <variable name="OffElapsed">
+              <type>
+                <TIME />
+              </type>
+              <initialValue>
+                <simpleValue value="T#0us" />
+              </initialValue>
+            </variable>
+            <variable name="RunElapsed">
+              <type>
+                <TIME />
+              </type>
+              <initialValue>
+                <simpleValue value="T#0us" />
+              </initialValue>
+            </variable>
+            <variable name="HadRun">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="PrevSensorFault">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="FaultNow">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="RestartReady">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="MaxRunReached">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="WantRaw">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="WantCool">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+          </localVars>
+        </interface>
+        <body>
+          <LD>
+            <leftPowerRail localId="1" executionOrderId="1" width="10" height="1380">
+              <position x="20" y="30" />
+              <connectionPointOut formalParameter="out">
+                <relPosition x="10" y="20" />
+              </connectionPointOut>
+            </leftPowerRail>
+            <inVariable localId="2" executionOrderId="2" width="120" height="24">
+              <position x="90" y="78" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>TempTenths</expression>
+            </inVariable>
+            <block localId="3" executionOrderId="3" typeName="CheckSensorFault" width="140" height="78">
+              <position x="230" y="50" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="1" formalParameter="out" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="TempVal">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="2" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="ENO">
+                  <connectionPointOut>
+                    <relPosition x="140" y="18" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="38" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="4" executionOrderId="4" width="120" height="24">
+              <position x="390" y="82" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="3" formalParameter="OUT" />
+              </connectionPointIn>
+              <expression>FaultNow</expression>
+            </outVariable>
+            <inVariable localId="5" executionOrderId="5" width="120" height="24">
+              <position x="530" y="78" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>FaultNow</expression>
+            </inVariable>
+            <inVariable localId="6" executionOrderId="6" width="120" height="24">
+              <position x="530" y="106" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>PrevSensorFault</expression>
+            </inVariable>
+            <inVariable localId="7" executionOrderId="7" width="120" height="24">
+              <position x="530" y="134" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>FaultCount</expression>
+            </inVariable>
+            <block localId="8" executionOrderId="8" typeName="NextFaultCount" width="140" height="130">
+              <position x="670" y="50" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="3" formalParameter="ENO" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="FaultNow">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="5" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="PrevFault">
+                  <connectionPointIn>
+                    <relPosition x="0" y="58" />
+                    <connection refLocalId="6" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="PrevCount">
+                  <connectionPointIn>
+                    <relPosition x="0" y="78" />
+                    <connection refLocalId="7" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="ENO">
+                  <connectionPointOut>
+                    <relPosition x="140" y="18" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="38" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="9" executionOrderId="9" width="120" height="24">
+              <position x="830" y="82" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="8" formalParameter="OUT" />
+              </connectionPointIn>
+              <expression>FaultCount</expression>
+            </outVariable>
+            <contact localId="10" executionOrderId="10" width="40" height="24" negated="false">
+              <position x="90" y="160" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="1" formalParameter="out" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>FaultNow</variable>
+            </contact>
+            <coil localId="11" executionOrderId="11" width="40" height="24" negated="false">
+              <position x="180" y="160" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="10" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>PrevSensorFault</variable>
+            </coil>
+            <coil localId="12" executionOrderId="12" width="40" height="24" negated="false">
+              <position x="270" y="160" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="11" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>SensorFault</variable>
+            </coil>
+            <contact localId="13" executionOrderId="13" width="40" height="24" negated="false">
+              <position x="90" y="270" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="1" formalParameter="out" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>Enable</variable>
+            </contact>
+            <contact localId="14" executionOrderId="14" width="40" height="24" negated="false">
+              <position x="180" y="270" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="13" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>HadRun</variable>
+            </contact>
+            <contact localId="15" executionOrderId="15" width="40" height="24" negated="true">
+              <position x="270" y="270" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="14" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>CompressorOn</variable>
+            </contact>
+            <inVariable localId="16" executionOrderId="16" width="120" height="24">
+              <position x="360" y="298" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>T#3000ms</expression>
+            </inVariable>
+            <block localId="17" executionOrderId="17" typeName="TON" instanceName="RestartGuard" width="140" height="78">
+              <position x="500" y="270" />
+              <inputVariables>
+                <variable formalParameter="IN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="15" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="PT">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="16" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="Q">
+                  <connectionPointOut>
+                    <relPosition x="140" y="18" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <coil localId="18" executionOrderId="18" width="40" height="24" negated="false">
+              <position x="670" y="270" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="17" formalParameter="Q" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>RestartReady</variable>
+            </coil>
+            <contact localId="19" executionOrderId="19" width="40" height="24" negated="false">
+              <position x="90" y="380" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="1" formalParameter="out" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>Enable</variable>
+            </contact>
+            <contact localId="20" executionOrderId="20" width="40" height="24" negated="false">
+              <position x="180" y="380" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="19" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>CompressorOn</variable>
+            </contact>
+            <inVariable localId="21" executionOrderId="21" width="120" height="24">
+              <position x="270" y="408" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>T#10000ms</expression>
+            </inVariable>
+            <block localId="22" executionOrderId="22" typeName="TON" instanceName="MaxRunGuard" width="140" height="78">
+              <position x="410" y="380" />
+              <inputVariables>
+                <variable formalParameter="IN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="20" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="PT">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="21" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="Q">
+                  <connectionPointOut>
+                    <relPosition x="140" y="18" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <coil localId="23" executionOrderId="23" width="40" height="24" negated="false">
+              <position x="580" y="380" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="22" formalParameter="Q" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>MaxRunReached</variable>
+            </coil>
+            <inVariable localId="24" executionOrderId="24" width="120" height="24">
+              <position x="90" y="518" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>Enable</expression>
+            </inVariable>
+            <inVariable localId="25" executionOrderId="25" width="120" height="24">
+              <position x="90" y="546" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>RunLockout</expression>
+            </inVariable>
+            <inVariable localId="26" executionOrderId="26" width="120" height="24">
+              <position x="90" y="574" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>FaultReset</expression>
+            </inVariable>
+            <inVariable localId="27" executionOrderId="27" width="120" height="24">
+              <position x="90" y="602" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>FaultNow</expression>
+            </inVariable>
+            <inVariable localId="28" executionOrderId="28" width="120" height="24">
+              <position x="90" y="630" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>MaxRunReached</expression>
+            </inVariable>
+            <block localId="29" executionOrderId="29" typeName="NextRunLockout" width="140" height="182">
+              <position x="230" y="490" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="1" formalParameter="out" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="En">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="24" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="CurLockout">
+                  <connectionPointIn>
+                    <relPosition x="0" y="58" />
+                    <connection refLocalId="25" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Rst">
+                  <connectionPointIn>
+                    <relPosition x="0" y="78" />
+                    <connection refLocalId="26" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="FaultNow">
+                  <connectionPointIn>
+                    <relPosition x="0" y="98" />
+                    <connection refLocalId="27" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="MaxRunQ">
+                  <connectionPointIn>
+                    <relPosition x="0" y="118" />
+                    <connection refLocalId="28" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="ENO">
+                  <connectionPointOut>
+                    <relPosition x="140" y="18" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="38" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="30" executionOrderId="30" width="120" height="24">
+              <position x="390" y="522" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="29" formalParameter="OUT" />
+              </connectionPointIn>
+              <expression>RunLockout</expression>
+            </outVariable>
+            <inVariable localId="31" executionOrderId="31" width="120" height="24">
+              <position x="90" y="628" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>TempTenths</expression>
+            </inVariable>
+            <inVariable localId="32" executionOrderId="32" width="120" height="24">
+              <position x="90" y="656" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>CompressorOn</expression>
+            </inVariable>
+            <inVariable localId="33" executionOrderId="33" width="120" height="24">
+              <position x="90" y="684" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>FaultNow OR RunLockout</expression>
+            </inVariable>
+            <block localId="34" executionOrderId="34" typeName="WantCooling" width="140" height="130">
+              <position x="230" y="600" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="1" formalParameter="out" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="TempVal">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="31" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="PrevComp">
+                  <connectionPointIn>
+                    <relPosition x="0" y="58" />
+                    <connection refLocalId="32" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Blocked">
+                  <connectionPointIn>
+                    <relPosition x="0" y="78" />
+                    <connection refLocalId="33" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="ENO">
+                  <connectionPointOut>
+                    <relPosition x="140" y="18" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="38" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="35" executionOrderId="35" width="120" height="24">
+              <position x="390" y="632" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="34" formalParameter="OUT" />
+              </connectionPointIn>
+              <expression>WantRaw</expression>
+            </outVariable>
+            <contact localId="36" executionOrderId="36" width="40" height="24" negated="false">
+              <position x="90" y="710" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="1" formalParameter="out" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>Enable</variable>
+            </contact>
+            <contact localId="37" executionOrderId="37" width="40" height="24" negated="false">
+              <position x="180" y="710" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="36" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>WantRaw</variable>
+            </contact>
+            <coil localId="38" executionOrderId="38" width="40" height="24" negated="false">
+              <position x="270" y="710" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="37" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>WantCool</variable>
+            </coil>
+            <inVariable localId="39" executionOrderId="39" width="120" height="24">
+              <position x="90" y="848" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>Enable</expression>
+            </inVariable>
+            <inVariable localId="40" executionOrderId="40" width="120" height="24">
+              <position x="90" y="876" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>WantCool</expression>
+            </inVariable>
+            <inVariable localId="41" executionOrderId="41" width="120" height="24">
+              <position x="90" y="904" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>CompressorOn</expression>
+            </inVariable>
+            <inVariable localId="42" executionOrderId="42" width="120" height="24">
+              <position x="90" y="932" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>HadRun</expression>
+            </inVariable>
+            <inVariable localId="43" executionOrderId="43" width="120" height="24">
+              <position x="90" y="960" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>RestartReady</expression>
+            </inVariable>
+            <block localId="44" executionOrderId="44" typeName="CalcRestartBlocked" width="140" height="182">
+              <position x="230" y="820" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="1" formalParameter="out" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="En">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="39" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="WantCool">
+                  <connectionPointIn>
+                    <relPosition x="0" y="58" />
+                    <connection refLocalId="40" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="PrevComp">
+                  <connectionPointIn>
+                    <relPosition x="0" y="78" />
+                    <connection refLocalId="41" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="HadRunVal">
+                  <connectionPointIn>
+                    <relPosition x="0" y="98" />
+                    <connection refLocalId="42" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="RestartQ">
+                  <connectionPointIn>
+                    <relPosition x="0" y="118" />
+                    <connection refLocalId="43" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="ENO">
+                  <connectionPointOut>
+                    <relPosition x="140" y="18" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="38" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="45" executionOrderId="45" width="120" height="24">
+              <position x="390" y="852" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="44" formalParameter="OUT" />
+              </connectionPointIn>
+              <expression>RestartBlocked</expression>
+            </outVariable>
+            <contact localId="46" executionOrderId="46" width="40" height="24" negated="false">
+              <position x="90" y="930" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="1" formalParameter="out" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>WantCool</variable>
+            </contact>
+            <contact localId="47" executionOrderId="47" width="40" height="24" negated="true">
+              <position x="180" y="930" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="46" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>RestartBlocked</variable>
+            </contact>
+            <coil localId="48" executionOrderId="48" width="40" height="24" negated="false">
+              <position x="270" y="930" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="47" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>CompressorOn</variable>
+            </coil>
+            <contact localId="49" executionOrderId="49" width="40" height="24" negated="false">
+              <position x="90" y="1040" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="1" formalParameter="out" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>Enable</variable>
+            </contact>
+            <contact localId="50" executionOrderId="50" width="40" height="24" negated="false">
+              <position x="180" y="1040" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="49" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>HadRun</variable>
+            </contact>
+            <contact localId="51" executionOrderId="51" width="40" height="24" negated="false">
+              <position x="180" y="1085" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="49" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>CompressorOn</variable>
+            </contact>
+            <coil localId="52" executionOrderId="52" width="40" height="24" negated="false">
+              <position x="290" y="1040" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="50" />
+                <connection refLocalId="51" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>HadRun</variable>
+            </coil>
+            <inVariable localId="53" executionOrderId="53" width="120" height="24">
+              <position x="90" y="1178" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>RestartGuard.ET</expression>
+            </inVariable>
+            <block localId="54" executionOrderId="54" typeName="CopyTime" width="140" height="78">
+              <position x="230" y="1150" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="1" formalParameter="out" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Value">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="53" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="ENO">
+                  <connectionPointOut>
+                    <relPosition x="140" y="18" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="38" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="55" executionOrderId="55" width="120" height="24">
+              <position x="390" y="1182" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="54" formalParameter="OUT" />
+              </connectionPointIn>
+              <expression>OffElapsed</expression>
+            </outVariable>
+            <inVariable localId="56" executionOrderId="56" width="120" height="24">
+              <position x="90" y="1288" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>MaxRunGuard.ET</expression>
+            </inVariable>
+            <block localId="57" executionOrderId="57" typeName="CopyTime" width="140" height="78">
+              <position x="230" y="1260" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="1" formalParameter="out" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Value">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="56" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="ENO">
+                  <connectionPointOut>
+                    <relPosition x="140" y="18" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="38" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="58" executionOrderId="58" width="120" height="24">
+              <position x="390" y="1292" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="57" formalParameter="OUT" />
+              </connectionPointIn>
+              <expression>RunElapsed</expression>
+            </outVariable>
+            <rightPowerRail localId="59" executionOrderId="59" width="10" height="1380">
+              <position x="1010" y="30" />
+              <connectionPointIn>
+                <relPosition x="0" y="20" />
+                <connection refLocalId="8" formalParameter="ENO" />
+                <connection refLocalId="12" />
+                <connection refLocalId="18" />
+                <connection refLocalId="23" />
+                <connection refLocalId="29" formalParameter="ENO" />
+                <connection refLocalId="34" formalParameter="ENO" />
+                <connection refLocalId="38" />
+                <connection refLocalId="44" formalParameter="ENO" />
+                <connection refLocalId="48" />
+                <connection refLocalId="52" />
+                <connection refLocalId="54" formalParameter="ENO" />
+                <connection refLocalId="57" formalParameter="ENO" />
+              </connectionPointIn>
+            </rightPowerRail>
+          </LD>
+        </body>
+      </pou>
+    </pous>
+  </types>
+  <instances>
+    <configurations />
+  </instances>
+</project>

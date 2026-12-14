@@ -1,0 +1,473 @@
+(* Logical I/O, Modbus holding registers, and UART buffers for ST-016 VFD RTU slave. *)
+VAR_GLOBAL
+    Now (st_0001) : TIME := T#0us;
+    EmergencyOk (st_0002) : BOOL := true;
+    RxByteValid (st_0003) : BOOL := false;
+    RxByte (st_0004) : BYTE := 0;
+    TxBudget (st_0005) : DINT := 16;
+    ControlWord (st_0006) : WORD := 0;
+    FreqSetpoint (st_0007) : WORD := 0;
+    ActualFreq (st_0008) : WORD := 0;
+    MotorTemp (st_0009) : WORD := 355;
+    FaultStatus (st_0010) : WORD := 0;
+    MotorRunLight (st_0011) : BOOL := false;
+    CommOkLight (st_0012) : BOOL := false;
+    CrcErrLight (st_0013) : BOOL := false;
+    TimeoutLight (st_0014) : BOOL := false;
+    TxFrameLen (st_0015) : DINT := 0;
+    TxChunkStart (st_0016) : DINT := 0;
+    TxChunkLen (st_0017) : DINT := 0;
+    TxPending (st_0018) : DINT := 0;
+    TxBuf (st_0019) : ARRAY[16] OF BYTE;
+    RxBuf (st_0020) : ARRAY[16] OF BYTE;
+    RxLen (st_0021) : DINT := 0;
+    RxOverflow (st_0022) : BOOL := false;
+    LastRxTime (st_0023) : TIME := T#0us;
+    LastValidTime (st_0024) : TIME := T#0us;
+    TxOffset (st_0025) : DINT := 0;
+    CommEverValid (st_0026) : BOOL := false;
+    WatchdogFault (st_0027) : BOOL := false;
+END_VAR
+
+(* Combine big-endian high and low bytes into a 16-bit Modbus register word. *)
+STRUCTURED_POU MakeWord (st_0028) KIND FC : WORD
+    VAR_INPUT
+        Hi : BYTE;
+        Lo : BYTE;
+    END_VAR
+    BEGIN
+        #st_0029: RETURN UINT_TO_WORD(WORD_TO_UINT(BYTE_TO_WORD(Hi) SHL 8) + BYTE_TO_UINT(Lo));
+END_STRUCTURED_POU
+
+(* Extract big-endian high byte from a 16-bit register word. *)
+STRUCTURED_POU WordHiByte (st_0030) KIND FC : BYTE
+    VAR_INPUT
+        Val : WORD;
+    END_VAR
+    BEGIN
+        #st_0031: RETURN WORD_TO_BYTE(Val SHR 8);
+END_STRUCTURED_POU
+
+(* Extract big-endian low byte from a 16-bit register word. *)
+STRUCTURED_POU WordLoByte (st_0032) KIND FC : BYTE
+    VAR_INPUT
+        Val : WORD;
+    END_VAR
+    BEGIN
+        #st_0033: RETURN WORD_TO_BYTE(Val);
+END_STRUCTURED_POU
+
+(* Update Modbus RTU CRC-16 (poly 0xA001, LSB-first) with one byte. *)
+STRUCTURED_POU UpdateCrc16Byte (st_0034) KIND FC : WORD
+    VAR_INPUT
+        Crc : WORD;
+        DataByte : BYTE;
+    END_VAR
+    VAR_TEMP
+        BitIdx (st_0035) : DINT;
+        Acc (st_0036) : WORD;
+    END_VAR
+    BEGIN
+        #st_0037: Acc := Crc BIT_XOR BYTE_TO_WORD(DataByte);
+        #st_0041: FOR BitIdx := 0 TO 7 BY 1 DO
+            #st_0040: IF (Acc BIT_AND 1) != 0 THEN
+                #st_0038: Acc := Acc SHR 1 BIT_XOR 40961;
+            ELSE
+                #st_0039: Acc := Acc SHR 1;
+            END_IF;
+        END_FOR;
+        #st_0042: RETURN Acc;
+END_STRUCTURED_POU
+
+(* Compute Modbus CRC-16 over the first Count bytes of RxBuf. *)
+STRUCTURED_POU ComputeRxCrc16 (st_0043) KIND FC : WORD
+    VAR_INPUT
+        Count : DINT;
+    END_VAR
+    VAR_TEMP
+        Idx (st_0044) : DINT;
+        Crc (st_0045) : WORD;
+    END_VAR
+    BEGIN
+        #st_0046: Crc := 65535;
+        #st_0048: FOR Idx := 0 TO Count - 1 BY 1 DO
+            #st_0047: Crc := UpdateCrc16Byte(Crc, RxBuf[Idx]);
+        END_FOR;
+        #st_0049: RETURN Crc;
+END_STRUCTURED_POU
+
+(* Append Little-Endian Modbus CRC-16 to TxBuf[0..PayloadLen-1] and return frame length. *)
+STRUCTURED_POU AppendTxCrc (st_0050) KIND FC : DINT
+    VAR_INPUT
+        PayloadLen : DINT;
+    END_VAR
+    VAR_TEMP
+        Idx (st_0051) : DINT;
+        Crc (st_0052) : WORD;
+    END_VAR
+    BEGIN
+        #st_0053: Crc := 65535;
+        #st_0055: FOR Idx := 0 TO PayloadLen - 1 BY 1 DO
+            #st_0054: Crc := UpdateCrc16Byte(Crc, TxBuf[Idx]);
+        END_FOR;
+        #st_0056: TxBuf[PayloadLen] := WordLoByte(Crc);
+        #st_0057: TxBuf[PayloadLen + 1] := WordHiByte(Crc);
+        #st_0058: RETURN PayloadLen + 2;
+END_STRUCTURED_POU
+
+(* Zero the transmit framebuffer and reset FIFO chunk cursors. *)
+STRUCTURED_POU ClearTxBuffer (st_0059) KIND FC : DINT
+    VAR_TEMP
+        Idx (st_0060) : DINT;
+    END_VAR
+    BEGIN
+        #st_0062: FOR Idx := 0 TO 15 BY 1 DO
+            #st_0061: TxBuf[Idx] := 0;
+        END_FOR;
+        #st_0063: TxFrameLen := 0;
+        #st_0064: TxChunkStart := 0;
+        #st_0065: TxChunkLen := 0;
+        #st_0066: TxPending := 0;
+        #st_0067: TxOffset := 0;
+        #st_0068: RETURN 0;
+END_STRUCTURED_POU
+
+(* Encode a 5-byte Modbus RTU exception response frame for Slave 0x01. *)
+STRUCTURED_POU BuildExceptionFrame (st_0069) KIND FC : DINT
+    VAR_INPUT
+        FuncCode : BYTE;
+        ExcCode : BYTE;
+    END_VAR
+    VAR_TEMP
+        Cleared (st_0070) : DINT;
+        Total (st_0071) : DINT;
+    END_VAR
+    BEGIN
+        #st_0072: Cleared := ClearTxBuffer();
+        #st_0073: TxBuf[0] := 1;
+        #st_0074: TxBuf[1] := FuncCode BIT_OR 128;
+        #st_0075: TxBuf[2] := ExcCode;
+        #st_0076: Total := AppendTxCrc(3);
+        #st_0077: TxFrameLen := Total;
+        #st_0078: TxPending := Total;
+        #st_0079: TxOffset := 0;
+        #st_0080: RETURN Total;
+END_STRUCTURED_POU
+
+(* Read a 16-bit VFD holding register by zero-based Modbus address. *)
+STRUCTURED_POU ReadRegByAddr (st_0081) KIND FC : WORD
+    VAR_INPUT
+        Addr : DINT;
+    END_VAR
+    VAR_TEMP
+        Result (st_0082) : WORD := 0;
+    END_VAR
+    BEGIN
+        #st_0089: CASE Addr OF
+            WHEN 0:
+                #st_0083: Result := ControlWord;
+            WHEN 1:
+                #st_0084: Result := FreqSetpoint;
+            WHEN 2:
+                #st_0085: Result := ActualFreq;
+            WHEN 3:
+                #st_0086: Result := MotorTemp;
+            WHEN 4:
+                #st_0087: Result := FaultStatus;
+            ELSE
+                #st_0088: Result := 0;
+        END_CASE;
+        #st_0090: RETURN Result;
+END_STRUCTURED_POU
+
+(* Enforce NC Emergency_Stop, communication watchdog, and live VFD telemetry. *)
+STRUCTURED_POU ApplySafetyAndTelemetry (st_0091) KIND FC : BOOL
+    VAR_INPUT
+        NowTime : TIME;
+        EmergOk : BOOL;
+    END_VAR
+    VAR CONSTANT
+        CommPulseDuration (st_0092) : TIME := T#100ms;
+        WatchdogDuration (st_0093) : TIME := T#5s;
+        TempBaseTenths (st_0094) : DINT := 355;
+    END_VAR
+    VAR_TEMP
+        FreqVal (st_0095) : DINT;
+    END_VAR
+    BEGIN
+        #st_0105: IF NOT EmergOk THEN
+            #st_0096: ControlWord := 0;
+            #st_0097: FaultStatus := 1;
+        ELSIF ControlWord == 1 AND CommEverValid AND NowTime - LastValidTime >= WatchdogDuration THEN
+            #st_0098: WatchdogFault := true;
+            #st_0099: ControlWord := 0;
+            #st_0100: TimeoutLight := true;
+            #st_0101: FaultStatus := 2;
+        ELSIF WatchdogFault THEN
+            #st_0102: ControlWord := 0;
+            #st_0103: FaultStatus := 2;
+        ELSE
+            #st_0104: FaultStatus := 0;
+        END_IF;
+        #st_0106: MotorRunLight := EmergOk AND NOT WatchdogFault AND ControlWord == 1;
+        #st_0109: IF MotorRunLight THEN
+            #st_0107: ActualFreq := FreqSetpoint;
+        ELSE
+            #st_0108: ActualFreq := 0;
+        END_IF;
+        #st_0110: FreqVal := UINT_TO_DINT(WORD_TO_UINT(ActualFreq));
+        #st_0111: MotorTemp := UINT_TO_WORD(DINT_TO_UINT(TempBaseTenths + FreqVal / 10));
+        #st_0112: CommOkLight := CommEverValid AND NowTime - LastValidTime < CommPulseDuration;
+        #st_0113: RETURN MotorRunLight;
+END_STRUCTURED_POU
+
+(* Validate a completed RS-485 frame and generate either silence or a Modbus response. *)
+STRUCTURED_POU DispatchRxFrame (st_0114) KIND FC : DINT
+    VAR_INPUT
+        FrameLen : DINT;
+        Overflow : BOOL;
+        NowTime : TIME;
+        EmergOk : BOOL;
+    END_VAR
+    VAR_TEMP
+        Cleared (st_0115) : DINT;
+        Func (st_0116) : BYTE;
+        CalcCrc (st_0117) : WORD;
+        RecvCrc (st_0118) : WORD;
+        Addr (st_0119) : DINT;
+        Qty (st_0120) : DINT;
+        Val (st_0121) : DINT;
+        Idx (st_0122) : DINT;
+        OutPos (st_0123) : DINT;
+        RegWord (st_0124) : WORD;
+        Total (st_0125) : DINT;
+        DummySafe (st_0126) : BOOL;
+    END_VAR
+    BEGIN
+        (* Short frames, buffer overflows, and frames for other slaves stay silent on RS-485. *)
+        #st_0129: IF Overflow OR FrameLen < 4 OR RxBuf[0] != 1 THEN
+            #st_0127: Cleared := ClearTxBuffer();
+            #st_0128: RETURN 0;
+        END_IF;
+        #st_0130: CalcCrc := ComputeRxCrc16(FrameLen - 2);
+        #st_0131: RecvCrc := MakeWord(RxBuf[FrameLen - 1], RxBuf[FrameLen - 2]);
+        #st_0135: IF CalcCrc != RecvCrc THEN
+            #st_0132: CrcErrLight := true;
+            #st_0133: Cleared := ClearTxBuffer();
+            #st_0134: RETURN 0;
+        END_IF;
+        #st_0136: CrcErrLight := false;
+        #st_0137: LastValidTime := NowTime;
+        #st_0138: CommEverValid := true;
+        #st_0139: Func := RxBuf[1];
+        #st_0164: IF Func == 3 THEN
+            #st_0141: IF FrameLen != 8 THEN
+                #st_0140: RETURN BuildExceptionFrame(Func, 3);
+            END_IF;
+            #st_0142: Addr := UINT_TO_DINT(WORD_TO_UINT(MakeWord(RxBuf[2], RxBuf[3])));
+            #st_0143: Qty := UINT_TO_DINT(WORD_TO_UINT(MakeWord(RxBuf[4], RxBuf[5])));
+            #st_0145: IF Qty < 1 OR Qty > 5 THEN
+                #st_0144: RETURN BuildExceptionFrame(Func, 3);
+            END_IF;
+            #st_0147: IF Addr < 0 OR Addr + Qty > 5 THEN
+                #st_0146: RETURN BuildExceptionFrame(Func, 2);
+            END_IF;
+            #st_0148: DummySafe := ApplySafetyAndTelemetry(NowTime, EmergOk);
+            #st_0149: Cleared := ClearTxBuffer();
+            #st_0150: TxBuf[0] := 1;
+            #st_0151: TxBuf[1] := 3;
+            #st_0152: TxBuf[2] := UINT_TO_BYTE(DINT_TO_UINT(Qty * 2));
+            #st_0153: OutPos := 3;
+            #st_0158: FOR Idx := 0 TO Qty - 1 BY 1 DO
+                #st_0154: RegWord := ReadRegByAddr(Addr + Idx);
+                #st_0155: TxBuf[OutPos] := WordHiByte(RegWord);
+                #st_0156: TxBuf[OutPos + 1] := WordLoByte(RegWord);
+                #st_0157: OutPos := OutPos + 2;
+            END_FOR;
+            #st_0159: Total := AppendTxCrc(OutPos);
+            #st_0160: TxFrameLen := Total;
+            #st_0161: TxPending := Total;
+            #st_0162: TxOffset := 0;
+            #st_0163: RETURN Total;
+        END_IF;
+        #st_0191: IF Func == 6 THEN
+            #st_0166: IF FrameLen != 8 THEN
+                #st_0165: RETURN BuildExceptionFrame(Func, 3);
+            END_IF;
+            #st_0167: Addr := UINT_TO_DINT(WORD_TO_UINT(MakeWord(RxBuf[2], RxBuf[3])));
+            #st_0168: Val := UINT_TO_DINT(WORD_TO_UINT(MakeWord(RxBuf[4], RxBuf[5])));
+            #st_0170: IF Addr < 0 OR Addr > 4 THEN
+                #st_0169: RETURN BuildExceptionFrame(Func, 2);
+            END_IF;
+            #st_0172: IF Addr >= 2 THEN
+                #st_0171: RETURN BuildExceptionFrame(Func, 2);
+            END_IF;
+            #st_0183: IF Addr == 0 THEN
+                #st_0179: IF Val > 2 THEN
+                    #st_0173: RETURN BuildExceptionFrame(Func, 3);
+                ELSIF Val == 2 THEN
+                    #st_0174: WatchdogFault := false;
+                    #st_0175: TimeoutLight := false;
+                    #st_0176: ControlWord := 0;
+                ELSIF Val == 0 THEN
+                    #st_0177: ControlWord := 0;
+                ELSIF EmergOk AND NOT WatchdogFault THEN
+                    #st_0178: ControlWord := 1;
+                END_IF;
+            ELSE
+                #st_0181: IF Val > 500 THEN
+                    #st_0180: RETURN BuildExceptionFrame(Func, 3);
+                END_IF;
+                #st_0182: FreqSetpoint := UINT_TO_WORD(DINT_TO_UINT(Val));
+            END_IF;
+            #st_0184: Cleared := ClearTxBuffer();
+            #st_0186: FOR Idx := 0 TO 7 BY 1 DO
+                #st_0185: TxBuf[Idx] := RxBuf[Idx];
+            END_FOR;
+            #st_0187: TxFrameLen := 8;
+            #st_0188: TxPending := 8;
+            #st_0189: TxOffset := 0;
+            #st_0190: RETURN 8;
+        END_IF;
+        #st_0192: RETURN BuildExceptionFrame(Func, 1);
+END_STRUCTURED_POU
+
+(* Copy a 16-bit WORD register value for Ladder rung assignments. *)
+STRUCTURED_POU CopyWord (st_0193) KIND FC : WORD
+    VAR_INPUT
+        Val : WORD;
+    END_VAR
+    BEGIN
+        #st_0194: RETURN Val;
+END_STRUCTURED_POU
+
+(* Return zero as DINT for Ladder cursor resets. *)
+STRUCTURED_POU ZeroDint (st_0195) KIND FC : DINT
+    BEGIN
+        #st_0196: RETURN 0;
+END_STRUCTURED_POU
+
+(* Calculate simulated motor temperature in tenths of degC from ActualFreq. *)
+STRUCTURED_POU CalcMotorTemp (st_0197) KIND FC : WORD
+    VAR_INPUT
+        ActualFreqWord : WORD;
+    END_VAR
+    VAR_TEMP
+        FreqVal (st_0198) : DINT;
+    END_VAR
+    BEGIN
+        #st_0199: FreqVal := UINT_TO_DINT(WORD_TO_UINT(ActualFreqWord));
+        #st_0200: RETURN UINT_TO_WORD(DINT_TO_UINT(355 + FreqVal / 10));
+END_STRUCTURED_POU
+
+(* Push one incoming UART byte into RxBuf and stamp LastRxTime. *)
+STRUCTURED_POU CaptureRxByte (st_0201) KIND FC : DINT
+    VAR_INPUT
+        ByteIn : BYTE;
+        NowTime : TIME;
+    END_VAR
+    BEGIN
+        #st_0205: IF RxLen < 16 THEN
+            #st_0202: RxBuf[RxLen] := ByteIn;
+            #st_0203: RxLen := RxLen + 1;
+        ELSE
+            #st_0204: RxOverflow := true;
+        END_IF;
+        #st_0206: LastRxTime := NowTime;
+        #st_0207: RETURN RxLen;
+END_STRUCTURED_POU
+
+(* Close the completed RS-485 frame buffer and dispatch it to Modbus RTU handlers. *)
+STRUCTURED_POU FinishAndDispatchRx (st_0208) KIND FC : DINT
+    VAR_INPUT
+        NowTime : TIME;
+        EmergOk : BOOL;
+    END_VAR
+    VAR_TEMP
+        FrameLen (st_0209) : DINT;
+        WasOverflow (st_0210) : BOOL;
+    END_VAR
+    BEGIN
+        #st_0211: FrameLen := RxLen;
+        #st_0212: WasOverflow := RxOverflow;
+        #st_0213: RxLen := 0;
+        #st_0214: RxOverflow := false;
+        #st_0215: RETURN DispatchRxFrame(FrameLen, WasOverflow, NowTime, EmergOk);
+END_STRUCTURED_POU
+
+(* Emit up to Budget bytes from the queued UART TX FIFO and return chunk length. *)
+STRUCTURED_POU EmitTxChunk (st_0216) KIND FC : DINT
+    VAR_INPUT
+        Budget : DINT;
+    END_VAR
+    VAR_TEMP
+        Chunk (st_0217) : DINT;
+    END_VAR
+    BEGIN
+        #st_0218: Chunk := Budget;
+        #st_0220: IF TxPending < Chunk THEN
+            #st_0219: Chunk := TxPending;
+        END_IF;
+        #st_0221: TxChunkStart := TxOffset;
+        #st_0222: TxOffset := TxOffset + Chunk;
+        #st_0223: TxPending := TxPending - Chunk;
+        #st_0224: RETURN Chunk;
+END_STRUCTURED_POU
+
+NETWORK OB_MAIN
+    VAR
+        TxCleared : DINT := 0;
+        TxSentThisScan : BOOL := false;
+        BusAlert : BOOL := false;
+    END_VAR
+
+    RUNG 1 (tx_idle_clear):
+        CMP EQ(TxPending, 0) @(0,0) -- CMP GT(TxFrameLen, 0) @(0,1) --
+        CALL ClearTxBuffer () => TxCleared @(0,2);
+    RUNG 2 (pre_estop_guard):
+        |/| EmergencyOk @(0,0) -- CALL CopyWord (0) => ControlWord @(0,1) --
+        CALL CopyWord (1) => FaultStatus @(0,2);
+    RUNG 3 (pre_watchdog_trip):
+        | | EmergencyOk @(0,0) -- CMP EQ(ControlWord, 1) @(0,1) -- | | CommEverValid @(0,2) --
+        CMP GE(Now - LastValidTime, T#5000ms) @(0,3) --
+        (S) WatchdogFault @(0,4) -- (S) TimeoutLight @(0,5) --
+        CALL CopyWord (0) => ControlWord @(0,6) -- CALL CopyWord (2) => FaultStatus @(0,7);
+    RUNG 4 (pre_fault_hold):
+        | | EmergencyOk @(0,0) -- | | WatchdogFault @(0,1) --
+        CALL CopyWord (0) => ControlWord @(0,2) -- CALL CopyWord (2) => FaultStatus @(0,3);
+    RUNG 5 (pre_fault_clear):
+        | | EmergencyOk @(0,0) -- |/| WatchdogFault @(0,1) -- CALL CopyWord (0) => FaultStatus @(0,2);
+    RUNG 6 (pre_motor_run_interlock):
+        | | EmergencyOk @(0,0) -- |/| WatchdogFault @(0,1) -- CMP EQ(ControlWord, 1) @(0,2) --
+        ( ) MotorRunLight @(0,3);
+    RUNG 7 (pre_actual_freq_run): | | MotorRunLight @(0,0) -- CALL CopyWord (FreqSetpoint) => ActualFreq @(0,1);
+    RUNG 8 (pre_actual_freq_stop): |/| MotorRunLight @(0,0) -- CALL CopyWord (0) => ActualFreq @(0,1);
+    RUNG 9 (pre_motor_temp): CALL CalcMotorTemp (ActualFreq) => MotorTemp @(0,0);
+    RUNG 10 (rx_byte_capture): | | RxByteValid @(0,0) -- CALL CaptureRxByte (RxByte, Now) => RxLen @(0,1);
+    RUNG 11 (t35_frame_dispatch):
+        |/| RxByteValid @(0,0) -- CMP GT(RxLen, 0) @(0,1) -- CMP GE(Now - LastRxTime, T#10ms) @(0,2) --
+        CALL FinishAndDispatchRx (Now, EmergencyOk) => TxFrameLen @(0,3);
+    RUNG 12 (post_estop_guard):
+        |/| EmergencyOk @(0,0) -- CALL CopyWord (0) => ControlWord @(0,1) --
+        CALL CopyWord (1) => FaultStatus @(0,2);
+    RUNG 13 (post_watchdog_status):
+        | | EmergencyOk @(0,0) -- | | WatchdogFault @(0,1) --
+        CALL CopyWord (0) => ControlWord @(0,2) -- CALL CopyWord (2) => FaultStatus @(0,3);
+    RUNG 14 (post_fault_clear):
+        | | EmergencyOk @(0,0) -- |/| WatchdogFault @(0,1) -- CALL CopyWord (0) => FaultStatus @(0,2);
+    RUNG 15 (motor_run_interlock):
+        | | EmergencyOk @(0,0) -- |/| WatchdogFault @(0,1) -- CMP EQ(ControlWord, 1) @(0,2) --
+        ( ) MotorRunLight @(0,3);
+    RUNG 16 (actual_freq_run): | | MotorRunLight @(0,0) -- CALL CopyWord (FreqSetpoint) => ActualFreq @(0,1);
+    RUNG 17 (actual_freq_stop): |/| MotorRunLight @(0,0) -- CALL CopyWord (0) => ActualFreq @(0,1);
+    RUNG 18 (motor_temp): CALL CalcMotorTemp (ActualFreq) => MotorTemp @(0,0);
+    RUNG 19 (comm_ok_pulse):
+        | | CommEverValid @(0,0) -- CMP LT(Now - LastValidTime, T#100ms) @(0,1) -- ( ) CommOkLight @(0,2);
+    RUNG 20 (tx_fifo_emit):
+        CMP GT(TxPending, 0) @(0,0) -- CMP GT(TxBudget, 0) @(0,1) --
+        CALL EmitTxChunk (TxBudget) => TxChunkLen @(0,2) -- ( ) TxSentThisScan @(0,3);
+    RUNG 21 (tx_fifo_idle):
+        |/| TxSentThisScan @(0,0) -- CALL ZeroDint () => TxChunkStart @(0,1) --
+        CALL ZeroDint () => TxChunkLen @(0,2);
+    RUNG 22 (bus_alert): BRANCH @(0,0) { | | CrcErrLight @(0,0) || | | TimeoutLight @(1,0) } -- ( ) BusAlert @(0,1);
+END_NETWORK

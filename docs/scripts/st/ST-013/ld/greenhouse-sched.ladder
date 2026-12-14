@@ -1,0 +1,319 @@
+(* Calendar inputs are local civil time; safety contacts are true when healthy. *)
+VAR_GLOBAL
+    Year (st_0001) : DINT := 2026;
+    Month (st_0002) : DINT := 1;
+    Day (st_0003) : DINT := 1;
+    Hour (st_0004) : DINT := 0;
+    Minute (st_0005) : DINT := 0;
+    EmergencyOk (st_0006) : BOOL := true;
+    TankEmpty (st_0007) : BOOL := false;
+    CancelCmd (st_0008) : BOOL := false;
+    TempTenths (st_0009) : DINT := 200;
+    RainDetected (st_0010) : BOOL := false;
+    MaintZ0 (st_0011) : BOOL := false;
+    MaintZ1 (st_0012) : BOOL := false;
+    MaintZ2 (st_0013) : BOOL := false;
+    MaintZ3 (st_0014) : BOOL := false;
+    CancelWindowKey (st_0015) : DINT := 0;
+    WindowKey (st_0016) : DINT := 0;
+    ActiveSlot (st_0017) : DINT := -(1);
+    ActiveZone (st_0018) : DINT := -(1);
+    Valve0 (st_0019) : BOOL := false;
+    Valve1 (st_0020) : BOOL := false;
+    Valve2 (st_0021) : BOOL := false;
+    Valve3 (st_0022) : BOOL := false;
+    PumpOn (st_0023) : BOOL := false;
+    AlarmLight (st_0024) : BOOL := false;
+    BlockedLight (st_0025) : BOOL := false;
+END_VAR
+
+STRUCTURED_POU DaysInMonth (st_0026) KIND FC : DINT
+    VAR_INPUT
+        Y : DINT;
+        M : DINT;
+    END_VAR
+    BEGIN
+        #st_0033: CASE M OF
+            WHEN 1, 3, 5, 7, 8, 10, 12:
+                #st_0027: RETURN 31;
+            WHEN 4, 6, 9, 11:
+                #st_0028: RETURN 30;
+            WHEN 2:
+                #st_0031: IF Y MOD 4 == 0 AND Y MOD 100 != 0 OR Y MOD 400 == 0 THEN
+                    #st_0029: RETURN 29;
+                ELSE
+                    #st_0030: RETURN 28;
+                END_IF;
+            ELSE
+                #st_0032: RETURN 0;
+        END_CASE;
+END_STRUCTURED_POU
+
+STRUCTURED_POU ScheduleKey (st_0034) KIND FC : DINT
+    VAR_INPUT
+        Y : DINT;
+        M : DINT;
+        D : DINT;
+        H : DINT;
+        Min : DINT;
+    END_VAR
+    VAR_TEMP
+        PrevY (st_0035) : DINT;
+        PrevM (st_0036) : DINT;
+        PrevD (st_0037) : DINT;
+        NowMin (st_0038) : DINT;
+        StartMin (st_0039) : DINT;
+        Duration (st_0040) : DINT;
+        _ret (st_0156) : DINT;
+    END_VAR
+    BEGIN
+        #st_0041: _ret := 0;
+        #st_0043: IF Y < 1970 OR M < 1 OR M > 12 OR D < 1 OR D > DaysInMonth(Y, M) OR H < 0 OR H > 23 OR Min < 0 OR Min > 59 THEN
+            #st_0042: RETURN _ret;
+        END_IF;
+        #st_0044: NowMin := H * 60 + Min;
+        #st_0053: CASE M OF
+            WHEN 12, 1, 2:
+                #st_0045: StartMin := 720;
+                #st_0046: Duration := 10;
+            WHEN 3, 4, 5:
+                #st_0047: StartMin := 390;
+                #st_0048: Duration := 20;
+            WHEN 6, 7, 8:
+                #st_0049: StartMin := 1420;
+                #st_0050: Duration := 15;
+            WHEN 9, 10, 11:
+                #st_0051: StartMin := 420;
+                #st_0052: Duration := 15;
+        END_CASE;
+        #st_0055: IF NowMin >= StartMin AND NowMin < StartMin + 4 * Duration THEN
+            #st_0054: RETURN Y * 10000 + M * 100 + D;
+        END_IF;
+        (* The previous civil date owns the window after midnight. *)
+        #st_0067: IF NowMin < 40 THEN
+            #st_0056: PrevY := Y;
+            #st_0057: PrevM := M;
+            #st_0058: PrevD := D - 1;
+            #st_0064: IF PrevD == 0 THEN
+                #st_0059: PrevM := M - 1;
+                #st_0062: IF PrevM == 0 THEN
+                    #st_0060: PrevM := 12;
+                    #st_0061: PrevY := Y - 1;
+                END_IF;
+                #st_0063: PrevD := DaysInMonth(PrevY, PrevM);
+            END_IF;
+            #st_0066: IF PrevM >= 6 AND PrevM <= 8 THEN
+                #st_0065: _ret := PrevY * 10000 + PrevM * 100 + PrevD;
+            END_IF;
+        END_IF;
+        #st_0157: RETURN _ret;
+END_STRUCTURED_POU
+
+STRUCTURED_POU ScheduleSlot (st_0068) KIND FC : DINT
+    VAR_INPUT
+        KeyVal : DINT;
+        H : DINT;
+        Min : DINT;
+    END_VAR
+    VAR_TEMP
+        StartMonth (st_0069) : DINT;
+        StartMin (st_0070) : DINT;
+        Duration (st_0071) : DINT;
+        Remaining (st_0072) : DINT;
+        Slot (st_0073) : DINT;
+        _ret (st_0158) : DINT;
+    END_VAR
+    BEGIN
+        #st_0074: _ret := -(1);
+        #st_0076: IF KeyVal == 0 THEN
+            #st_0075: RETURN _ret;
+        END_IF;
+        #st_0077: StartMonth := KeyVal MOD 10000 / 100;
+        #st_0087: CASE StartMonth OF
+            WHEN 12, 1, 2:
+                #st_0078: StartMin := 720;
+                #st_0079: Duration := 10;
+            WHEN 3, 4, 5:
+                #st_0080: StartMin := 390;
+                #st_0081: Duration := 20;
+            WHEN 6, 7, 8:
+                #st_0082: StartMin := 1420;
+                #st_0083: Duration := 15;
+            WHEN 9, 10, 11:
+                #st_0084: StartMin := 420;
+                #st_0085: Duration := 15;
+            ELSE
+                #st_0086: RETURN _ret;
+        END_CASE;
+        #st_0088: Remaining := H * 60 + Min - StartMin;
+        #st_0090: IF Remaining < 0 THEN
+            #st_0089: Remaining := Remaining + 1440;
+        END_IF;
+        #st_0091: Slot := 0;
+        #st_0094: WHILE Remaining >= Duration AND Slot < 4 DO
+            #st_0092: Remaining := Remaining - Duration;
+            #st_0093: Slot := Slot + 1;
+        END_WHILE;
+        #st_0096: IF Slot < 4 THEN
+            #st_0095: _ret := Slot;
+        END_IF;
+        #st_0159: RETURN _ret;
+END_STRUCTURED_POU
+
+STRUCTURED_POU NextCancelKey (st_0097) KIND FC : DINT
+    VAR_INPUT
+        KeyVal : DINT;
+        Command : BOOL;
+        Previous : DINT;
+    END_VAR
+    VAR_TEMP
+        _ret (st_0160) : DINT;
+    END_VAR
+    BEGIN
+        #st_0098: _ret := 0;
+        #st_0101: IF KeyVal != 0 THEN
+            #st_0100: IF Command OR Previous == KeyVal THEN
+                #st_0099: _ret := KeyVal;
+            END_IF;
+        END_IF;
+        #st_0161: RETURN _ret;
+END_STRUCTURED_POU
+
+STRUCTURED_POU SelectZone (st_0102) KIND FC : DINT
+    VAR_INPUT
+        Slot : DINT;
+        EmergOk : BOOL;
+        Empty : BOOL;
+        Cancelled : BOOL;
+        Temp : DINT;
+        Rain : BOOL;
+        M0 : BOOL;
+        M1 : BOOL;
+        M2 : BOOL;
+        M3 : BOOL;
+        Cmd0 : BOOL;
+        Cmd1 : BOOL;
+        Cmd2 : BOOL;
+        Cmd3 : BOOL;
+        CmdPump : BOOL;
+    END_VAR
+    VAR_TEMP
+        I (st_0103) : DINT;
+        VerifyCount (st_0104) : DINT;
+        Safe (st_0105) : BOOL;
+        _ret (st_0162) : DINT;
+    END_VAR
+    BEGIN
+        #st_0106: _ret := -(1);
+        #st_0107: VerifyCount := 0;
+        #st_0112: WHILE true DO
+            #st_0108: Safe := EmergOk AND NOT Empty AND NOT Cmd0 AND NOT Cmd1 AND NOT Cmd2 AND NOT Cmd3 AND NOT CmdPump;
+            #st_0109: VerifyCount := VerifyCount + 1;
+            #st_0111: IF Safe OR VerifyCount >= 1 THEN
+                #st_0110: EXIT;
+            END_IF;
+        END_WHILE;
+        #st_0114: IF Slot < 0 OR Slot > 3 THEN
+            #st_0113: RETURN _ret;
+        END_IF;
+        #st_0128: FOR I := 0 TO 3 BY 1 DO
+            #st_0116: IF NOT Safe THEN
+                #st_0115: EXIT;
+            END_IF;
+            #st_0118: IF Cancelled THEN
+                #st_0117: EXIT;
+            END_IF;
+            #st_0120: IF Temp < 20 THEN
+                #st_0119: EXIT;
+            END_IF;
+            #st_0122: IF I != Slot THEN
+                #st_0121: CONTINUE;
+            END_IF;
+            #st_0124: IF Rain AND I >= 2 THEN
+                #st_0123: CONTINUE;
+            END_IF;
+            #st_0126: IF I == 0 AND M0 OR I == 1 AND M1 OR I == 2 AND M2 OR I == 3 AND M3 THEN
+                #st_0125: CONTINUE;
+            END_IF;
+            #st_0127: _ret := I;
+        END_FOR;
+        #st_0163: RETURN _ret;
+END_STRUCTURED_POU
+
+STRUCTURED_POU ValveForZone (st_0129) KIND FC : BOOL
+    VAR_INPUT
+        Selected : DINT;
+        Number : DINT;
+    END_VAR
+    BEGIN
+        #st_0130: RETURN Selected == Number;
+END_STRUCTURED_POU
+
+STRUCTURED_POU IsBlocked (st_0131) KIND FC : BOOL
+    VAR_INPUT
+        Slot : DINT;
+        EmergOk : BOOL;
+        Empty : BOOL;
+        Cancelled : BOOL;
+        Temp : DINT;
+        Rain : BOOL;
+    END_VAR
+    BEGIN
+        #st_0132: RETURN Slot >= 0 AND EmergOk AND NOT Empty AND (Cancelled OR Temp < 20 OR Rain);
+END_STRUCTURED_POU
+
+STRUCTURED_POU IsCancelled (st_0133) KIND FC : BOOL
+    VAR_INPUT
+        KeyVal : DINT;
+        Latched : DINT;
+    END_VAR
+    BEGIN
+        #st_0134: RETURN KeyVal != 0 AND Latched == KeyVal;
+END_STRUCTURED_POU
+
+STRUCTURED_POU PumpForZone (st_0135) KIND FC : BOOL
+    VAR_INPUT
+        Selected : DINT;
+    END_VAR
+    BEGIN
+        #st_0136: RETURN Selected >= 0;
+END_STRUCTURED_POU
+
+STRUCTURED_POU CriticalAlarm (st_0137) KIND FC : BOOL
+    VAR_INPUT
+        EmergOk : BOOL;
+        Empty : BOOL;
+    END_VAR
+    BEGIN
+        #st_0138: RETURN NOT EmergOk OR Empty;
+END_STRUCTURED_POU
+
+NETWORK OB_MAIN
+    RUNG 1 (calendar): CALL ScheduleKey (Year, Month, Day, Hour, Minute) => WindowKey @(0,0);
+    RUNG 2 (slot): CALL ScheduleSlot (WindowKey, Hour, Minute) => ActiveSlot @(0,0);
+    RUNG 3 (cancel): CALL NextCancelKey (WindowKey, CancelCmd, CancelWindowKey) => CancelWindowKey @(0,0);
+    RUNG 4 (clear_commands):
+        (R) PumpOn @(0,0) -- (R) Valve0 @(0,1) -- (R) Valve1 @(0,2) --
+        (R) Valve2 @(0,3) -- (R) Valve3 @(0,4);
+    RUNG 5 (select): CALL SelectZone (ActiveSlot, EmergencyOk, TankEmpty,
+        CancelWindowKey == WindowKey AND WindowKey != 0, TempTenths, RainDetected,
+        MaintZ0, MaintZ1, MaintZ2, MaintZ3,
+        Valve0, Valve1, Valve2, Valve3, PumpOn) => ActiveZone @(0,0);
+    RUNG 5 (valves):
+        CALL ValveForZone (ActiveZone, 0) => Valve0 @(0,0) --
+        CALL ValveForZone (ActiveZone, 1) => Valve1 @(0,1) --
+        CALL ValveForZone (ActiveZone, 2) => Valve2 @(0,2) --
+        CALL ValveForZone (ActiveZone, 3) => Valve3 @(0,3);
+    RUNG 6 (pump): BRANCH @(0,0) {
+        | | Valve0 @(0,0)
+        || | | Valve1 @(1,0)
+        || | | Valve2 @(2,0)
+        || | | Valve3 @(3,0)
+    } -- ( ) PumpOn @(0,1);
+    RUNG 7 (alarm): BRANCH @(0,0) {
+        |/| EmergencyOk @(0,0)
+        || | | TankEmpty @(1,0)
+    } -- ( ) AlarmLight @(0,1);
+    RUNG 8 (blocked): CALL IsBlocked (ActiveSlot, EmergencyOk, TankEmpty,
+        CancelWindowKey == WindowKey AND WindowKey != 0, TempTenths, RainDetected) => BlockedLight @(0,0);
+END_NETWORK

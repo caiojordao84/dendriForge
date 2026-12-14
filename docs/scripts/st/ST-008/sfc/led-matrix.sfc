@@ -1,0 +1,413 @@
+VAR_GLOBAL
+    Enable : BOOL := FALSE;
+    RequestedDigit : DINT := 9;
+    RotateMode : DINT := 0;
+    Now : TIME := T#0ms;
+
+    SpiValid : BOOL := FALSE;
+    ActiveDigit : DINT := 9;
+    RowIndex : DINT := 0;
+    TxAddr : BYTE := 0;
+    TxMask : BYTE := 0;
+    SpiWord : WORD := 0;
+    InvalidDigit : BOOL := FALSE;
+    FrameCount : DINT := 0;
+
+    FrameBuf : ARRAY[0..7] OF BYTE;
+    WasEnabled : BOOL := FALSE;
+    PendingDigit : DINT := 9;
+    NextRow : DINT := 0;
+    LastRowTime : TIME := T#0ms;
+END_VAR
+
+FUNCTION PackRow : BYTE
+    VAR_INPUT
+        HiNib : BYTE;
+        LoNib : BYTE;
+    END_VAR
+    RETURN ((HiNib SHL 4) BIT_AND 240) BIT_OR (LoNib BIT_AND 15);
+END_FUNCTION
+
+FUNCTION RotLeft8 : BYTE
+    VAR_INPUT
+        Val : BYTE;
+    END_VAR
+    RETURN ((Val SHL 1) BIT_AND 254) BIT_OR ((Val SHR 7) BIT_AND 1);
+END_FUNCTION
+
+FUNCTION RotRight8 : BYTE
+    VAR_INPUT
+        Val : BYTE;
+    END_VAR
+    RETURN ((Val SHR 1) BIT_AND 127) BIT_OR ((Val SHL 7) BIT_AND 128);
+END_FUNCTION
+
+FUNCTION ApplyRotate : BYTE
+    VAR_INPUT
+        Val : BYTE;
+        Mode : DINT;
+    END_VAR
+    VAR_TEMP
+        Result : BYTE := 0;
+    END_VAR
+    CASE Mode OF
+        1: Result := RotLeft8(Val);
+        2: Result := RotRight8(Val);
+        ELSE Result := Val;
+    END_CASE;
+    RETURN Result;
+END_FUNCTION
+
+FUNCTION PackSpiWord : WORD
+    VAR_INPUT
+        Addr : BYTE;
+        Mask : BYTE;
+    END_VAR
+    RETURN UINT_TO_WORD(WORD_TO_UINT(BYTE_TO_WORD(Addr) SHL 8) + BYTE_TO_UINT(Mask));
+END_FUNCTION
+
+FUNCTION ExtractTxAddr : BYTE
+    VAR_INPUT
+        WordVal : WORD;
+    END_VAR
+    RETURN WORD_TO_BYTE(WordVal SHR 8);
+END_FUNCTION
+
+FUNCTION ExtractTxMask : BYTE
+    VAR_INPUT
+        WordVal : WORD;
+    END_VAR
+    RETURN WORD_TO_BYTE(WordVal);
+END_FUNCTION
+
+FUNCTION IsValidDigit : BOOL
+    VAR_INPUT
+        Candidate : DINT;
+    END_VAR
+    RETURN (Candidate >= 0) AND (Candidate <= 9);
+END_FUNCTION
+
+FUNCTION NextPendingDigit : DINT
+    VAR_INPUT
+        Candidate : DINT;
+        PrevPending : DINT;
+    END_VAR
+    VAR_TEMP
+        Result : DINT := 0;
+    END_VAR
+    IF IsValidDigit(Candidate) THEN
+        Result := Candidate;
+    ELSE
+        Result := PrevPending;
+    END_IF;
+    RETURN Result;
+END_FUNCTION
+
+FUNCTION SelectDint : DINT
+    VAR_INPUT
+        Gate : BOOL;
+        WhenFalse : DINT;
+        WhenTrue : DINT;
+    END_VAR
+    VAR_TEMP
+        Result : DINT := 0;
+    END_VAR
+    IF Gate THEN
+        Result := WhenTrue;
+    ELSE
+        Result := WhenFalse;
+    END_IF;
+    RETURN Result;
+END_FUNCTION
+
+FUNCTION AdvanceNextRow : DINT
+    VAR_INPUT
+        RowIdx : DINT;
+    END_VAR
+    VAR_TEMP
+        Result : DINT := 0;
+    END_VAR
+    IF RowIdx < 7 THEN
+        Result := RowIdx + 1;
+    END_IF;
+    RETURN Result;
+END_FUNCTION
+
+FUNCTION CalcFrameCount : DINT
+    VAR_INPUT
+        RowIdx : DINT;
+        PrevFrames : DINT;
+    END_VAR
+    VAR_TEMP
+        Result : DINT := 0;
+    END_VAR
+    IF RowIdx = 7 THEN
+        Result := PrevFrames + 1;
+    ELSE
+        Result := PrevFrames;
+    END_IF;
+    RETURN Result;
+END_FUNCTION
+
+FUNCTION GlyphRow : BYTE
+    VAR_INPUT
+        DigitIdx : DINT;
+        RowPos : DINT;
+    END_VAR
+    VAR_TEMP
+        Result : BYTE := 0;
+    END_VAR
+    CASE DigitIdx OF
+        0:
+            CASE RowPos OF
+                0: Result := PackRow(3, 12);
+                1: Result := 102;
+                2: Result := 110;
+                3: Result := 118;
+                4: Result := 102;
+                5: Result := 102;
+                6: Result := PackRow(3, 12);
+                ELSE Result := 0;
+            END_CASE;
+        1:
+            CASE RowPos OF
+                0: Result := 24;
+                1: Result := 56;
+                2: Result := 24;
+                3: Result := 24;
+                4: Result := 24;
+                5: Result := 24;
+                6: Result := 126;
+                ELSE Result := 0;
+            END_CASE;
+        2:
+            CASE RowPos OF
+                0: Result := 60;
+                1: Result := 102;
+                2: Result := 6;
+                3: Result := 28;
+                4: Result := 48;
+                5: Result := 96;
+                6: Result := 126;
+                ELSE Result := 0;
+            END_CASE;
+        3:
+            CASE RowPos OF
+                0: Result := 60;
+                1: Result := 102;
+                2: Result := 6;
+                3: Result := 28;
+                4: Result := 6;
+                5: Result := 102;
+                6: Result := 60;
+                ELSE Result := 0;
+            END_CASE;
+        4:
+            CASE RowPos OF
+                0: Result := 12;
+                1: Result := 28;
+                2: Result := 60;
+                3: Result := 108;
+                4: Result := 126;
+                5: Result := 12;
+                6: Result := 12;
+                ELSE Result := 0;
+            END_CASE;
+        5:
+            CASE RowPos OF
+                0: Result := 126;
+                1: Result := 96;
+                2: Result := 124;
+                3: Result := 6;
+                4: Result := 6;
+                5: Result := 102;
+                6: Result := 60;
+                ELSE Result := 0;
+            END_CASE;
+        6:
+            CASE RowPos OF
+                0: Result := 60;
+                1: Result := 96;
+                2: Result := 124;
+                3: Result := 102;
+                4: Result := 102;
+                5: Result := 102;
+                6: Result := 60;
+                ELSE Result := 0;
+            END_CASE;
+        7:
+            CASE RowPos OF
+                0: Result := 126;
+                1: Result := 6;
+                2: Result := 12;
+                3: Result := 24;
+                4: Result := 48;
+                5: Result := 48;
+                6: Result := 48;
+                ELSE Result := 0;
+            END_CASE;
+        8:
+            CASE RowPos OF
+                0: Result := 60;
+                1: Result := 102;
+                2: Result := 102;
+                3: Result := 60;
+                4: Result := 102;
+                5: Result := 102;
+                6: Result := 60;
+                ELSE Result := 0;
+            END_CASE;
+        9:
+            CASE RowPos OF
+                0: Result := PackRow(3, 12);
+                1: Result := 102;
+                2: Result := 102;
+                3: Result := 62;
+                4: Result := 6;
+                5: Result := 12;
+                6: Result := 56;
+                ELSE Result := 0;
+            END_CASE;
+        ELSE Result := 0;
+    END_CASE;
+    RETURN Result;
+END_FUNCTION
+
+SFC_CHART OB_MAIN (STABILITY := FALSE)
+    INITIAL_STEP Idle:
+        P1: {
+            WasEnabled := FALSE;
+            SpiValid := FALSE;
+            RowIndex := 0;
+            NextRow := 0;
+            TxAddr := 0;
+            TxMask := 0;
+            SpiWord := 0;
+            FrameCount := 0;
+            LastRowTime := Now;
+        }
+        N: {
+            InvalidDigit := NOT IsValidDigit(RequestedDigit);
+            PendingDigit := NextPendingDigit(RequestedDigit, PendingDigit);
+            WasEnabled := FALSE;
+            SpiValid := FALSE;
+            RowIndex := 0;
+            NextRow := 0;
+            TxAddr := 0;
+            TxMask := 0;
+            SpiWord := 0;
+            FrameCount := 0;
+            LastRowTime := Now;
+            ActiveDigit := PendingDigit;
+        }
+    END_STEP
+
+    STEP EmitEven:
+        P1: {
+            InvalidDigit := NOT IsValidDigit(RequestedDigit);
+            PendingDigit := NextPendingDigit(RequestedDigit, PendingDigit);
+            WasEnabled := TRUE;
+            ActiveDigit := SelectDint(NextRow = 0, ActiveDigit, PendingDigit);
+            FrameBuf[0] := GlyphRow(ActiveDigit, 0);
+            FrameBuf[1] := GlyphRow(ActiveDigit, 1);
+            FrameBuf[2] := GlyphRow(ActiveDigit, 2);
+            FrameBuf[3] := GlyphRow(ActiveDigit, 3);
+            FrameBuf[4] := GlyphRow(ActiveDigit, 4);
+            FrameBuf[5] := GlyphRow(ActiveDigit, 5);
+            FrameBuf[6] := GlyphRow(ActiveDigit, 6);
+            FrameBuf[7] := GlyphRow(ActiveDigit, 7);
+            RowIndex := NextRow;
+            SpiWord := PackSpiWord(UINT_TO_BYTE(DINT_TO_UINT(RowIndex + 1)), ApplyRotate(FrameBuf[RowIndex], RotateMode));
+            TxAddr := ExtractTxAddr(SpiWord);
+            TxMask := ExtractTxMask(SpiWord);
+            SpiValid := TRUE;
+            LastRowTime := Now;
+            FrameCount := CalcFrameCount(RowIndex, FrameCount);
+            NextRow := AdvanceNextRow(RowIndex);
+        }
+        N: {
+            InvalidDigit := NOT IsValidDigit(RequestedDigit);
+            PendingDigit := NextPendingDigit(RequestedDigit, PendingDigit);
+        }
+    END_STEP
+
+    STEP EmitOdd:
+        P1: {
+            InvalidDigit := NOT IsValidDigit(RequestedDigit);
+            PendingDigit := NextPendingDigit(RequestedDigit, PendingDigit);
+            WasEnabled := TRUE;
+            ActiveDigit := SelectDint(NextRow = 0, ActiveDigit, PendingDigit);
+            FrameBuf[0] := GlyphRow(ActiveDigit, 0);
+            FrameBuf[1] := GlyphRow(ActiveDigit, 1);
+            FrameBuf[2] := GlyphRow(ActiveDigit, 2);
+            FrameBuf[3] := GlyphRow(ActiveDigit, 3);
+            FrameBuf[4] := GlyphRow(ActiveDigit, 4);
+            FrameBuf[5] := GlyphRow(ActiveDigit, 5);
+            FrameBuf[6] := GlyphRow(ActiveDigit, 6);
+            FrameBuf[7] := GlyphRow(ActiveDigit, 7);
+            RowIndex := NextRow;
+            SpiWord := PackSpiWord(UINT_TO_BYTE(DINT_TO_UINT(RowIndex + 1)), ApplyRotate(FrameBuf[RowIndex], RotateMode));
+            TxAddr := ExtractTxAddr(SpiWord);
+            TxMask := ExtractTxMask(SpiWord);
+            SpiValid := TRUE;
+            LastRowTime := Now;
+            FrameCount := CalcFrameCount(RowIndex, FrameCount);
+            NextRow := AdvanceNextRow(RowIndex);
+        }
+        N: {
+            InvalidDigit := NOT IsValidDigit(RequestedDigit);
+            PendingDigit := NextPendingDigit(RequestedDigit, PendingDigit);
+        }
+    END_STEP
+
+    STEP Hold:
+        P1: {
+            SpiValid := FALSE;
+        }
+        N: {
+            InvalidDigit := NOT IsValidDigit(RequestedDigit);
+            PendingDigit := NextPendingDigit(RequestedDigit, PendingDigit);
+            SpiValid := FALSE;
+        }
+    END_STEP
+
+    TRANSITION StartMatrix FROM Idle TO EmitEven :=
+        Enable;
+    END_TRANSITION
+
+    TRANSITION EvenToOdd FROM EmitEven TO EmitOdd :=
+        Enable AND ((Now - LastRowTime) >= T#2ms);
+    END_TRANSITION
+
+    TRANSITION EvenToHold FROM EmitEven TO Hold :=
+        Enable AND (Now > LastRowTime) AND ((Now - LastRowTime) < T#2ms);
+    END_TRANSITION
+
+    TRANSITION OddToEven FROM EmitOdd TO EmitEven :=
+        Enable AND ((Now - LastRowTime) >= T#2ms);
+    END_TRANSITION
+
+    TRANSITION OddToHold FROM EmitOdd TO Hold :=
+        Enable AND (Now > LastRowTime) AND ((Now - LastRowTime) < T#2ms);
+    END_TRANSITION
+
+    TRANSITION HoldToEven FROM Hold TO EmitEven :=
+        Enable AND ((Now - LastRowTime) >= T#2ms) AND ((NextRow MOD 2) = 0);
+    END_TRANSITION
+
+    TRANSITION HoldToOdd FROM Hold TO EmitOdd :=
+        Enable AND ((Now - LastRowTime) >= T#2ms) AND ((NextRow MOD 2) = 1);
+    END_TRANSITION
+
+    TRANSITION StopEven FROM EmitEven TO Idle :=
+        NOT Enable;
+    END_TRANSITION
+
+    TRANSITION StopOdd FROM EmitOdd TO Idle :=
+        NOT Enable;
+    END_TRANSITION
+
+    TRANSITION StopHold FROM Hold TO Idle :=
+        NOT Enable;
+    END_TRANSITION
+END_SFC_CHART

@@ -1,0 +1,194 @@
+IMPORT std.iec.string;
+
+VAR_GLOBAL
+    Send (st_0067) : BOOL := false;
+    Dest (st_0068) : DINT := 0;
+    Align (st_0069) : DINT := 0;
+    LabelText (st_0070) : STRING[32] := "";
+    ChannelVal (st_0071) : DINT := 0;
+    Sent (st_0072) : BOOL := false;
+    OutDest (st_0073) : DINT := 0;
+    Truncated (st_0074) : BOOL := false;
+    Payload (st_0075) : STRING[32] := "";
+    ByteLen (st_0076) : DINT := 0;
+    FirstByte (st_0077) : BYTE := 0;
+    LastByte (st_0078) : BYTE := 0;
+END_VAR
+
+STRUCTURED_POU Utf8Bytes (st_0001) KIND FC : DINT
+    VAR_INPUT
+        S : STRING[255];
+    END_VAR
+    VAR_TEMP
+        I (st_0002) : DINT;
+        CodePoint (st_0003) : DINT;
+        Total (st_0004) : DINT;
+    END_VAR
+    BEGIN
+        #st_0005: Total := 0;
+        #st_0012: FOR I := 0 TO STR_LEN(S) - 1 BY 1 DO
+            #st_0006: CodePoint := STR_ORD(STR_CHAR_AT(S, I));
+            #st_0011: IF CodePoint < 128 THEN
+                #st_0007: Total := Total + 1;
+            ELSIF CodePoint < 2048 THEN
+                #st_0008: Total := Total + 2;
+            ELSIF CodePoint < 65536 THEN
+                #st_0009: Total := Total + 3;
+            ELSE
+                #st_0010: Total := Total + 4;
+            END_IF;
+        END_FOR;
+        #st_0013: RETURN Total;
+END_STRUCTURED_POU
+
+STRUCTURED_POU RawLabel (st_0014) KIND FC : STRING[255]
+    VAR_INPUT
+        Text : STRING[32];
+        Channel : DINT;
+    END_VAR
+    BEGIN
+        #st_0015: RETURN STR_CONCAT(STR_CONCAT("CH", INT_TO_STR_PAD(Channel, 2)), STR_CONCAT(":", Text));
+END_STRUCTURED_POU
+
+STRUCTURED_POU FitLabel (st_0016) KIND FC : STRING[32]
+    VAR_INPUT
+        Text : STRING[32];
+        Channel : DINT;
+        Alignment : DINT;
+    END_VAR
+    VAR_TEMP
+        Raw (st_0017) : STRING[255];
+        Ch (st_0018) : STRING[4];
+        Fitted (st_0019) : STRING[32];
+        I (st_0020) : DINT;
+        N (st_0021) : DINT;
+        Width (st_0022) : DINT;
+        Pad (st_0023) : DINT;
+    END_VAR
+    BEGIN
+        #st_0024: Raw := RawLabel(Text, Channel);
+        #st_0025: Fitted := "";
+        #st_0026: Width := 0;
+        #st_0027: N := STR_LEN(Raw);
+        #st_0033: FOR I := 0 TO N - 1 BY 1 DO
+            #st_0028: Ch := STR_CHAR_AT(Raw, I);
+            #st_0030: IF Width + Utf8Bytes(Ch) > 16 THEN
+                #st_0029: EXIT;
+            END_IF;
+            #st_0031: Fitted := STR_CONCAT(Fitted, Ch);
+            #st_0032: Width := Width + Utf8Bytes(Ch);
+        END_FOR;
+        #st_0034: Pad := 0;
+        #st_0037: IF Alignment == 1 THEN
+            #st_0035: Pad := (16 - Width) / 2;
+        ELSIF Alignment == 2 THEN
+            #st_0036: Pad := 16 - Width;
+        END_IF;
+        #st_0039: FOR I := 1 TO Pad BY 1 DO
+            #st_0038: Fitted := STR_CONCAT(" ", Fitted);
+        END_FOR;
+        #st_0040: RETURN Fitted;
+END_STRUCTURED_POU
+
+STRUCTURED_POU IsTruncated (st_0041) KIND FC : BOOL
+    VAR_INPUT
+        Text : STRING[32];
+        Channel : DINT;
+    END_VAR
+    BEGIN
+        #st_0042: RETURN Utf8Bytes(RawLabel(Text, Channel)) > 16;
+END_STRUCTURED_POU
+
+STRUCTURED_POU PackFrame (st_0043) KIND FC : STRING[32]
+    VAR_INPUT
+        Enabled : BOOL;
+        Destination : DINT;
+        Alignment : DINT;
+        Text : STRING[32];
+        Channel : DINT;
+    END_VAR
+    VAR_TEMP
+        Header (st_0044) : STRING[2];
+        _ret (st_0089) : STRING[32];
+    END_VAR
+    BEGIN
+        #st_0045: _ret := "";
+        #st_0050: IF Enabled THEN
+            #st_0046: Header := "O:";
+            #st_0048: IF Destination == 1 THEN
+                #st_0047: Header := "P:";
+            END_IF;
+            #st_0049: _ret := STR_CONCAT(STR_CONCAT(Header, FitLabel(Text, Channel, Alignment)), "\r\n");
+        END_IF;
+        #st_0090: RETURN _ret;
+END_STRUCTURED_POU
+
+STRUCTURED_POU NormDest (st_0051) KIND FC : DINT
+    VAR_INPUT
+        Enabled : BOOL;
+        Destination : DINT;
+    END_VAR
+    VAR_TEMP
+        _ret (st_0091) : DINT;
+    END_VAR
+    BEGIN
+        #st_0052: _ret := 0;
+        #st_0054: IF Enabled AND Destination == 1 THEN
+            #st_0053: _ret := 1;
+        END_IF;
+        #st_0092: RETURN _ret;
+END_STRUCTURED_POU
+
+STRUCTURED_POU TruncOnSend (st_0055) KIND FC : BOOL
+    VAR_INPUT
+        Enabled : BOOL;
+        Text : STRING[32];
+        Channel : DINT;
+    END_VAR
+    BEGIN
+        #st_0056: RETURN Enabled AND IsTruncated(Text, Channel);
+END_STRUCTURED_POU
+
+STRUCTURED_POU HeaderByte (st_0057) KIND FC : BYTE
+    VAR_INPUT
+        Enabled : BOOL;
+        Destination : DINT;
+    END_VAR
+    VAR_TEMP
+        _ret (st_0093) : BYTE;
+    END_VAR
+    BEGIN
+        #st_0058: _ret := 0;
+        #st_0062: IF Enabled THEN
+            #st_0059: _ret := 79;
+            #st_0061: IF Destination == 1 THEN
+                #st_0060: _ret := 80;
+            END_IF;
+        END_IF;
+        #st_0094: RETURN _ret;
+END_STRUCTURED_POU
+
+STRUCTURED_POU TailByte (st_0063) KIND FC : BYTE
+    VAR_INPUT
+        Enabled : BOOL;
+    END_VAR
+    VAR_TEMP
+        _ret (st_0095) : BYTE;
+    END_VAR
+    BEGIN
+        #st_0064: _ret := 0;
+        #st_0066: IF Enabled THEN
+            #st_0065: _ret := 10;
+        END_IF;
+        #st_0096: RETURN _ret;
+END_STRUCTURED_POU
+
+NETWORK OB_MAIN
+    RUNG 1 (send): | | Send @(0,0) -- ( ) Sent @(0,1);
+    RUNG 2 (destination): CALL NormDest (Send, Dest) => OutDest @(0,0);
+    RUNG 3 (truncate): CALL TruncOnSend (Send, LabelText, ChannelVal) => Truncated @(0,0);
+    RUNG 4 (packet): CALL PackFrame (Send, Dest, Align, LabelText, ChannelVal) => Payload @(0,0);
+    RUNG 5 (length): CALL Utf8Bytes (Payload) => ByteLen @(0,0);
+    RUNG 6 (first): CALL HeaderByte (Send, Dest) => FirstByte @(0,0);
+    RUNG 7 (last): CALL TailByte (Send) => LastByte @(0,0);
+END_NETWORK

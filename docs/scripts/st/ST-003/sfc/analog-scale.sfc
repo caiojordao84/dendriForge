@@ -1,0 +1,305 @@
+IMPORT std.iec.math;
+
+VAR_GLOBAL
+    Enable : BOOL := FALSE;
+    Profile : DINT := 0;
+    RawAdc : DINT := 0;
+    OutputEnabled : BOOL := FALSE;
+    UnderRange : BOOL := FALSE;
+    OverRange : BOOL := FALSE;
+    VoltageMv : DINT := 0;
+    OutMax : DINT := 65535;
+    DutyOut : DINT := 0;
+    RatioNum : DINT := 0;
+    RatioDen : DINT := 1;
+END_VAR
+
+FUNCTION ProfileAdcMax : LREAL
+    VAR_INPUT
+        BoardKind : DINT;
+    END_VAR
+    VAR CONSTANT
+        MaxPico : LREAL := 6.5535E4;
+        MaxEsp32 : LREAL := 4.095e3;
+        MaxUno : LREAL := 1.023e3;
+    END_VAR
+    VAR_TEMP
+        Result : LREAL := 4.095e3;
+    END_VAR
+    CASE BoardKind OF
+        0: Result := MaxPico;
+        1: Result := MaxEsp32;
+        2: Result := MaxUno;
+        ELSE Result := MaxEsp32;
+    END_CASE;
+    RETURN Result;
+END_FUNCTION
+
+FUNCTION ProfileOutMax : DINT
+    VAR_INPUT
+        BoardKind : DINT;
+    END_VAR
+    VAR_TEMP
+        Result : DINT := 65535;
+    END_VAR
+    CASE BoardKind OF
+        0: Result := 65535;
+        1: Result := 65535;
+        2: Result := 255;
+        ELSE Result := 65535;
+    END_CASE;
+    RETURN Result;
+END_FUNCTION
+
+FUNCTION RoundHalfUp : DINT
+    VAR_INPUT
+        Val : REAL;
+    END_VAR
+    VAR CONSTANT
+        Half : REAL := 5.0e-1;
+    END_VAR
+    VAR_TEMP
+        Shifted : REAL;
+        Floored : DINT;
+    END_VAR
+    Shifted := Val + Half;
+    Floored := REAL_TO_DINT(Shifted);
+    IF DINT_TO_REAL(Floored) > Shifted THEN
+        Floored := Floored - 1;
+    END_IF;
+    RETURN Floored;
+END_FUNCTION
+
+FUNCTION GcdDint : DINT
+    VAR_INPUT
+        A : DINT;
+        B : DINT;
+    END_VAR
+    VAR_TEMP
+        X : DINT;
+        Y : DINT;
+        Rem : DINT;
+        Result : DINT := 1;
+    END_VAR
+    X := A;
+    Y := B;
+    IF X > 0 THEN
+        WHILE Y <> 0 DO
+            Rem := X MOD Y;
+            X := Y;
+            Y := Rem;
+        END_WHILE;
+        Result := X;
+    END_IF;
+    RETURN Result;
+END_FUNCTION
+
+FUNCTION CalcVoltageV : LREAL
+    VAR_INPUT
+        BoardKind : DINT;
+        Raw : DINT;
+    END_VAR
+    VAR CONSTANT
+        VRef : LREAL := 3.3e0;
+    END_VAR
+    RETURN DINT_TO_LREAL(Raw) * VRef / ProfileAdcMax(BoardKind);
+END_FUNCTION
+
+FUNCTION CalcUnderRange : BOOL
+    VAR_INPUT
+        En : BOOL;
+        BoardKind : DINT;
+        Raw : DINT;
+    END_VAR
+    VAR CONSTANT
+        VCalMin : LREAL := 0.5e0;
+    END_VAR
+    RETURN En AND (CalcVoltageV(BoardKind, Raw) < VCalMin);
+END_FUNCTION
+
+FUNCTION CalcOverRange : BOOL
+    VAR_INPUT
+        En : BOOL;
+        BoardKind : DINT;
+        Raw : DINT;
+    END_VAR
+    VAR CONSTANT
+        VCalMax : LREAL := 3.0e0;
+    END_VAR
+    RETURN En AND (CalcVoltageV(BoardKind, Raw) > VCalMax);
+END_FUNCTION
+
+FUNCTION CalcVoltageMv : DINT
+    VAR_INPUT
+        En : BOOL;
+        BoardKind : DINT;
+        Raw : DINT;
+    END_VAR
+    VAR CONSTANT
+        MvScale : LREAL := 1.0e3;
+    END_VAR
+    VAR_TEMP
+        Result : DINT := 0;
+    END_VAR
+    IF En THEN
+        Result := LIMIT(0, RoundHalfUp(LREAL_TO_REAL(CalcVoltageV(BoardKind, Raw) * MvScale)), 5000);
+    END_IF;
+    RETURN Result;
+END_FUNCTION
+
+FUNCTION CalcDutyOut : DINT
+    VAR_INPUT
+        En : BOOL;
+        BoardKind : DINT;
+        Raw : DINT;
+    END_VAR
+    VAR CONSTANT
+        VCalMin : LREAL := 0.5e0;
+        VCalSpan : LREAL := 2.5e0;
+        NormLo : REAL := 0.0;
+        NormHi : REAL := 1.0E+0;
+    END_VAR
+    VAR_TEMP
+        NormL : LREAL;
+        Norm : REAL;
+        Result : DINT := 0;
+    END_VAR
+    IF En THEN
+        NormL := (CalcVoltageV(BoardKind, Raw) - VCalMin) / VCalSpan;
+        Norm := LIMIT(NormLo, LREAL_TO_REAL(NormL), NormHi);
+        Result := RoundHalfUp(Norm * DINT_TO_REAL(ProfileOutMax(BoardKind)));
+    END_IF;
+    RETURN Result;
+END_FUNCTION
+
+FUNCTION CalcRatioNum : DINT
+    VAR_INPUT
+        En : BOOL;
+        DutyCount : DINT;
+        MaxOut : DINT;
+    END_VAR
+    VAR_TEMP
+        Result : DINT := 0;
+    END_VAR
+    IF En AND (DutyCount > 0) THEN
+        Result := DutyCount / GcdDint(DutyCount, MaxOut);
+    END_IF;
+    RETURN Result;
+END_FUNCTION
+
+FUNCTION CalcRatioDen : DINT
+    VAR_INPUT
+        En : BOOL;
+        DutyCount : DINT;
+        MaxOut : DINT;
+    END_VAR
+    VAR_TEMP
+        Result : DINT := 1;
+    END_VAR
+    IF En AND (DutyCount > 0) THEN
+        Result := MaxOut / GcdDint(DutyCount, MaxOut);
+    END_IF;
+    RETURN Result;
+END_FUNCTION
+
+SFC_CHART OB_MAIN (STABILITY := TRUE)
+    INITIAL_STEP Disabled:
+        N: {
+            OutMax := ProfileOutMax(Profile);
+            OutputEnabled := FALSE;
+            UnderRange := FALSE;
+            OverRange := FALSE;
+            VoltageMv := 0;
+            DutyOut := 0;
+            RatioNum := 0;
+            RatioDen := 1;
+        }
+    END_STEP
+
+    STEP ActiveOk:
+        N: {
+            OutMax := ProfileOutMax(Profile);
+            OutputEnabled := TRUE;
+            UnderRange := FALSE;
+            OverRange := FALSE;
+            VoltageMv := CalcVoltageMv(TRUE, Profile, RawAdc);
+            DutyOut := CalcDutyOut(TRUE, Profile, RawAdc);
+            RatioNum := CalcRatioNum(TRUE, DutyOut, OutMax);
+            RatioDen := CalcRatioDen(TRUE, DutyOut, OutMax);
+        }
+    END_STEP
+
+    STEP UnderFault:
+        N: {
+            OutMax := ProfileOutMax(Profile);
+            OutputEnabled := TRUE;
+            UnderRange := TRUE;
+            OverRange := FALSE;
+            VoltageMv := CalcVoltageMv(TRUE, Profile, RawAdc);
+            DutyOut := 0;
+            RatioNum := 0;
+            RatioDen := 1;
+        }
+    END_STEP
+
+    STEP OverFault:
+        N: {
+            OutMax := ProfileOutMax(Profile);
+            OutputEnabled := TRUE;
+            UnderRange := FALSE;
+            OverRange := TRUE;
+            VoltageMv := CalcVoltageMv(TRUE, Profile, RawAdc);
+            DutyOut := OutMax;
+            RatioNum := 1;
+            RatioDen := 1;
+        }
+    END_STEP
+
+    TRANSITION DisabledToUnder FROM Disabled TO UnderFault :=
+        Enable AND CalcUnderRange(TRUE, Profile, RawAdc);
+    END_TRANSITION
+
+    TRANSITION DisabledToOver FROM Disabled TO OverFault :=
+        Enable AND CalcOverRange(TRUE, Profile, RawAdc);
+    END_TRANSITION
+
+    TRANSITION DisabledToOk FROM Disabled TO ActiveOk :=
+        Enable AND (NOT CalcUnderRange(TRUE, Profile, RawAdc)) AND (NOT CalcOverRange(TRUE, Profile, RawAdc));
+    END_TRANSITION
+
+    TRANSITION OkToUnder FROM ActiveOk TO UnderFault :=
+        Enable AND CalcUnderRange(TRUE, Profile, RawAdc);
+    END_TRANSITION
+
+    TRANSITION OkToOver FROM ActiveOk TO OverFault :=
+        Enable AND CalcOverRange(TRUE, Profile, RawAdc);
+    END_TRANSITION
+
+    TRANSITION OkToDisabled FROM ActiveOk TO Disabled :=
+        NOT Enable;
+    END_TRANSITION
+
+    TRANSITION UnderToOk FROM UnderFault TO ActiveOk :=
+        Enable AND (NOT CalcUnderRange(TRUE, Profile, RawAdc)) AND (NOT CalcOverRange(TRUE, Profile, RawAdc));
+    END_TRANSITION
+
+    TRANSITION UnderToOver FROM UnderFault TO OverFault :=
+        Enable AND CalcOverRange(TRUE, Profile, RawAdc);
+    END_TRANSITION
+
+    TRANSITION UnderToDisabled FROM UnderFault TO Disabled :=
+        NOT Enable;
+    END_TRANSITION
+
+    TRANSITION OverToOk FROM OverFault TO ActiveOk :=
+        Enable AND (NOT CalcUnderRange(TRUE, Profile, RawAdc)) AND (NOT CalcOverRange(TRUE, Profile, RawAdc));
+    END_TRANSITION
+
+    TRANSITION OverToUnder FROM OverFault TO UnderFault :=
+        Enable AND CalcUnderRange(TRUE, Profile, RawAdc);
+    END_TRANSITION
+
+    TRANSITION OverToDisabled FROM OverFault TO Disabled :=
+        NOT Enable;
+    END_TRANSITION
+END_SFC_CHART

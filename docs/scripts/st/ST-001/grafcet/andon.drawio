@@ -16,7 +16,7 @@
             <mxGeometry as="geometry" x="365" y="116" width="88" height="58" />
           </mxCell>
         </object>
-        <object id="Idle_action" label="LampOn := FALSE&#10;LampLevel := NOT ActiveHigh" kind="action" lamp="0" stamp="0">
+        <object id="Idle_action" label="LampOn := FALSE&#10;LampLevel := NOT ActiveHigh" kind="action" onScan="LampOn := FALSE; LampLevel := NOT ActiveHigh">
           <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;fillColor=#e8f5f0;strokeColor=#518772;align=left;spacingLeft=8;">
             <mxGeometry as="geometry" x="495" y="116" width="258" height="58" />
           </mxCell>
@@ -31,7 +31,7 @@
             <mxGeometry as="geometry" x="365" y="315" width="88" height="58" />
           </mxCell>
         </object>
-        <object id="Dark_action" label="LampOn := FALSE&#10;LampLevel := NOT ActiveHigh&#10;On activation: PhaseStart := Now" kind="action" lamp="0" stamp="1">
+        <object id="Dark_action" label="LampOn := FALSE&#10;LampLevel := NOT ActiveHigh&#10;On activation: PhaseStart := Now" kind="action" onEntry="PhaseStart := Now" onScan="LampOn := FALSE; LampLevel := NOT ActiveHigh">
           <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;fillColor=#e8f5f0;strokeColor=#518772;align=left;spacingLeft=8;">
             <mxGeometry as="geometry" x="495" y="315" width="258" height="58" />
           </mxCell>
@@ -46,7 +46,7 @@
             <mxGeometry as="geometry" x="365" y="525" width="88" height="58" />
           </mxCell>
         </object>
-        <object id="Lit_action" label="LampOn := TRUE&#10;LampLevel := ActiveHigh&#10;On activation: PhaseStart := Now" kind="action" lamp="1" stamp="1">
+        <object id="Lit_action" label="LampOn := TRUE&#10;LampLevel := ActiveHigh&#10;On activation: PhaseStart := Now" kind="action" onEntry="PhaseStart := Now" onScan="LampOn := TRUE; LampLevel := ActiveHigh">
           <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;fillColor=#e8f5f0;strokeColor=#518772;align=left;spacingLeft=8;">
             <mxGeometry as="geometry" x="495" y="525" width="258" height="58" />
           </mxCell>
@@ -56,7 +56,7 @@
             <mxGeometry as="geometry" relative="1" />
           </mxCell>
         </object>
-        <object id="Arm" label="" kind="transition" request="ready" elapsed="">
+        <object id="Arm" label="" kind="transition" receptivity="AlarmRequest AND OnTime &gt; 0 AND OffTime &gt; 0">
           <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;fillColor=#284e64;strokeColor=#284e64;">
             <mxGeometry as="geometry" x="385" y="230" width="48" height="7" />
           </mxCell>
@@ -74,7 +74,7 @@
             <mxGeometry as="geometry" relative="1" />
           </mxCell>
         </object>
-        <object id="TurnOn" label="" kind="transition" request="ready" elapsed="OffTime">
+        <object id="TurnOn" label="" kind="transition" receptivity="AlarmRequest AND OnTime &gt; 0 AND OffTime &gt; 0 AND Now - PhaseStart &gt;= OffTime">
           <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;fillColor=#284e64;strokeColor=#284e64;">
             <mxGeometry as="geometry" x="385" y="455" width="48" height="7" />
           </mxCell>
@@ -92,7 +92,7 @@
             <mxGeometry as="geometry" relative="1" />
           </mxCell>
         </object>
-        <object id="TurnOff" label="" kind="transition" request="ready" elapsed="OnTime">
+        <object id="TurnOff" label="" kind="transition" receptivity="AlarmRequest AND OnTime &gt; 0 AND OffTime &gt; 0 AND Now - PhaseStart &gt;= OnTime">
           <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;fillColor=#284e64;strokeColor=#284e64;">
             <mxGeometry as="geometry" x="229" y="420" width="48" height="7" />
           </mxCell>
@@ -118,7 +118,7 @@
             </mxGeometry>
           </mxCell>
         </object>
-        <object id="DisarmDark" label="" kind="transition" request="stopped" elapsed="">
+        <object id="DisarmDark" label="" kind="transition" receptivity="NOT (AlarmRequest AND OnTime &gt; 0 AND OffTime &gt; 0)">
           <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;fillColor=#284e64;strokeColor=#284e64;">
             <mxGeometry as="geometry" x="138" y="235" width="48" height="7" />
           </mxCell>
@@ -144,7 +144,7 @@
             </mxGeometry>
           </mxCell>
         </object>
-        <object id="DisarmLit" label="" kind="transition" request="stopped" elapsed="">
+        <object id="DisarmLit" label="" kind="transition" receptivity="NOT (AlarmRequest AND OnTime &gt; 0 AND OffTime &gt; 0)">
           <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;fillColor=#284e64;strokeColor=#284e64;">
             <mxGeometry as="geometry" x="55" y="403" width="48" height="7" />
           </mxCell>

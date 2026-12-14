@@ -47,21 +47,53 @@ Uma futura apresentação em dois painéis do CodeStudio edita o mesmo
 conteúdo e preserva os blocos, comentários e intervalos de origem. O
 requisito de VAR já tem suporte no formato de trabalho do banco.
 
+## Fronteira de estado e sondas
+
+Segundo a IEC 61131-3, variáveis `VAR` de um `PROGRAM` conservam o valor
+entre varrimentos cíclicos; apenas `VAR_TEMP` é reinicializado por chamada.
+A VM atual do DendriForge reinicializa `VAR` local de `PROGRAM` a cada
+varrimento. Por isso, o banco guarda o estado interno persistente, como
+`PhaseStart`, `WasRunning` e `Armed`, em `VAR_GLOBAL` até à correção
+prevista na Fase 4.3.
+
+Para uma construção que o parser rejeite ou preserve como `Foreign`
+(`ARRAY[1..3]`, `WSTRING`, `D#`/`TOD#`, `DT#`, `VAR_EXTERNAL`, `CLASS`,
+`REF_TO`, `**`, `CONFIGURATION`), cada cenário mantém um **núcleo executável**
+com seis vistas, VM, RuSTy e comparação com `trace.csv`. Uma sonda isolada
+em `exceptions/` ou `st/probe_*.st` regista a construção e a etapa exata
+da divergência: léxico, parser, ASL, emissão ou execução. A sonda não
+substitui o núcleo executável.
+
+O comando `python3 docs/scripts/st/oracles/run.py` verifica ligações
+Markdown, a auditoria lexical, os testes comuns e todos os casos. Aceita
+`--case ST-NNN`, `--compose` e opções de compiladores e esquemas.
+[Runner do banco](oracles/run.py) ·
+[Oráculo partilhado](oracles/st_common.py) ·
+[Construtor de diagramas](oracles/diagram_builder.py) ·
+[Testes comuns](oracles/test_common.py) ·
+[Contratos Rust do banco](../../../crates/dendri-sync/tests/st_bank_contracts.rs)
+
 ## Ficheiros previstos por cenário
 
 | Caminho em ST-NNN | Conteúdo |
 |---|---|
 | README.md e trace.csv | Contrato de entradas, estados, saídas e falhas. Traço esperado por varrimento com relógio virtual |
 | st/&lt;pou&gt;.decl.st.inc e st/&lt;pou&gt;.body.st.inc | Área de declarações e implementação de cada POU. Fonte .st composta para o compilador |
-| ld/ | Redes editáveis de contactos, bobinas e caixas. Artefacto estrutural no formato do frontend Ladder |
+| ld/ | Redes editáveis de contactos, bobinas e caixas em `<pou>.ladder` (IR estrutural do frontend Ladder) e espelho PLCopen TC6 XML `<LD>` em `<pou>.xml` (IEC 61131-10) |
 | fbd/ | Redes de blocos com portas tipadas e ordem observável. PLCopen XML como formato de intercâmbio candidato |
 | sfc/ | Carta de implementação com etapas, ações, transições e política de evolução por varrimento |
 | cfc/ | Diagrama livre editável, com geometria, ligações, realimentação e ordem de execução explícitas |
 | grafcet/ | Especificação sequencial com etapas, recetividades, ações e traço das situações estáveis |
 
 O README de cada caso identifica os artefactos editáveis e as ferramentas
-usadas. A exportação FBD para PLCopen XML deve ser validada com o esquema
-e reaberta na ferramenta de referência quando o espelho for criado.
+usadas. Os espelhos em PLCopen XML (`ld/*.xml` e `fbd/*.xml`) são validados contra
+o esquema `tc6_xml_v201.xsd` pelo [gerador LD XML](oracles/ld_xml.py), preparando
+o terreno para o futuro importador/lexer XML diretamente sobre a ASL (`PouBody::Network`),
+enquanto a UI (`LadderPlc`) continua a editar diretamente a ASL. Em `ld/*.ladder`,
+contactos de entrada e segurança, intertravamentos, memórias, temporizadores,
+contadores, comparações e bobinas de saída ficam em rungs de `NETWORK OB_MAIN`,
+reservando `STRUCTURED_POU` para funções algorítmicas puras (CRC, *parsing*,
+matemática ou tabelas).
 Para CFC, conserve o ficheiro editável do ambiente escolhido e a ordem de
 execução da rede, pois esta pode depender da topologia ou de configuração
 explícita. [IEC 61131-10:2019](https://webstore.iec.ch/en/publication/33034) ·
@@ -127,21 +159,21 @@ em que surgem diferenças. [Auditoria lexical](validacao-lexical.md)
 |---|---|---|---|
 | [ST-001](ST-001/README.md) | Baliza de alarme / torre Andon | `PROGRAM`, `VAR`, `BOOL`, `TIME`, `T#` e comentários `(* *)`, `//` e `/* */` por dialeto | Nível inicial, polaridade e alternância nos limites do período |
 | [ST-002](ST-002/README.md) | Encoder e telemetria de eixo | Bases `2#`/`8#`/`16#`, `INT`/`UINT`/`DINT` tipados, `MOD`, `SHL`/`SHR` | Flancos, sentido, saturação e ordem dos bytes |
-| ST-003 | Calibração analógica de transmissor e variador | `REAL`/`LREAL`, expoentes, conversões explícitas, escala e `LIMIT` | Extremos da entrada, saturação e resolução da saída por perfil |
-| ST-004 | Arranque estrela-triângulo | Instâncias `TON`/`TOF`/`TP`, `IN :=`, `PT :=`, campos `.Q`/`.ET` | Comutação com tempo morto, exclusão entre contactores, pulso de aviso, ventilação temporizada e cancelamento |
-| ST-005 | Arranque e paragem com alarme retido e contagem | `R_TRIG`/`F_TRIG`, `SR`/`RS`, `CTU`, incremento explícito e `VAR RETAIN` | Uma contagem por pressão estável, prioridades de set/reset e efeito do reinício |
-| ST-006 | Marcador Andon de sete segmentos | `ARRAY`, intervalos como `0..9`, máscaras tipadas e acesso indexado | Sequência de dígitos, máscaras e varrimento sem dois dígitos ativos |
-| ST-007 | Semáforo de cais de carga para empilhadores | `BOOL`, `AND`/`OR`/`XOR`/`NOT`, `:=`, `CASE` e guardas exclusivas | Pedido memorizado, tempo mínimo e exclusão entre verdes |
-| ST-008 | Painel matricial de baía de carga | `ARRAY`, conversão `WORD`/`BYTE`, `SHL`/`SHR`, `ROL`/`ROR` e máscaras | Ordem dos bytes SPI, endereços de linha e tempo de refrescamento |
-| ST-009 | Terminal de operador e impressora de etiquetas | `STRING`, `WSTRING`, cadeias UTF-8 e funções da edição 4, escapes `$R`/`$N`, `FUNCTION` e argumentos nomeados | Destino, formatação, truncagem em fronteira válida e bytes exatos do pacote de impressão |
-| ST-010 | Gestor de receitas em memória paginada | `STRUCT`, `FUNCTION_BLOCK`, `ARRAY OF BYTE`, `VAR_TEMP` e ligações de saída `=>` | Identidade e ordem das páginas alteradas, comandos e bytes escritos, recuperação após falha de escrita |
-| ST-011 | Termóstato de câmara frigorífica | `CONSTANT`, comparações `<`/`<=`/`>=`/`<>`, banda morta e `TON` | Histerese, intervalo mínimo antes do rearranque e resposta a falha simulada da PT100 |
-| ST-012 | Tapete rolante com contagem de lotes | `IF`/`ELSIF`/`ELSE`, `CASE`, `CTU`/`CTUD` e detetor de flanco | Uma peça por flanco, lote cheio, paragem e reposição |
-| ST-013 | Agendador industrial de múltiplas zonas | `FOR`/`TO`/`BY`, `WHILE`, `REPEAT`, `EXIT`/`CONTINUE` e sondas `DATE`/`TOD`/`DT` | Janela sazonal, passagem de dia, cancelamento e prioridade de bloqueios |
-| ST-014 | Linha de enchimento e acabamento de garrafas | Enumeração em `TYPE`, tabela de etapas, quadros de estado da HMI e máquina de estados | Encher, colocar tampa, etiquetar e ejetar. Confirmar avanço, reação a falha, alarme e tempo limite por etapa |
-| ST-015 | Estação pneumática multissequência | Enumeração em `TYPE`, `CASE`, temporização e retenção | Receitas `A+ A− B+ B−`, `A+ B+ A− B−` e variantes. Ordem das bobinas, intertravamento e paragem |
-| ST-016 | Variador de velocidade por Modbus RTU | `WORD`/`BYTE`, registos, CRC-16 e temporização | Tramas válidas, silêncio com CRC inválido, exceções, escrita parcial e watchdog |
-| ST-017 | Controlo de nível em silo portuário ou reservatório | `FUNCTION`, `RETURN`, histerese e deteção de estados contraditórios | Encher ou purgar conforme a variante, reter em banda e reagir a sensor inválido |
+| [ST-003](ST-003/README.md) | Calibração analógica de transmissor e variador | `REAL`/`LREAL`, expoentes, conversões explícitas, escala e `LIMIT` | Extremos da entrada, saturação e resolução da saída por perfil |
+| [ST-004](ST-004/README.md) | Arranque estrela-triângulo | Instâncias `TON`/`TOF`/`TP`, `IN :=`, `PT :=`, campos `.Q`/`.ET` | Comutação com tempo morto, exclusão entre contactores, pulso de aviso, ventilação temporizada e cancelamento |
+| [ST-005](ST-005/README.md) | Arranque e paragem com alarme retido e contagem | `R_TRIG`/`F_TRIG`, `SR`/`RS`, `CTU`, incremento explícito e `VAR RETAIN` | Uma contagem por pressão estável, prioridades de set/reset e efeito do reinício |
+| [ST-006](ST-006/README.md) | Marcador Andon de sete segmentos | `ARRAY`, intervalos como `0..9`, máscaras tipadas e acesso indexado | Sequência de dígitos, máscaras e varrimento sem dois dígitos ativos |
+| [ST-007](ST-007/README.md) | Semáforo de cais de carga para empilhadores | `BOOL`, `AND`/`OR`/`XOR`/`NOT`, `:=`, `CASE` e guardas exclusivas | Pedido memorizado, tempo mínimo e exclusão entre verdes |
+| [ST-008](ST-008/README.md) | Painel matricial de baía de carga | `ARRAY`, conversão `WORD`/`BYTE`, `SHL`/`SHR`, `ROL`/`ROR` e máscaras | Ordem dos bytes SPI, endereços de linha e tempo de refrescamento |
+| [ST-009](ST-009/README.md) | Terminal de operador e impressora de etiquetas | `STRING`, `WSTRING`, cadeias UTF-8 e funções da edição 4, escapes `$R`/`$N`, `FUNCTION` e argumentos nomeados | Destino, formatação, truncagem em fronteira válida e bytes exatos do pacote de impressão |
+| [ST-010](ST-010/README.md) | Gestor de receitas em memória paginada | `STRUCT`, `FUNCTION_BLOCK`, `ARRAY OF BYTE`, `VAR_TEMP` e ligações de saída `=>` | Identidade e ordem das páginas alteradas, comandos e bytes escritos, recuperação após falha de escrita |
+| [ST-011](ST-011/README.md) | Termóstato de câmara frigorífica | `CONSTANT`, comparações `<`/`<=`/`>=`/`<>`, banda morta e `TON` | Histerese, intervalo mínimo antes do rearranque e resposta a falha simulada da PT100 |
+| [ST-012](ST-012/README.md) | Tapete rolante com contagem de lotes | `IF`/`ELSIF`/`ELSE`, `CASE`, `CTU`/`CTUD` e detetor de flanco | Uma peça por flanco, lote cheio, paragem e reposição |
+| [ST-013](ST-013/README.md) | Agendador industrial de múltiplas zonas | `FOR`/`TO`/`BY`, `WHILE`, `REPEAT`, `EXIT`/`CONTINUE` e sondas `DATE`/`TOD`/`DT` | Janela sazonal, passagem de dia, cancelamento e prioridade de bloqueios |
+| [ST-014](ST-014/README.md) | Linha de enchimento e acabamento de garrafas | Enumeração em `TYPE`, tabela de etapas, quadros de estado da HMI e máquina de estados | Encher, colocar tampa, etiquetar e ejetar. Confirmar avanço, reação a falha, alarme e tempo limite por etapa |
+| [ST-015](ST-015/README.md) | Estação pneumática multissequência | Enumeração em `TYPE`, `CASE`, temporização e retenção | Receitas `A+ A− B+ B−`, `A+ B+ A− B−` e variantes. Ordem das bobinas, intertravamento e paragem |
+| [ST-016](ST-016/README.md) | Variador de velocidade por Modbus RTU | `WORD`/`BYTE`, registos, CRC-16 e temporização | Tramas válidas, silêncio com CRC inválido, exceções, escrita parcial e watchdog |
+| [ST-017](ST-017/README.md) | Controlo de nível em silo portuário ou reservatório | `FUNCTION`, `RETURN`, histerese e deteção de estados contraditórios | Encher ou purgar conforme a variante, reter em banda e reagir a sensor inválido |
 | ST-018 | Célula PLC com unidade remota por Modbus TCP | `NAMESPACE`/`END_NAMESPACE`, `USING`, FB de comunicação e temporização de retentativa | MBAP e ID de transação, descarte de resposta antiga, perda da ligação e ressincronização |
 | ST-019 | Elevador industrial de carga de seis pisos | FIFO em `ARRAY`, `INTERFACE`, `IMPLEMENTS`, `METHOD`, sondas `OVERRIDE`/`FINAL` e falhas retidas | Ordem de pisos, dupla chave no piso 0, obstrução, porta forçada, emergência e reposição |
 | ST-020 | Nó de sensores de central hidráulica | `CLASS` e `FUNCTION_BLOCK`, `EXTENDS`, `SUPER`, `THIS`, `VAR_IN_OUT`, `REF_TO`, buffer circular e divisão inteira | Janela parcial e completa, escalas inteiras e alarmes equivalentes entre canais |
@@ -155,9 +187,9 @@ em que surgem diferenças. [Auditoria lexical](validacao-lexical.md)
 
 ### Continuidade com os bancos anteriores
 
-- **ST-007** inclui no traço as chamadas feitas pelas guardas. Uma guarda
-  com efeitos deve ser avaliada sob um `IF` explícito, para reproduzir o
-  curto-circuito observado nos oráculos de origem.
+- **ST-007** regista no [traço](ST-007/trace.csv) as chamadas da guarda de
+  ocupação, incluindo as recusas. Um `IF` explícito protege a chamada a
+  `CheckClear` e reproduz o curto-circuito dos oráculos de origem.
   [CPP-007](../cpp/CPP-007/README.md) · [MPY-007](../micropython/MPY-007/README.md)
 - **ST-009 e ST-010** deslocam o transporte para interfaces simuladas de
   impressão e de armazenamento de receitas. Mantêm a comparação de

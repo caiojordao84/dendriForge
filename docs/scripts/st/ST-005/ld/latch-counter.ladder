@@ -1,0 +1,71 @@
+// Retentive alarm latch (SR), reset-dominant run latch (RS), edge triggers, and CTU.
+VAR_GLOBAL
+    StartBtn : BOOL := FALSE;
+    StopBtn : BOOL := FALSE;
+    AlarmTrip : BOOL := FALSE;
+    AlarmAck : BOOL := FALSE;
+    PartSensor : BOOL := FALSE;
+    CountReset : BOOL := FALSE;
+    BatchLimit : DINT := 3;
+
+    PressEdge : R_TRIG;
+    ReleaseEdge : F_TRIG;
+    AlarmLatch : SR;
+    RunLatch : RS;
+    PressCounter : CTU;
+
+    AlarmActive : BOOL := FALSE;
+    MotorRun : BOOL := FALSE;
+    CountPulse : BOOL := FALSE;
+    ReleasePulse : BOOL := FALSE;
+    BatchReached : BOOL := FALSE;
+    BatchCount : DINT := 0;
+END_VAR
+
+VAR_GLOBAL RETAIN
+    RetainedTotal : DINT := 0;
+    ReleaseCount : DINT := 0;
+END_VAR
+
+STRUCTURED_POU IncIf (inc_if) KIND FC : DINT
+    VAR_INPUT
+        Current : DINT;
+        Enable : BOOL;
+    END_VAR
+    BEGIN
+        IF Enable THEN
+            RETURN Current + 1;
+        ELSE
+            RETURN Current;
+        END_IF;
+END_STRUCTURED_POU
+
+STRUCTURED_POU CopyDint (copy_dint) KIND FC : DINT
+    VAR_INPUT
+        Val : DINT;
+    END_VAR
+    BEGIN
+        RETURN Val;
+END_STRUCTURED_POU
+
+NETWORK OB_MAIN
+    RUNG 1 (alarm_latch): | | AlarmTrip @(0,0) --
+        FB SR AlarmLatch(R := AlarmAck) @(0,1) -- ( ) AlarmActive @(0,2);
+
+    RUNG 2 (run_latch): | | StartBtn @(0,0) -- |/| AlarmActive @(0,1) --
+        FB RS RunLatch(R1 := StopBtn OR AlarmActive) @(0,2) -- ( ) MotorRun @(0,3);
+
+    RUNG 3 (press_edge): | | PartSensor @(0,0) -- FB R_TRIG PressEdge() @(0,1) --
+        | | MotorRun @(0,2) -- ( ) CountPulse @(0,3);
+
+    RUNG 4 (release_edge): | | PartSensor @(0,0) -- FB F_TRIG ReleaseEdge() @(0,1) --
+        | | MotorRun @(0,2) -- ( ) ReleasePulse @(0,3);
+
+    RUNG 5 (batch_counter): | | CountPulse @(0,0) --
+        FB CTU PressCounter(R := CountReset, PV := BatchLimit) @(0,1) --
+        ( ) BatchReached @(0,2);
+
+    RUNG 6 (batch_count): CALL CopyDint (PressCounter.CV) => BatchCount @(0,0);
+    RUNG 7 (retained_total): CALL IncIf (RetainedTotal, CountPulse) => RetainedTotal @(0,0);
+    RUNG 8 (release_total): CALL IncIf (ReleaseCount, ReleasePulse) => ReleaseCount @(0,0);
+END_NETWORK

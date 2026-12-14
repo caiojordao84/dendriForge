@@ -1,0 +1,209 @@
+VAR_GLOBAL
+    (* Logical I/O and edge/counter instances for ST-012 conveyor batch controller. *)
+    StartPb (st_0034) : BOOL := false;
+    StopPb (st_0035) : BOOL := true;
+    EmergencyOk (st_0036) : BOOL := true;
+    ResetPb (st_0037) : BOOL := false;
+    EntrySensor (st_0038) : BOOL := false;
+    ExitSensor (st_0039) : BOOL := false;
+    BatchTarget (st_0040) : DINT := 3;
+    StartEdge (st_0041) : R_TRIG;
+    ResetEdge (st_0042) : R_TRIG;
+    EntryEdge (st_0043) : R_TRIG;
+    ExitEdge (st_0044) : R_TRIG;
+    StorageCnt (st_0045) : CTUD;
+    TotalBatches (st_0046) : CTU;
+    State (st_0047) : DINT := 0;
+    Motor1 (st_0048) : BOOL := false;
+    Motor2 (st_0049) : BOOL := false;
+    GreenLight (st_0050) : BOOL := false;
+    RedLight (st_0051) : BOOL := true;
+    AlarmLight (st_0052) : BOOL := false;
+    ActiveParts (st_0053) : DINT := 0;
+    BatchFull (st_0054) : BOOL := false;
+    BeltEmpty (st_0055) : BOOL := true;
+    CompletedBatches (st_0056) : DINT := 0;
+END_VAR
+
+STRUCTURED_POU NextConveyorState (st_0001) KIND FC : DINT
+    VAR_INPUT
+        CurState : DINT;
+        StartPulse : BOOL;
+        StopOk : BOOL;
+        EmergOk : BOOL;
+        ResetPulse : BOOL;
+        IsBatchFull : BOOL;
+    END_VAR
+    VAR_TEMP
+        Result (st_0002) : DINT := 0;
+    END_VAR
+    BEGIN
+        #st_0022: IF NOT EmergOk THEN
+            #st_0003: Result := 3;
+        ELSE
+            #st_0021: CASE CurState OF
+                WHEN 0:
+                    #st_0008: IF StartPulse AND StopOk THEN
+                        #st_0006: IF IsBatchFull THEN
+                            #st_0004: Result := 2;
+                        ELSE
+                            #st_0005: Result := 1;
+                        END_IF;
+                    ELSE
+                        #st_0007: Result := 0;
+                    END_IF;
+                WHEN 1:
+                    #st_0012: IF NOT StopOk THEN
+                        #st_0009: Result := 0;
+                    ELSIF IsBatchFull THEN
+                        #st_0010: Result := 2;
+                    ELSE
+                        #st_0011: Result := 1;
+                    END_IF;
+                WHEN 2:
+                    #st_0016: IF NOT StopOk THEN
+                        #st_0013: Result := 0;
+                    ELSIF NOT IsBatchFull THEN
+                        #st_0014: Result := 1;
+                    ELSE
+                        #st_0015: Result := 2;
+                    END_IF;
+                WHEN 3:
+                    #st_0019: IF ResetPulse THEN
+                        #st_0017: Result := 0;
+                    ELSE
+                        #st_0018: Result := 3;
+                    END_IF;
+                ELSE
+                    #st_0020: Result := 3;
+            END_CASE;
+        END_IF;
+        #st_0023: RETURN Result;
+END_STRUCTURED_POU
+
+STRUCTURED_POU CalcMotor1 (st_0024) KIND FC : BOOL
+    VAR_INPUT
+        CurState : DINT;
+    END_VAR
+    BEGIN
+        #st_0025: RETURN CurState == 1;
+END_STRUCTURED_POU
+
+STRUCTURED_POU CalcMotor2 (st_0026) KIND FC : BOOL
+    VAR_INPUT
+        CurState : DINT;
+        IsEmpty : BOOL;
+    END_VAR
+    BEGIN
+        #st_0027: RETURN (CurState == 1 OR CurState == 2) AND NOT IsEmpty;
+END_STRUCTURED_POU
+
+STRUCTURED_POU CalcGreenLight (st_0028) KIND FC : BOOL
+    VAR_INPUT
+        CurState : DINT;
+    END_VAR
+    BEGIN
+        #st_0029: RETURN CurState == 1 OR CurState == 2;
+END_STRUCTURED_POU
+
+STRUCTURED_POU CalcRedLight (st_0030) KIND FC : BOOL
+    VAR_INPUT
+        CurState : DINT;
+    END_VAR
+    BEGIN
+        #st_0031: RETURN CurState == 0 OR CurState == 3;
+END_STRUCTURED_POU
+
+STRUCTURED_POU CalcAlarmLight (st_0032) KIND FC : BOOL
+    VAR_INPUT
+        CurState : DINT;
+    END_VAR
+    BEGIN
+        #st_0033: RETURN CurState == 2 OR CurState == 3;
+END_STRUCTURED_POU
+
+
+STRUCTURED_POU CopyDint (copy_dint) KIND FC : DINT
+    VAR_INPUT
+        Number : DINT;
+    END_VAR
+    BEGIN
+        RETURN Number;
+END_STRUCTURED_POU
+
+STRUCTURED_POU CopyBool (copy_bool) KIND FC : BOOL
+    VAR_INPUT
+        Flag : BOOL;
+    END_VAR
+    BEGIN
+        RETURN Flag;
+END_STRUCTURED_POU
+
+NETWORK OB_MAIN
+    VAR
+        StartPulse : BOOL := false;
+        ResetPulse : BOOL := false;
+        EntryPulse : BOOL := false;
+        ExitPulse : BOOL := false;
+        PrevState : DINT := 0;
+        WasFull : BOOL := false;
+        WasEmpty : BOOL := true;
+        FaultResetPulse : BOOL := false;
+        CountIn : BOOL := false;
+        CountOut : BOOL := false;
+        BatchDonePulse : BOOL := false;
+        BatchFullCap : BOOL := false;
+    END_VAR
+
+    RUNG 1 (start_edge): | | StartPb @(0,0) -- FB R_TRIG StartEdge() @(0,1) -- ( ) StartPulse @(0,2);
+    RUNG 2 (reset_edge): | | ResetPb @(0,0) -- FB R_TRIG ResetEdge() @(0,1) -- ( ) ResetPulse @(0,2);
+    RUNG 3 (entry_edge): | | EntrySensor @(0,0) -- FB R_TRIG EntryEdge() @(0,1) -- ( ) EntryPulse @(0,2);
+    RUNG 4 (exit_edge): | | ExitSensor @(0,0) -- FB R_TRIG ExitEdge() @(0,1) -- ( ) ExitPulse @(0,2);
+
+    RUNG 5 (snapshot_prev):
+        CALL CopyDint (State) => PrevState @(0,0) --
+        CALL CopyBool (StorageCnt.QU) => WasFull @(0,1) --
+        CALL CopyBool (StorageCnt.QD) => WasEmpty @(0,2);
+
+    RUNG 6 (reset_pulse):
+        CMP EQ (PrevState, 3) @(0,0) -- | | EmergencyOk @(0,1) -- | | ResetPulse @(0,2) --
+        ( ) FaultResetPulse @(0,3);
+
+    RUNG 7 (count_in):
+        | | EmergencyOk @(0,0) -- | | StopPb @(0,1) -- CMP EQ (PrevState, 1) @(0,2) --
+        | | EntryPulse @(0,3) -- |/| WasFull @(0,4) -- ( ) CountIn @(0,5);
+
+    RUNG 8 (count_out):
+        | | EmergencyOk @(0,0) -- | | StopPb @(0,1) -- BRANCH @(0,2) {
+            CMP EQ (PrevState, 1) @(0,2)
+            || CMP EQ (PrevState, 2) @(1,2)
+        } -- | | ExitPulse @(0,3) -- |/| WasEmpty @(0,4) -- ( ) CountOut @(0,5);
+
+    RUNG 9 (storage_cnt):
+        | | CountIn @(0,0) --
+        FB CTUD StorageCnt(CD := CountOut, R := FaultResetPulse, LD := false, PV := BatchTarget) @(0,1) --
+        ( ) BatchFull @(0,2);
+
+    RUNG 10 (batch_done):
+        | | EmergencyOk @(0,0) -- | | StopPb @(0,1) -- CMP EQ (PrevState, 1) @(0,2) --
+        | | BatchFull @(0,3) -- ( ) BatchDonePulse @(0,4);
+
+    RUNG 11 (total_batches):
+        | | BatchDonePulse @(0,0) -- FB CTU TotalBatches(R := false, PV := 100) @(0,1) --
+        ( ) BatchFullCap @(0,2);
+
+    RUNG 12 (next_state):
+        CALL NextConveyorState (PrevState, StartPulse, StopPb, EmergencyOk, ResetPulse, BatchFull) => State @(0,0);
+
+    RUNG 13 (telemetry):
+        CALL CopyDint (StorageCnt.CV) => ActiveParts @(0,0) --
+        CALL CopyBool (StorageCnt.QD) => BeltEmpty @(0,1) --
+        CALL CopyDint (TotalBatches.CV) => CompletedBatches @(0,2);
+
+    RUNG 14 (outputs):
+        CALL CalcMotor1 (State) => Motor1 @(0,0) --
+        CALL CalcMotor2 (State, BeltEmpty) => Motor2 @(0,1) --
+        CALL CalcGreenLight (State) => GreenLight @(0,2) --
+        CALL CalcRedLight (State) => RedLight @(0,3) --
+        CALL CalcAlarmLight (State) => AlarmLight @(0,4);
+END_NETWORK

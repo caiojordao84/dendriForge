@@ -1,0 +1,180 @@
+TYPE
+    STRUCT PageHeader (st_0001)
+        ActivePage : DINT;
+        PendingDirty : BOOL;
+        LastVal : BYTE;
+    END_STRUCT;
+END_TYPE
+
+VAR_GLOBAL
+    WriteBtn (st_0079) : BOOL := false;
+    PageIndex (st_0080) : DINT := 0;
+    ByteIndex (st_0081) : DINT := 0;
+    WriteValue (st_0082) : BYTE := 0;
+    FlushBtn (st_0083) : BOOL := false;
+    WriteFail (st_0084) : BOOL := false;
+    ClearBtn (st_0085) : BOOL := false;
+    CmdIssued (st_0086) : DINT := 0;
+    FlushedPage (st_0087) : DINT := -1;
+    Tx0 (st_0088) : BYTE := 0;
+    Tx1 (st_0089) : BYTE := 0;
+    Tx2 (st_0090) : BYTE := 0;
+    Tx3 (st_0091) : BYTE := 0;
+    FlushBusy (st_0092) : BOOL := false;
+    FlushErr (st_0093) : BOOL := false;
+    DirtyMask (st_0094) : BYTE := 0;
+    Processed (st_0095) : BOOL := false;
+    Store (st_0096) : ARRAY[8] OF BYTE;
+    Dirty0 (st_0097) : BOOL := false;
+    Dirty1 (st_0098) : BOOL := false;
+    Retry0 (st_0099) : BOOL := false;
+    Retry1 (st_0100) : BOOL := false;
+    Header (st_0101) : PageHeader;
+    Mgr (st_0102) : FB PageManager;
+END_VAR
+
+STRUCTURED_POU AdvanceRecipe (st_0002) KIND FC : DINT
+    VAR_INPUT
+        WriteReq : BOOL;
+        Page : DINT;
+        Offset : DINT;
+        Value : BYTE;
+        FlushReq : BOOL;
+        WriteFail : BOOL;
+        ClearReq : BOOL;
+    END_VAR
+    VAR_TEMP
+        Index (st_0003) : DINT;
+        TargetPage (st_0004) : DINT;
+    END_VAR
+    BEGIN
+        #st_0065: IF NOT Processed THEN
+            #st_0005: Processed := true;
+            #st_0006: CmdIssued := 0;
+            #st_0007: FlushedPage := -(1);
+            #st_0008: Tx0 := 0;
+            #st_0009: Tx1 := 0;
+            #st_0010: Tx2 := 0;
+            #st_0011: Tx3 := 0;
+            #st_0012: FlushErr := false;
+            #st_0020: IF WriteReq AND Page >= 0 AND Page < 2 AND Offset >= 0 AND Offset < 4 THEN
+                #st_0013: Index := Page * 4 + Offset;
+                #st_0014: Store[Index] := Value;
+                #st_0015: Header.ActivePage := Page;
+                #st_0016: Header.LastVal := Value;
+                #st_0019: IF Page == 0 THEN
+                    #st_0017: Dirty0 := true;
+                ELSE
+                    #st_0018: Dirty1 := true;
+                END_IF;
+            END_IF;
+            #st_0057: IF ClearReq AND Page >= 0 AND Page < 2 THEN
+                #st_0021: Index := Page * 4;
+                #st_0022: Store[Index] := 0;
+                #st_0023: Store[Index + 1] := 0;
+                #st_0024: Store[Index + 2] := 0;
+                #st_0025: Store[Index + 3] := 0;
+                #st_0030: IF Page == 0 THEN
+                    #st_0026: Dirty0 := false;
+                    #st_0027: Retry0 := false;
+                ELSE
+                    #st_0028: Dirty1 := false;
+                    #st_0029: Retry1 := false;
+                END_IF;
+                #st_0031: CmdIssued := 3;
+                #st_0032: FlushedPage := Page;
+            ELSIF (FlushReq OR Retry0 OR Retry1) AND (Dirty0 OR Dirty1) THEN
+                #st_0033: TargetPage := 0;
+                #st_0037: IF Retry0 THEN
+                    #st_0034: TargetPage := 0;
+                ELSIF Retry1 THEN
+                    #st_0035: TargetPage := 1;
+                ELSIF NOT Dirty0 THEN
+                    #st_0036: TargetPage := 1;
+                END_IF;
+                #st_0038: FlushedPage := TargetPage;
+                #st_0039: Index := TargetPage * 4;
+                #st_0040: Tx0 := Store[Index];
+                #st_0041: Tx1 := Store[Index + 1];
+                #st_0042: Tx2 := Store[Index + 2];
+                #st_0043: Tx3 := Store[Index + 3];
+                #st_0044: CmdIssued := 1;
+                #st_0046: IF TargetPage == 0 AND Retry0 OR TargetPage == 1 AND Retry1 THEN
+                    #st_0045: CmdIssued := 2;
+                END_IF;
+                #st_0056: IF WriteFail THEN
+                    #st_0047: FlushErr := true;
+                    #st_0050: IF TargetPage == 0 THEN
+                        #st_0048: Retry0 := true;
+                    ELSE
+                        #st_0049: Retry1 := true;
+                    END_IF;
+                ELSE
+                    #st_0055: IF TargetPage == 0 THEN
+                        #st_0051: Dirty0 := false;
+                        #st_0052: Retry0 := false;
+                    ELSE
+                        #st_0053: Dirty1 := false;
+                        #st_0054: Retry1 := false;
+                    END_IF;
+                END_IF;
+            END_IF;
+            #st_0058: DirtyMask := 0;
+            #st_0062: IF Dirty0 AND Dirty1 THEN
+                #st_0059: DirtyMask := 3;
+            ELSIF Dirty0 THEN
+                #st_0060: DirtyMask := 1;
+            ELSIF Dirty1 THEN
+                #st_0061: DirtyMask := 2;
+            END_IF;
+            #st_0063: FlushBusy := Dirty0 OR Dirty1;
+            #st_0064: Header.PendingDirty := FlushBusy;
+        END_IF;
+        #st_0066: RETURN CmdIssued;
+END_STRUCTURED_POU
+
+STRUCTURED_POU PageManager (st_0067) KIND FB
+    VAR_INPUT
+        EN : BOOL;
+        WriteReq : BOOL;
+        Page : DINT;
+        Offset : DINT;
+        Value : BYTE;
+        FlushReq : BOOL;
+        WriteFail : BOOL;
+        ClearReq : BOOL;
+    END_VAR
+    VAR_OUTPUT
+        ENO : BOOL;
+        CmdOut : DINT;
+        PageOut : DINT;
+        Byte0 : BYTE;
+        Byte1 : BYTE;
+        Byte2 : BYTE;
+        Byte3 : BYTE;
+        Busy : BOOL;
+        WriteErr : BOOL;
+        MaskOut : BYTE;
+    END_VAR
+    VAR_TEMP
+        Index (st_0068) : DINT;
+        TargetPage (st_0069) : DINT;
+    END_VAR
+    BEGIN
+        #st_0107: ENO := EN;
+        #st_0070: CmdOut := AdvanceRecipe(WriteReq, Page, Offset, Value, FlushReq, WriteFail, ClearReq);
+        #st_0071: PageOut := FlushedPage;
+        #st_0072: Byte0 := Tx0;
+        #st_0073: Byte1 := Tx1;
+        #st_0074: Byte2 := Tx2;
+        #st_0075: Byte3 := Tx3;
+        #st_0076: Busy := FlushBusy;
+        #st_0077: WriteErr := FlushErr;
+        #st_0078: MaskOut := DirtyMask;
+END_STRUCTURED_POU
+
+NETWORK OB_MAIN
+    RUNG 1 (reset_guard): (R) Processed @(0,0);
+    RUNG 2 (page_manager): FB PageManager Mgr(WriteReq := WriteBtn, Page := PageIndex, Offset := ByteIndex, Value := WriteValue, FlushReq := FlushBtn, WriteFail := WriteFail, ClearReq := ClearBtn) @(0,0);
+    RUNG 3 (advance): CALL AdvanceRecipe (WriteBtn, PageIndex, ByteIndex, WriteValue, FlushBtn, WriteFail, ClearBtn) => CmdIssued @(0,0);
+END_NETWORK

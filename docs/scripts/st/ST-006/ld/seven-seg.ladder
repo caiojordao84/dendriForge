@@ -1,0 +1,340 @@
+VAR_GLOBAL
+    (* Logical I/O and multiplexed array tables for ST-006 seven-segment display. *)
+    DisplayEnable (st_0105) : BOOL := false;
+    CommonAnode (st_0106) : BOOL := false;
+    DisplayValue (st_0107) : DINT := 0;
+    DpDigit (st_0108) : DINT := -1;
+    Now (st_0109) : TIME := T#0us;
+    ActiveDigit (st_0110) : DINT := 0;
+    CurrentGlyph (st_0111) : DINT := 0;
+    SegmentMask (st_0112) : BYTE := 0;
+    DigitSelectMask (st_0113) : BYTE := 0;
+    HeartbeatOn (st_0114) : BOOL := false;
+    OutOfRange (st_0115) : BOOL := false;
+    TableInit (st_0116) : BOOL := false;
+    DigitMasks (st_0117) : ARRAY[10] OF BYTE;
+    Digits (st_0118) : ARRAY[4] OF DINT;
+    WasEnabled (st_0119) : BOOL := false;
+    LastScan (st_0120) : TIME := T#0us;
+    LastHeartbeat (st_0121) : TIME := T#0us;
+END_VAR
+
+STRUCTURED_POU ClampDisplay (st_0001) KIND FC : DINT
+    VAR_INPUT
+        Candidate : DINT;
+    END_VAR
+    VAR CONSTANT
+        MinVal (st_0002) : DINT := 0;
+        MaxVal (st_0003) : DINT := 9999;
+    END_VAR
+    VAR_TEMP
+        Result (st_0004) : DINT := 0;
+    END_VAR
+    BEGIN
+        #st_0008: IF Candidate < MinVal THEN
+            #st_0005: Result := MinVal;
+        ELSIF Candidate > MaxVal THEN
+            #st_0006: Result := MaxVal;
+        ELSE
+            #st_0007: Result := Candidate;
+        END_IF;
+        #st_0009: RETURN Result;
+END_STRUCTURED_POU
+
+STRUCTURED_POU CalcOutOfRange (st_0010) KIND FC : BOOL
+    VAR_INPUT
+        En : BOOL;
+        Candidate : DINT;
+    END_VAR
+    BEGIN
+        #st_0011: RETURN En AND (Candidate < 0 OR Candidate > 9999);
+END_STRUCTURED_POU
+
+STRUCTURED_POU ExtractDigit (st_0012) KIND FC : DINT
+    VAR_INPUT
+        Candidate : DINT;
+        Pos : DINT;
+    END_VAR
+    VAR_TEMP
+        Clamped (st_0013) : DINT;
+        Result (st_0014) : DINT := 0;
+    END_VAR
+    BEGIN
+        #st_0015: Clamped := ClampDisplay(Candidate);
+        #st_0021: CASE Pos OF
+            WHEN 0:
+                #st_0016: Result := Clamped / 1000 MOD 10;
+            WHEN 1:
+                #st_0017: Result := Clamped / 100 MOD 10;
+            WHEN 2:
+                #st_0018: Result := Clamped / 10 MOD 10;
+            WHEN 3:
+                #st_0019: Result := Clamped MOD 10;
+            ELSE
+                #st_0020: Result := 0;
+        END_CASE;
+        #st_0022: RETURN Result;
+END_STRUCTURED_POU
+
+STRUCTURED_POU CalcCurrentGlyph (st_0023) KIND FC : DINT
+    VAR_INPUT
+        En : BOOL;
+        Candidate : DINT;
+        DigitIdx : DINT;
+    END_VAR
+    VAR_TEMP
+        Result (st_0024) : DINT := 0;
+    END_VAR
+    BEGIN
+        #st_0026: IF En THEN
+            #st_0025: Result := ExtractDigit(Candidate, DigitIdx);
+        END_IF;
+        #st_0027: RETURN Result;
+END_STRUCTURED_POU
+
+STRUCTURED_POU BuildSegmentMask (st_0028) KIND FC : BYTE
+    VAR_INPUT
+        RawMask : BYTE;
+        ShowDp : BOOL;
+        ToggleDp : BOOL;
+        Invert : BOOL;
+    END_VAR
+    VAR CONSTANT
+        DpMask (st_0029) : BYTE := 128;
+        FullMask (st_0030) : BYTE := 255;
+    END_VAR
+    VAR_TEMP
+        Mask (st_0031) : BYTE;
+    END_VAR
+    BEGIN
+        #st_0032: Mask := RawMask;
+        #st_0034: IF ShowDp THEN
+            #st_0033: Mask := Mask BIT_OR DpMask;
+        END_IF;
+        #st_0036: IF ToggleDp THEN
+            #st_0035: Mask := Mask BIT_XOR DpMask;
+        END_IF;
+        #st_0038: IF Invert THEN
+            #st_0037: Mask := BIT_NOT Mask BIT_AND FullMask;
+        END_IF;
+        #st_0039: RETURN Mask;
+END_STRUCTURED_POU
+
+STRUCTURED_POU BlankSegmentMask (st_0040) KIND FC : BYTE
+    VAR_INPUT
+        Invert : BOOL;
+    END_VAR
+    VAR_TEMP
+        Result (st_0041) : BYTE := 0;
+    END_VAR
+    BEGIN
+        #st_0043: IF Invert THEN
+            #st_0042: Result := 255;
+        END_IF;
+        #st_0044: RETURN Result;
+END_STRUCTURED_POU
+
+STRUCTURED_POU CalcSegmentOut (st_0045) KIND FC : BYTE
+    VAR_INPUT
+        En : BOOL;
+        Invert : BOOL;
+        RawMask : BYTE;
+        DpPos : DINT;
+        DigitIdx : DINT;
+        HbState : BOOL;
+    END_VAR
+    VAR_TEMP
+        Result (st_0046) : BYTE := 0;
+    END_VAR
+    BEGIN
+        #st_0049: IF En THEN
+            #st_0047: Result := BuildSegmentMask(RawMask, DpPos == DigitIdx, HbState AND DigitIdx == 3, Invert);
+        ELSE
+            #st_0048: Result := BlankSegmentMask(Invert);
+        END_IF;
+        #st_0050: RETURN Result;
+END_STRUCTURED_POU
+
+STRUCTURED_POU CalcSelectMask (st_0051) KIND FC : BYTE
+    VAR_INPUT
+        En : BOOL;
+        DigitIdx : DINT;
+    END_VAR
+    VAR CONSTANT
+        OneBit (st_0052) : BYTE := 1;
+        NibbleMask (st_0053) : BYTE := 15;
+    END_VAR
+    VAR_TEMP
+        Result (st_0054) : BYTE := 0;
+    END_VAR
+    BEGIN
+        #st_0056: IF En THEN
+            #st_0201: CASE DigitIdx OF
+                WHEN 0:
+                    #st_0202: Result := OneBit BIT_AND NibbleMask;
+                WHEN 1:
+                    #st_0203: Result := (OneBit SHL 1) BIT_AND NibbleMask;
+                WHEN 2:
+                    #st_0204: Result := (OneBit SHL 2) BIT_AND NibbleMask;
+                WHEN 3:
+                    #st_0205: Result := (OneBit SHL 3) BIT_AND NibbleMask;
+                ELSE
+                    #st_0206: Result := 0;
+            END_CASE;
+        END_IF;
+        #st_0057: RETURN Result;
+END_STRUCTURED_POU
+
+STRUCTURED_POU LookupDigitMask (st_0058) KIND FC : BYTE
+    VAR_INPUT
+        GlyphVal : DINT;
+    END_VAR
+    VAR_TEMP
+        Result (st_0059) : BYTE := 0;
+    END_VAR
+    BEGIN
+        #st_0071: CASE GlyphVal OF
+            WHEN 0:
+                #st_0060: Result := 63;
+            WHEN 1:
+                #st_0061: Result := 6;
+            WHEN 2:
+                #st_0062: Result := 91;
+            WHEN 3:
+                #st_0063: Result := 79;
+            WHEN 4:
+                #st_0064: Result := 102;
+            WHEN 5:
+                #st_0065: Result := 109;
+            WHEN 6:
+                #st_0066: Result := 125;
+            WHEN 7:
+                #st_0067: Result := 7;
+            WHEN 8:
+                #st_0068: Result := 127;
+            WHEN 9:
+                #st_0069: Result := 111;
+            ELSE
+                #st_0070: Result := 0;
+        END_CASE;
+        #st_0072: RETURN Result;
+END_STRUCTURED_POU
+
+STRUCTURED_POU NextScanDigit (st_0073) KIND FC : DINT
+    VAR_INPUT
+        En : BOOL;
+        WasEn : BOOL;
+        NowTime : TIME;
+        LastScanTime : TIME;
+        PrevDigit : DINT;
+    END_VAR
+    VAR CONSTANT
+        ScanPeriod (st_0074) : TIME := T#4ms;
+    END_VAR
+    VAR_TEMP
+        Result (st_0075) : DINT := 0;
+    END_VAR
+    BEGIN
+        #st_0079: IF En AND WasEn THEN
+            #st_0078: IF NowTime - LastScanTime >= ScanPeriod THEN
+                #st_0076: Result := (PrevDigit + 1) MOD 4;
+            ELSE
+                #st_0077: Result := PrevDigit;
+            END_IF;
+        END_IF;
+        #st_0080: RETURN Result;
+END_STRUCTURED_POU
+
+STRUCTURED_POU NextScanTime (st_0081) KIND FC : TIME
+    VAR_INPUT
+        En : BOOL;
+        WasEn : BOOL;
+        NowTime : TIME;
+        LastScanTime : TIME;
+    END_VAR
+    VAR CONSTANT
+        ScanPeriod (st_0082) : TIME := T#4ms;
+    END_VAR
+    VAR_TEMP
+        Result (st_0083) : TIME := T#0us;
+    END_VAR
+    BEGIN
+        #st_0087: IF NOT En OR NOT WasEn THEN
+            #st_0084: Result := NowTime;
+        ELSIF NowTime - LastScanTime >= ScanPeriod THEN
+            #st_0085: Result := NowTime;
+        ELSE
+            #st_0086: Result := LastScanTime;
+        END_IF;
+        #st_0088: RETURN Result;
+END_STRUCTURED_POU
+
+STRUCTURED_POU NextHeartbeatState (st_0089) KIND FC : BOOL
+    VAR_INPUT
+        En : BOOL;
+        WasEn : BOOL;
+        NowTime : TIME;
+        LastHbTime : TIME;
+        PrevHbState : BOOL;
+    END_VAR
+    VAR CONSTANT
+        HbPeriod (st_0090) : TIME := T#500ms;
+    END_VAR
+    VAR_TEMP
+        Result (st_0091) : BOOL := false;
+    END_VAR
+    BEGIN
+        #st_0095: IF En AND WasEn THEN
+            #st_0094: IF NowTime - LastHbTime >= HbPeriod THEN
+                #st_0092: Result := NOT PrevHbState;
+            ELSE
+                #st_0093: Result := PrevHbState;
+            END_IF;
+        END_IF;
+        #st_0096: RETURN Result;
+END_STRUCTURED_POU
+
+STRUCTURED_POU NextHeartbeatTime (st_0097) KIND FC : TIME
+    VAR_INPUT
+        En : BOOL;
+        WasEn : BOOL;
+        NowTime : TIME;
+        LastHbTime : TIME;
+    END_VAR
+    VAR CONSTANT
+        HbPeriod (st_0098) : TIME := T#500ms;
+    END_VAR
+    VAR_TEMP
+        Result (st_0099) : TIME := T#0us;
+    END_VAR
+    BEGIN
+        #st_0103: IF NOT En OR NOT WasEn THEN
+            #st_0100: Result := NowTime;
+        ELSIF NowTime - LastHbTime >= HbPeriod THEN
+            #st_0101: Result := NowTime;
+        ELSE
+            #st_0102: Result := LastHbTime;
+        END_IF;
+        #st_0104: RETURN Result;
+END_STRUCTURED_POU
+
+
+NETWORK OB_MAIN
+    VAR
+        RawMask : BYTE := 0;
+    END_VAR
+
+    RUNG 1 (scan_timers):
+        CALL NextScanDigit (DisplayEnable, WasEnabled, Now, LastScan, ActiveDigit) => ActiveDigit @(0,0) --
+        CALL NextScanTime (DisplayEnable, WasEnabled, Now, LastScan) => LastScan @(0,1) --
+        CALL NextHeartbeatState (DisplayEnable, WasEnabled, Now, LastHeartbeat, HeartbeatOn) => HeartbeatOn @(0,2) --
+        CALL NextHeartbeatTime (DisplayEnable, WasEnabled, Now, LastHeartbeat) => LastHeartbeat @(0,3);
+    RUNG 2 (enable_latch): | | DisplayEnable @(0,0) -- ( ) WasEnabled @(0,1);
+    RUNG 3 (glyph_select):
+        CALL CalcOutOfRange (DisplayEnable, DisplayValue) => OutOfRange @(0,0) --
+        CALL CalcCurrentGlyph (DisplayEnable, DisplayValue, ActiveDigit) => CurrentGlyph @(0,1);
+    RUNG 4 (drive_outputs):
+        CALL LookupDigitMask (CurrentGlyph) => RawMask @(0,0) --
+        CALL CalcSegmentOut (DisplayEnable, CommonAnode, RawMask, DpDigit, ActiveDigit, HeartbeatOn) => SegmentMask @(0,1) --
+        CALL CalcSelectMask (DisplayEnable, ActiveDigit) => DigitSelectMask @(0,2);
+END_NETWORK

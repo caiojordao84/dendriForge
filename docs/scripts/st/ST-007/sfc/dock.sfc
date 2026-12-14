@@ -1,0 +1,123 @@
+VAR_GLOBAL
+    Now : TIME := T#0ms;
+    ReqIn : BOOL := FALSE;
+    ReqOut : BOOL := FALSE;
+    Occupied : BOOL := FALSE;
+    InGreen : BOOL := FALSE;
+    OutGreen : BOOL := FALSE;
+    InRed : BOOL := TRUE;
+    OutRed : BOOL := TRUE;
+    WaitIn : BOOL := FALSE;
+    WaitOut : BOOL := FALSE;
+    PrevIn : BOOL := FALSE;
+    PrevOut : BOOL := FALSE;
+    PreferOut : BOOL := FALSE;
+    PhaseStart : TIME := T#0ms;
+    Probes : INT := 0;
+    GuardCalls : INT := 0;
+END_VAR
+
+FUNCTION CheckClear : BOOL
+    VAR_INPUT
+        Busy : BOOL;
+    END_VAR
+    Probes := Probes + 1;
+    RETURN NOT Busy;
+END_FUNCTION
+
+// Evaluate the probe only on the selected branch, even on an eager runtime.
+FUNCTION Admit : BOOL
+    VAR_INPUT
+        Selected : BOOL;
+        Busy : BOOL;
+    END_VAR
+    IF Selected THEN
+        RETURN CheckClear(Busy);
+    ELSE
+        RETURN FALSE;
+    END_IF;
+END_FUNCTION
+
+FUNCTION Requested : BOOL
+    VAR_INPUT
+        Pending : BOOL;
+        Button : BOOL;
+        Previous : BOOL;
+    END_VAR
+    RETURN Pending OR (Button AND NOT Previous);
+END_FUNCTION
+
+SFC_CHART OB_MAIN (STABILITY := FALSE)
+    INITIAL_STEP Boot:
+    END_STEP
+
+    // Publish the probe count after transition evaluation, then clear it.
+    STEP BothRed:
+        P1: { PhaseStart := Now; }
+        N: {
+            InGreen := FALSE;
+            OutGreen := FALSE;
+            InRed := TRUE;
+            OutRed := TRUE;
+            WaitIn := Requested(WaitIn, ReqIn, PrevIn);
+            WaitOut := Requested(WaitOut, ReqOut, PrevOut);
+            PrevIn := ReqIn;
+            PrevOut := ReqOut;
+            GuardCalls := Probes;
+            Probes := 0;
+        }
+    END_STEP
+
+    STEP Inbound:
+        P1: { PhaseStart := Now; PreferOut := TRUE; }
+        N: {
+            InGreen := TRUE;
+            OutGreen := FALSE;
+            InRed := FALSE;
+            OutRed := TRUE;
+            WaitIn := FALSE;
+            WaitOut := Requested(WaitOut, ReqOut, PrevOut);
+            PrevIn := ReqIn;
+            PrevOut := ReqOut;
+            GuardCalls := Probes;
+            Probes := 0;
+        }
+    END_STEP
+
+    STEP Outbound:
+        P1: { PhaseStart := Now; PreferOut := FALSE; }
+        N: {
+            InGreen := FALSE;
+            OutGreen := TRUE;
+            InRed := TRUE;
+            OutRed := FALSE;
+            WaitIn := Requested(WaitIn, ReqIn, PrevIn);
+            WaitOut := FALSE;
+            PrevIn := ReqIn;
+            PrevOut := ReqOut;
+            GuardCalls := Probes;
+            Probes := 0;
+        }
+    END_STEP
+
+    TRANSITION Initialize FROM Boot TO BothRed := TRUE;
+    END_TRANSITION
+
+    TRANSITION OpenIn FROM BothRed TO Inbound :=
+        Admit((Now - PhaseStart >= T#250ms) AND Requested(WaitIn, ReqIn, PrevIn)
+            AND (NOT Requested(WaitOut, ReqOut, PrevOut) OR NOT PreferOut), Occupied);
+    END_TRANSITION
+    TRANSITION OpenOut FROM BothRed TO Outbound :=
+        Admit((Now - PhaseStart >= T#250ms) AND Requested(WaitOut, ReqOut, PrevOut)
+            AND (NOT Requested(WaitIn, ReqIn, PrevIn) OR PreferOut), Occupied);
+    END_TRANSITION
+
+    TRANSITION CloseIn FROM Inbound TO BothRed :=
+        (Now - PhaseStart >= T#3s) OR
+        ((Now - PhaseStart >= T#1s) AND Requested(WaitOut, ReqOut, PrevOut));
+    END_TRANSITION
+    TRANSITION CloseOut FROM Outbound TO BothRed :=
+        (Now - PhaseStart >= T#3s) OR
+        ((Now - PhaseStart >= T#1s) AND Requested(WaitIn, ReqIn, PrevIn));
+    END_TRANSITION
+END_SFC_CHART

@@ -1,0 +1,190 @@
+<?xml version='1.0' encoding='utf-8'?>
+<mxfile host="app.diagrams.net">
+  <diagram id="st007-grafcet" name="Dock • GRAFCET">
+    <mxGraphModel grid="1" gridSize="10" page="1" pageWidth="1380" pageHeight="940">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="title" value="ST-007    /    Loading dock    •    Request arbitration" vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;fontColor=#15364A;text;align=left;strokeColor=none;fillColor=none;fontSize=24;fontStyle=1;">
+          <mxGeometry as="geometry" x="54" y="22" width="1210" height="40" />
+        </mxCell>
+        <mxCell id="subtitle" value="The initial step starts a full clearance. Only the selected direction probes the lane. Times below are measured from the last phase change." vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;fontColor=#15364A;text;align=left;strokeColor=none;fillColor=none;fontSize=15;fontColor=#456579;">
+          <mxGeometry as="geometry" x="55" y="67" width="1240" height="34" />
+        </mxCell>
+        <object id="Boot" label="0   Boot" kind="step" initial="1">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;fontColor=#15364A;fillColor=#E5EFF8;strokeColor=#375978;fontSize=14;fontStyle=1;strokeWidth=2;shape=doubleRectangle;margin=5;">
+            <mxGeometry as="geometry" x="613" y="115" width="114" height="60" />
+          </mxCell>
+        </object>
+        <object id="BothRed" label="1   Both red" kind="step" initial="0">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;fontColor=#15364A;fillColor=#E5EFF8;strokeColor=#375978;fontSize=14;fontStyle=1;strokeWidth=2;">
+            <mxGeometry as="geometry" x="613" y="300" width="114" height="60" />
+          </mxCell>
+        </object>
+        <object id="Inbound" label="2   Inbound" kind="step" initial="0">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;fontColor=#15364A;fillColor=#E5EFF8;strokeColor=#375978;fontSize=14;fontStyle=1;strokeWidth=2;">
+            <mxGeometry as="geometry" x="153" y="565" width="114" height="60" />
+          </mxCell>
+        </object>
+        <object id="Outbound" label="3   Outbound" kind="step" initial="0">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;fontColor=#15364A;fillColor=#E5EFF8;strokeColor=#375978;fontSize=14;fontStyle=1;strokeWidth=2;">
+            <mxGeometry as="geometry" x="783" y="565" width="114" height="60" />
+          </mxCell>
+        </object>
+        <object id="BothRed_action" label="Both reds on • greens off&#10;Retain both requests&#10;Entry   PhaseStart := Now" kind="action" onEntry="PhaseStart := Now" onScan="InGreen := FALSE; OutGreen := FALSE; InRed := NOT InGreen; OutRed := NOT OutGreen; WaitIn := (WaitIn OR (ReqIn AND NOT PrevIn)) AND InRed; WaitOut := (WaitOut OR (ReqOut AND NOT PrevOut)) AND OutRed; PrevIn := ReqIn; PrevOut := ReqOut; GuardCalls := Probes; Probes := 0">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;fontColor=#15364A;fillColor=#E8F6F0;strokeColor=#528270;align=left;spacingLeft=12;fontSize=14;">
+            <mxGeometry as="geometry" x="792" y="280" width="307" height="100" />
+          </mxCell>
+        </object>
+        <object id="BothRed_act" label="" kind="actionLink">
+          <mxCell edge="1" parent="1" source="BothRed" target="BothRed_action" style="rounded=0;html=0;strokeWidth=1.4;endArrow=none;strokeColor=#385974;strokeWidth=1.8;exitX=1;exitY=0.5;entryX=0;entryY=0.5;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="Inbound_action" label="Inbound green • outbound red&#10;Serve inbound, retain outbound&#10;Entry   PreferOut := TRUE&#10;            PhaseStart := Now" kind="action" onEntry="PhaseStart := Now; PreferOut := TRUE" onScan="InGreen := TRUE; OutGreen := FALSE; InRed := NOT InGreen; OutRed := NOT OutGreen; WaitIn := (WaitIn OR (ReqIn AND NOT PrevIn)) AND InRed; WaitOut := (WaitOut OR (ReqOut AND NOT PrevOut)) AND OutRed; PrevIn := ReqIn; PrevOut := ReqOut; GuardCalls := Probes; Probes := 0">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;fontColor=#15364A;fillColor=#E8F6F0;strokeColor=#528270;align=left;spacingLeft=12;fontSize=14;">
+            <mxGeometry as="geometry" x="312" y="545" width="300" height="100" />
+          </mxCell>
+        </object>
+        <object id="Inbound_act" label="" kind="actionLink">
+          <mxCell edge="1" parent="1" source="Inbound" target="Inbound_action" style="rounded=0;html=0;strokeWidth=1.4;endArrow=none;strokeColor=#385974;strokeWidth=1.8;exitX=1;exitY=0.5;entryX=0;entryY=0.5;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="Outbound_action" label="Outbound green • inbound red&#10;Serve outbound, retain inbound&#10;Entry   PreferOut := FALSE&#10;            PhaseStart := Now" kind="action" onEntry="PhaseStart := Now; PreferOut := FALSE" onScan="InGreen := FALSE; OutGreen := TRUE; InRed := NOT InGreen; OutRed := NOT OutGreen; WaitIn := (WaitIn OR (ReqIn AND NOT PrevIn)) AND InRed; WaitOut := (WaitOut OR (ReqOut AND NOT PrevOut)) AND OutRed; PrevIn := ReqIn; PrevOut := ReqOut; GuardCalls := Probes; Probes := 0">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;fontColor=#15364A;fillColor=#E8F6F0;strokeColor=#528270;align=left;spacingLeft=12;fontSize=14;">
+            <mxGeometry as="geometry" x="942" y="545" width="300" height="100" />
+          </mxCell>
+        </object>
+        <object id="Outbound_act" label="" kind="actionLink">
+          <mxCell edge="1" parent="1" source="Outbound" target="Outbound_action" style="rounded=0;html=0;strokeWidth=1.4;endArrow=none;strokeColor=#385974;strokeWidth=1.8;exitX=1;exitY=0.5;entryX=0;entryY=0.5;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="Initialize" label="" kind="transition" receptivity="TRUE">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;fontColor=#15364A;fillColor=#244863;strokeColor=#244863;">
+            <mxGeometry as="geometry" x="640" y="221" width="60" height="8" />
+          </mxCell>
+        </object>
+        <mxCell id="Initialize_caption" value="TRUE" vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;fontColor=#15364A;text;align=left;strokeColor=none;fillColor=none;fontSize=14;">
+          <mxGeometry as="geometry" x="714" y="190" width="180" height="70" />
+        </mxCell>
+        <object id="Initialize_before" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="Boot" target="Initialize" style="rounded=0;html=0;strokeWidth=1.4;endArrow=none;strokeColor=#385974;strokeWidth=1.8;exitX=0.5;exitY=1;entryX=0.5;entryY=0;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="Initialize_after" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="Initialize" target="BothRed" style="rounded=0;html=0;strokeWidth=1.4;endArrow=none;strokeColor=#385974;strokeWidth=1.8;exitX=0.5;exitY=1;entryX=0.5;entryY=0;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="OpenIn" label="" kind="transition" receptivity="(Now - PhaseStart &gt;= 250000) AND (WaitIn OR (ReqIn AND NOT PrevIn)) AND (NOT (WaitOut OR (ReqOut AND NOT PrevOut)) OR NOT PreferOut) AND CheckClear(Occupied)">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;fontColor=#15364A;fillColor=#244863;strokeColor=#244863;">
+            <mxGeometry as="geometry" x="180" y="464" width="60" height="8" />
+          </mxCell>
+        </object>
+        <mxCell id="OpenIn_caption" value="Elapsed ≥ 250 ms   AND   WantIn&#10;AND   (NOT WantOut   OR   NOT PreferOut)&#10;AND   CheckClear(Occupied)" vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;fontColor=#15364A;text;align=left;strokeColor=none;fillColor=none;fontSize=14;">
+          <mxGeometry as="geometry" x="254" y="433" width="410" height="70" />
+        </mxCell>
+        <object id="OpenIn_before" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="BothRed" target="OpenIn" style="rounded=0;html=0;strokeWidth=1.4;endArrow=none;strokeColor=#385974;strokeWidth=1.8;exitX=0.5;exitY=1;entryX=0.5;entryY=0;">
+            <mxGeometry as="geometry" relative="1">
+              <Array as="points">
+                <mxPoint x="670" y="410" />
+                <mxPoint x="210" y="410" />
+              </Array>
+            </mxGeometry>
+          </mxCell>
+        </object>
+        <object id="OpenIn_after" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="OpenIn" target="Inbound" style="rounded=0;html=0;strokeWidth=1.4;endArrow=none;strokeColor=#385974;strokeWidth=1.8;exitX=0.5;exitY=1;entryX=0.5;entryY=0;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="OpenOut" label="" kind="transition" receptivity="(Now - PhaseStart &gt;= 250000) AND (WaitOut OR (ReqOut AND NOT PrevOut)) AND (NOT (WaitIn OR (ReqIn AND NOT PrevIn)) OR PreferOut) AND CheckClear(Occupied)">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;fontColor=#15364A;fillColor=#244863;strokeColor=#244863;">
+            <mxGeometry as="geometry" x="810" y="464" width="60" height="8" />
+          </mxCell>
+        </object>
+        <mxCell id="OpenOut_caption" value="Elapsed ≥ 250 ms   AND   WantOut&#10;AND   (NOT WantIn   OR   PreferOut)&#10;AND   CheckClear(Occupied)" vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;fontColor=#15364A;text;align=left;strokeColor=none;fillColor=none;fontSize=14;">
+          <mxGeometry as="geometry" x="884" y="433" width="393" height="70" />
+        </mxCell>
+        <object id="OpenOut_before" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="BothRed" target="OpenOut" style="rounded=0;html=0;strokeWidth=1.4;endArrow=none;strokeColor=#385974;strokeWidth=1.8;exitX=0.5;exitY=1;entryX=0.5;entryY=0;">
+            <mxGeometry as="geometry" relative="1">
+              <Array as="points">
+                <mxPoint x="670" y="410" />
+                <mxPoint x="840" y="410" />
+              </Array>
+            </mxGeometry>
+          </mxCell>
+        </object>
+        <object id="OpenOut_after" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="OpenOut" target="Outbound" style="rounded=0;html=0;strokeWidth=1.4;endArrow=none;strokeColor=#385974;strokeWidth=1.8;exitX=0.5;exitY=1;entryX=0.5;entryY=0;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="CloseIn" label="" kind="transition" receptivity="(Now - PhaseStart &gt;= 3000000) OR ((Now - PhaseStart &gt;= 1000000) AND (WaitOut OR (ReqOut AND NOT PrevOut)))">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;fontColor=#15364A;fillColor=#244863;strokeColor=#244863;">
+            <mxGeometry as="geometry" x="180" y="702" width="60" height="8" />
+          </mxCell>
+        </object>
+        <mxCell id="CloseIn_caption" value="Elapsed ≥ 3 s&#10;OR   (Elapsed ≥ 1 s   AND   WantOut)" vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;fontColor=#15364A;text;align=left;strokeColor=none;fillColor=none;fontSize=14;">
+          <mxGeometry as="geometry" x="254" y="671" width="385" height="70" />
+        </mxCell>
+        <object id="CloseIn_before" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="Inbound" target="CloseIn" style="rounded=0;html=0;strokeWidth=1.4;endArrow=none;strokeColor=#385974;strokeWidth=1.8;exitX=0.5;exitY=1;entryX=0.5;entryY=0;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="CloseIn_after" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="CloseIn" target="BothRed" style="rounded=0;html=0;strokeWidth=1.4;endArrow=none;strokeColor=#385974;strokeWidth=1.8;exitX=0.5;exitY=1;entryX=0.5;entryY=0;endArrow=block;endFill=1;">
+            <mxGeometry as="geometry" relative="1">
+              <Array as="points">
+                <mxPoint x="210" y="765" />
+                <mxPoint x="65" y="765" />
+                <mxPoint x="65" y="270" />
+                <mxPoint x="670" y="270" />
+              </Array>
+            </mxGeometry>
+          </mxCell>
+        </object>
+        <object id="CloseOut" label="" kind="transition" receptivity="(Now - PhaseStart &gt;= 3000000) OR ((Now - PhaseStart &gt;= 1000000) AND (WaitIn OR (ReqIn AND NOT PrevIn)))">
+          <mxCell vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;fontColor=#15364A;fillColor=#244863;strokeColor=#244863;">
+            <mxGeometry as="geometry" x="810" y="702" width="60" height="8" />
+          </mxCell>
+        </object>
+        <mxCell id="CloseOut_caption" value="Elapsed ≥ 3 s&#10;OR   (Elapsed ≥ 1 s   AND   WantIn)" vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;fontColor=#15364A;text;align=left;strokeColor=none;fillColor=none;fontSize=14;">
+          <mxGeometry as="geometry" x="884" y="671" width="385" height="70" />
+        </mxCell>
+        <object id="CloseOut_before" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="Outbound" target="CloseOut" style="rounded=0;html=0;strokeWidth=1.4;endArrow=none;strokeColor=#385974;strokeWidth=1.8;exitX=0.5;exitY=1;entryX=0.5;entryY=0;">
+            <mxGeometry as="geometry" relative="1" />
+          </mxCell>
+        </object>
+        <object id="CloseOut_after" label="" kind="sequence">
+          <mxCell edge="1" parent="1" source="CloseOut" target="BothRed" style="rounded=0;html=0;strokeWidth=1.4;endArrow=none;strokeColor=#385974;strokeWidth=1.8;exitX=0.5;exitY=1;entryX=0.5;entryY=0;endArrow=block;endFill=1;">
+            <mxGeometry as="geometry" relative="1">
+              <Array as="points">
+                <mxPoint x="840" y="765" />
+                <mxPoint x="1315" y="765" />
+                <mxPoint x="1315" y="270" />
+                <mxPoint x="670" y="270" />
+              </Array>
+            </mxGeometry>
+          </mxCell>
+        </object>
+        <mxCell id="legend" value="OBSERVE AFTER STABILIZATION" vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;fontColor=#15364A;text;align=left;strokeColor=none;fillColor=none;fontStyle=1;fontColor=#456579;">
+          <mxGeometry as="geometry" x="55" y="803" width="800" height="24" />
+        </mxCell>
+        <mxCell id="defs" value="WantIn = WaitIn OR rising ReqIn      •      WantOut = WaitOut OR rising ReqOut      •      Elapsed = Now − PhaseStart" vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;fontColor=#15364A;text;align=left;strokeColor=none;fillColor=none;fontSize=15;">
+          <mxGeometry as="geometry" x="55" y="832" width="1280" height="27" />
+        </mxCell>
+        <mxCell id="effect" value="CheckClear returns NOT Occupied and counts each call. Every stable step records GuardCalls, saves both button levels and resets the counter." vertex="1" parent="1" style="whiteSpace=wrap;html=0;fontFamily=Helvetica;fontSize=13;fontColor=#15364A;text;align=left;strokeColor=none;fillColor=none;fontSize=15;">
+          <mxGeometry as="geometry" x="55" y="867" width="1280" height="28" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

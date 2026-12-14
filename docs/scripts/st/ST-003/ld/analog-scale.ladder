@@ -1,0 +1,234 @@
+IMPORT std.iec.math;
+
+VAR_GLOBAL
+    (* Logical I/O for ST-003 analog transmitter and VFD scaling controller. *)
+    Enable (st_0081) : BOOL := false;
+    Profile (st_0082) : DINT := 0;
+    RawAdc (st_0083) : DINT := 0;
+    OutputEnabled (st_0084) : BOOL := false;
+    UnderRange (st_0085) : BOOL := false;
+    OverRange (st_0086) : BOOL := false;
+    VoltageMv (st_0087) : DINT := 0;
+    OutMax (st_0088) : DINT := 65535;
+    DutyOut (st_0089) : DINT := 0;
+    RatioNum (st_0090) : DINT := 0;
+    RatioDen (st_0091) : DINT := 1;
+END_VAR
+
+STRUCTURED_POU ProfileAdcMax (st_0001) KIND FC : LREAL
+    VAR_INPUT
+        BoardKind : DINT;
+    END_VAR
+    VAR CONSTANT
+        MaxPico (st_0002) : LREAL := 65535.0;
+        MaxEsp32 (st_0003) : LREAL := 4095.0;
+        MaxUno (st_0004) : LREAL := 1023.0;
+    END_VAR
+    VAR_TEMP
+        Result (st_0005) : LREAL := 4095.0;
+    END_VAR
+    BEGIN
+        #st_0010: CASE BoardKind OF
+            WHEN 0:
+                #st_0006: Result := MaxPico;
+            WHEN 1:
+                #st_0007: Result := MaxEsp32;
+            WHEN 2:
+                #st_0008: Result := MaxUno;
+            ELSE
+                #st_0009: Result := MaxEsp32;
+        END_CASE;
+        #st_0011: RETURN Result;
+END_STRUCTURED_POU
+
+STRUCTURED_POU ProfileOutMax (st_0012) KIND FC : DINT
+    VAR_INPUT
+        BoardKind : DINT;
+    END_VAR
+    VAR_TEMP
+        Result (st_0013) : DINT := 65535;
+    END_VAR
+    BEGIN
+        #st_0018: CASE BoardKind OF
+            WHEN 0:
+                #st_0014: Result := 65535;
+            WHEN 1:
+                #st_0015: Result := 65535;
+            WHEN 2:
+                #st_0016: Result := 255;
+            ELSE
+                #st_0017: Result := 65535;
+        END_CASE;
+        #st_0019: RETURN Result;
+END_STRUCTURED_POU
+
+STRUCTURED_POU RoundHalfUp (st_0020) KIND FC : DINT
+    VAR_INPUT
+        Val : REAL;
+    END_VAR
+    VAR CONSTANT
+        Half (st_0021) : REAL := 0.5;
+    END_VAR
+    VAR_TEMP
+        Shifted (st_0022) : REAL;
+        Floored (st_0023) : DINT;
+    END_VAR
+    BEGIN
+        #st_0024: Shifted := Val + Half;
+        #st_0025: Floored := REAL_TO_DINT(Shifted);
+        #st_0027: IF DINT_TO_REAL(Floored) > Shifted THEN
+            #st_0026: Floored := Floored - 1;
+        END_IF;
+        #st_0028: RETURN Floored;
+END_STRUCTURED_POU
+
+STRUCTURED_POU GcdDint (st_0029) KIND FC : DINT
+    VAR_INPUT
+        A : DINT;
+        B : DINT;
+    END_VAR
+    VAR_TEMP
+        X (st_0030) : DINT;
+        Y (st_0031) : DINT;
+        Rem (st_0032) : DINT;
+        Result (st_0033) : DINT := 1;
+    END_VAR
+    BEGIN
+        #st_0034: X := A;
+        #st_0035: Y := B;
+        #st_0041: IF X > 0 THEN
+            #st_0039: WHILE Y != 0 DO
+                #st_0036: Rem := X MOD Y;
+                #st_0037: X := Y;
+                #st_0038: Y := Rem;
+            END_WHILE;
+            #st_0040: Result := X;
+        END_IF;
+        #st_0042: RETURN Result;
+END_STRUCTURED_POU
+
+STRUCTURED_POU CalcVoltageV (st_0043) KIND FC : LREAL
+    VAR_INPUT
+        BoardKind : DINT;
+        Raw : DINT;
+    END_VAR
+    VAR CONSTANT
+        VRef (st_0044) : LREAL := 3.3;
+    END_VAR
+    BEGIN
+        #st_0045: RETURN DINT_TO_LREAL(Raw) * VRef / ProfileAdcMax(BoardKind);
+END_STRUCTURED_POU
+
+STRUCTURED_POU CalcUnderRange (st_0046) KIND FC : BOOL
+    VAR_INPUT
+        En : BOOL;
+        BoardKind : DINT;
+        Raw : DINT;
+    END_VAR
+    VAR CONSTANT
+        VCalMin (st_0047) : LREAL := 0.5;
+    END_VAR
+    BEGIN
+        #st_0048: RETURN En AND CalcVoltageV(BoardKind, Raw) < VCalMin;
+END_STRUCTURED_POU
+
+STRUCTURED_POU CalcOverRange (st_0049) KIND FC : BOOL
+    VAR_INPUT
+        En : BOOL;
+        BoardKind : DINT;
+        Raw : DINT;
+    END_VAR
+    VAR CONSTANT
+        VCalMax (st_0050) : LREAL := 3.0;
+    END_VAR
+    BEGIN
+        #st_0051: RETURN En AND CalcVoltageV(BoardKind, Raw) > VCalMax;
+END_STRUCTURED_POU
+
+STRUCTURED_POU CalcVoltageMv (st_0052) KIND FC : DINT
+    VAR_INPUT
+        En : BOOL;
+        BoardKind : DINT;
+        Raw : DINT;
+    END_VAR
+    VAR CONSTANT
+        MvScale (st_0053) : LREAL := 1000.0;
+    END_VAR
+    VAR_TEMP
+        Result (st_0054) : DINT := 0;
+    END_VAR
+    BEGIN
+        #st_0056: IF En THEN
+            #st_0055: Result := LIMIT(0, RoundHalfUp(LREAL_TO_REAL(CalcVoltageV(BoardKind, Raw) * MvScale)), 5000);
+        END_IF;
+        #st_0057: RETURN Result;
+END_STRUCTURED_POU
+
+STRUCTURED_POU CalcDutyOut (st_0058) KIND FC : DINT
+    VAR_INPUT
+        En : BOOL;
+        BoardKind : DINT;
+        Raw : DINT;
+    END_VAR
+    VAR CONSTANT
+        VCalMin (st_0059) : LREAL := 0.5;
+        VCalSpan (st_0060) : LREAL := 2.5;
+        NormLo (st_0061) : REAL := 0.0;
+        NormHi (st_0062) : REAL := 1.0;
+    END_VAR
+    VAR_TEMP
+        NormL (st_0063) : LREAL;
+        Norm (st_0064) : REAL;
+        Result (st_0065) : DINT := 0;
+    END_VAR
+    BEGIN
+        #st_0069: IF En THEN
+            #st_0066: NormL := (CalcVoltageV(BoardKind, Raw) - VCalMin) / VCalSpan;
+            #st_0067: Norm := LIMIT(NormLo, LREAL_TO_REAL(NormL), NormHi);
+            #st_0068: Result := RoundHalfUp(Norm * DINT_TO_REAL(ProfileOutMax(BoardKind)));
+        END_IF;
+        #st_0070: RETURN Result;
+END_STRUCTURED_POU
+
+STRUCTURED_POU CalcRatioNum (st_0071) KIND FC : DINT
+    VAR_INPUT
+        En : BOOL;
+        DutyCount : DINT;
+        MaxOut : DINT;
+    END_VAR
+    VAR_TEMP
+        Result (st_0072) : DINT := 0;
+    END_VAR
+    BEGIN
+        #st_0074: IF En AND DutyCount > 0 THEN
+            #st_0073: Result := DutyCount / GcdDint(DutyCount, MaxOut);
+        END_IF;
+        #st_0075: RETURN Result;
+END_STRUCTURED_POU
+
+STRUCTURED_POU CalcRatioDen (st_0076) KIND FC : DINT
+    VAR_INPUT
+        En : BOOL;
+        DutyCount : DINT;
+        MaxOut : DINT;
+    END_VAR
+    VAR_TEMP
+        Result (st_0077) : DINT := 1;
+    END_VAR
+    BEGIN
+        #st_0079: IF En AND DutyCount > 0 THEN
+            #st_0078: Result := MaxOut / GcdDint(DutyCount, MaxOut);
+        END_IF;
+        #st_0080: RETURN Result;
+END_STRUCTURED_POU
+
+NETWORK OB_MAIN
+    RUNG 1 (scale_core): CALL ProfileOutMax (Profile) => OutMax @(0,0) --
+        CALL CalcDutyOut (Enable, Profile, RawAdc) => DutyOut @(0,1);
+    RUNG 2 (enable_out): | | Enable @(0,0) -- ( ) OutputEnabled @(0,1);
+    RUNG 3 (fault_flags): CALL CalcUnderRange (Enable, Profile, RawAdc) => UnderRange @(0,0) --
+        CALL CalcOverRange (Enable, Profile, RawAdc) => OverRange @(0,1);
+    RUNG 4 (mv_and_ratio): CALL CalcVoltageMv (Enable, Profile, RawAdc) => VoltageMv @(0,0) --
+        CALL CalcRatioNum (Enable, DutyOut, OutMax) => RatioNum @(0,1) --
+        CALL CalcRatioDen (Enable, DutyOut, OutMax) => RatioDen @(0,2);
+END_NETWORK
