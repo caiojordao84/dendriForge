@@ -659,9 +659,62 @@ struct AuditOutcome {
     pou_count: usize,
     comment_count: usize,
     foreign_count: usize,
+    foreign_bytes: usize,
+    source_bytes: usize,
+    contracts_count: usize,
+    native_decls: usize,
     toml_status: &'static str,
     self_rt_status: &'static str,
     cross: CrossStatus,
+}
+
+impl AuditOutcome {
+    const fn classification(&self) -> &'static str {
+        if !matches!(self.status.as_bytes(), b"PASS") {
+            return self.status;
+        }
+        if self.foreign_count == 0 && self.contracts_count == 0 {
+            "PASS_NATIVE"
+        } else if self.foreign_count == 0 {
+            "PASS_CONTRACT"
+        } else {
+            "PASS_WITH_F0"
+        }
+    }
+
+    fn foreign_bytes_pct(&self) -> f64 {
+        if self.source_bytes == 0 || self.foreign_bytes == 0 {
+            0.0
+        } else {
+            (self.foreign_bytes as f64 * 100.0) / (self.source_bytes as f64)
+        }
+    }
+}
+
+fn collect_foreign_stats(program: &BoardProgram) -> (usize, usize) {
+    let sites = collect_foreign_sites(program);
+    let total_bytes: usize = sites.iter().map(|s| s.text.len()).sum();
+    (sites.len(), total_bytes)
+}
+
+fn count_native_decls(program: &BoardProgram) -> usize {
+    let root_types = program
+        .types
+        .iter()
+        .filter(|t| !matches!(t, TypeDecl::Foreign { .. }))
+        .count();
+    let mod_types: usize = program
+        .modules
+        .iter()
+        .map(|m| {
+            m.types
+                .iter()
+                .filter(|t| !matches!(t, TypeDecl::Foreign { .. }))
+                .count()
+        })
+        .sum();
+    let mod_data: usize = program.modules.iter().map(|m| m.data.len()).sum();
+    root_types + mod_types + program.data.len() + mod_data
 }
 
 fn run_single_target(
@@ -684,12 +737,18 @@ fn run_single_target(
                 pou_count: 0,
                 comment_count: 0,
                 foreign_count: 0,
+                foreign_bytes: 0,
+                source_bytes: 0,
+                contracts_count: 0,
+                native_decls: 0,
                 toml_status: "SKIP",
                 self_rt_status: "SKIP",
                 cross: CrossStatus::all("SKIP"),
             };
         }
     };
+
+    let source_bytes = source.len();
 
     let board_id = target.case_id.to_ascii_lowercase().replace('-', "_");
     let ctx = build_context(target.profile_id, &board_id, packs);
@@ -732,6 +791,10 @@ fn run_single_target(
                 pou_count: 0,
                 comment_count: 0,
                 foreign_count: 0,
+                foreign_bytes: 0,
+                source_bytes,
+                contracts_count: 0,
+                native_decls: 0,
                 toml_status: "BLOCKED",
                 self_rt_status: "BLOCKED",
                 cross: CrossStatus::all("BLOCKED"),
@@ -739,9 +802,18 @@ fn run_single_target(
         }
     };
 
-    let pou_count = parsed.value.program.pous.len();
+    let pou_count = parsed.value.program.pous.len()
+        + parsed
+            .value
+            .program
+            .modules
+            .iter()
+            .map(|m| m.pous.len())
+            .sum::<usize>();
     let comment_count = parsed.value.comments.len();
-    let foreign_count = collect_foreign_sites(&parsed.value.program).len();
+    let (foreign_count, foreign_bytes) = collect_foreign_stats(&parsed.value.program);
+    let contracts_count = 0usize;
+    let native_decls = count_native_decls(&parsed.value.program);
 
     // 2. Validate initial ASL project
     let project = wrap_board(
@@ -787,6 +859,10 @@ fn run_single_target(
             pou_count,
             comment_count,
             foreign_count,
+            foreign_bytes,
+            source_bytes,
+            contracts_count,
+            native_decls,
             toml_status: "BLOCKED",
             self_rt_status: "BLOCKED",
             cross: CrossStatus::all("BLOCKED"),
@@ -809,6 +885,10 @@ fn run_single_target(
                 pou_count,
                 comment_count,
                 foreign_count,
+                foreign_bytes,
+                source_bytes,
+                contracts_count,
+                native_decls,
                 toml_status: "FAIL",
                 self_rt_status: "BLOCKED",
                 cross: CrossStatus::all("BLOCKED"),
@@ -835,6 +915,10 @@ fn run_single_target(
                 pou_count,
                 comment_count,
                 foreign_count,
+                foreign_bytes,
+                source_bytes,
+                contracts_count,
+                native_decls,
                 toml_status: "FAIL",
                 self_rt_status: "BLOCKED",
                 cross: CrossStatus::all("BLOCKED"),
@@ -854,6 +938,10 @@ fn run_single_target(
             pou_count,
             comment_count,
             foreign_count,
+            foreign_bytes,
+            source_bytes,
+            contracts_count,
+            native_decls,
             toml_status: "FAIL",
             self_rt_status: "BLOCKED",
             cross: CrossStatus::all("BLOCKED"),
@@ -878,6 +966,10 @@ fn run_single_target(
             pou_count,
             comment_count,
             foreign_count,
+            foreign_bytes,
+            source_bytes,
+            contracts_count,
+            native_decls,
             toml_status: "FAIL",
             self_rt_status: "BLOCKED",
             cross: CrossStatus::all("BLOCKED"),
@@ -897,6 +989,10 @@ fn run_single_target(
             pou_count,
             comment_count,
             foreign_count,
+            foreign_bytes,
+            source_bytes,
+            contracts_count,
+            native_decls,
             toml_status: "FAIL",
             self_rt_status: "BLOCKED",
             cross: CrossStatus::all("BLOCKED"),
@@ -1019,6 +1115,10 @@ fn run_single_target(
             pou_count,
             comment_count,
             foreign_count,
+            foreign_bytes,
+            source_bytes,
+            contracts_count,
+            native_decls,
             toml_status: "PASS",
             self_rt_status,
             cross: CrossStatus {
@@ -1042,6 +1142,10 @@ fn run_single_target(
         pou_count,
         comment_count,
         foreign_count,
+        foreign_bytes,
+        source_bytes,
+        contracts_count,
+        native_decls,
         toml_status: "PASS",
         self_rt_status: "PASS",
         cross: CrossStatus {
@@ -1144,7 +1248,7 @@ fn main() -> ExitCode {
     if only_rel.is_none() && !append {
         let _ = writeln!(
             writer,
-            "bank\tkind\tcase_id\tvariant\trel_path\tlang\tprofile\tstage\tstatus\tdiag_code\tline\tcol\tbyte_span\tmessage\tsnippet\tpous\tcomments\tforeigns\ttoml\tself_rt\tto_cpp\tto_mpy\tto_st\tto_rust"
+            "bank\tkind\tcase_id\tvariant\trel_path\tlang\tprofile\tstage\tstatus\tdiag_code\tline\tcol\tbyte_span\tmessage\tsnippet\tpous\tcomments\tforeigns\ttoml\tself_rt\tto_cpp\tto_mpy\tto_st\tto_rust\tclassification\tforeign_bytes_pct\tcontracts_count\tnative_decls"
         );
         let _ = writer.flush();
     }
@@ -1178,6 +1282,10 @@ fn main() -> ExitCode {
                 pou_count: 0,
                 comment_count: 0,
                 foreign_count: 0,
+                foreign_bytes: 0,
+                source_bytes: 0,
+                contracts_count: 0,
+                native_decls: 0,
                 toml_status: "PANIC",
                 self_rt_status: "PANIC",
                 cross: CrossStatus::all("PANIC"),
@@ -1186,7 +1294,7 @@ fn main() -> ExitCode {
 
         let _ = writeln!(
             writer,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.1}\t{}\t{}",
             target.bank,
             target.kind,
             target.case_id,
@@ -1211,6 +1319,10 @@ fn main() -> ExitCode {
             outcome.cross.to_mpy,
             outcome.cross.to_st,
             outcome.cross.to_rust,
+            outcome.classification(),
+            outcome.foreign_bytes_pct(),
+            outcome.contracts_count,
+            outcome.native_decls,
         );
         let _ = writer.flush();
     }

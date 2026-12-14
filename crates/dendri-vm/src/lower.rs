@@ -6,11 +6,12 @@
 //! load-time representation.
 
 use crate::RuntimeError;
+use crate::value::Value;
 use dendri_ast::{
     ActionQualifier, Board, CallArg, CasePattern, DataDecl, Expr, FbKind, ForeignFidelity,
     HardwareBinding, LValue, LadderBoxKind, LadderCell, LadderCellKind, LadderCoilKind,
     LadderCompareOp, LadderContactKind, LadderNetwork, NodeId, ObKind, ParamDecl, Pou, PouBody,
-    PouKind, SfcChart, Stmt, StmtKind, TypeDecl, TypeRef,
+    PouKind, ScalarType, SfcChart, Stmt, StmtKind, TypeDecl, TypeRef,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -186,6 +187,8 @@ pub(crate) struct CompiledBoard {
     pub profile: String,
     pub hardware: BTreeMap<String, HardwareBinding>,
     pub struct_defs: BTreeMap<String, BTreeMap<String, TypeRef>>,
+    pub enum_backings: BTreeMap<String, ScalarType>,
+    pub enum_consts: BTreeMap<String, Value>,
     pub user_fb_fields: BTreeMap<String, BTreeMap<String, TypeRef>>,
     /// Global data declarations ordered in module topological initialization order (`01` §6.1).
     pub ordered_data: Vec<DataDecl>,
@@ -215,6 +218,8 @@ pub(crate) fn compile_board(board: &Board) -> Result<CompiledBoard, RuntimeError
     }
 
     let mut struct_defs = BTreeMap::new();
+    let mut enum_backings = BTreeMap::new();
+    let mut enum_consts = BTreeMap::new();
     let mut fb_extends = BTreeMap::new();
     for td in board
         .program
@@ -228,6 +233,17 @@ pub(crate) fn compile_board(board: &Board) -> Result<CompiledBoard, RuntimeError
                 map.insert(f.name.clone(), f.ty.clone());
             }
             struct_defs.insert(name.clone(), map);
+        } else if let TypeDecl::Enum {
+            name,
+            backing,
+            variants,
+            ..
+        } = td
+        {
+            enum_backings.insert(name.clone(), backing.clone());
+            for v in variants {
+                enum_consts.insert(v.name.clone(), enum_variant_value(backing, v.value));
+            }
         } else if let TypeDecl::Extends {
             fb_name, base_fb, ..
         } = td
@@ -394,6 +410,8 @@ pub(crate) fn compile_board(board: &Board) -> Result<CompiledBoard, RuntimeError
         profile: board.profile.clone(),
         hardware,
         struct_defs,
+        enum_backings,
+        enum_consts,
         user_fb_fields,
         ordered_data,
         pous: compiled_pous,
@@ -410,6 +428,32 @@ pub(crate) fn compile_board(board: &Board) -> Result<CompiledBoard, RuntimeError
         sfc_chart_by_name,
         edge_slot_count: edge_alloc,
     })
+}
+
+fn enum_variant_value(backing: &ScalarType, v: i64) -> Value {
+    match backing {
+        ScalarType::Bool => Value::Bool(v != 0),
+        ScalarType::Sint => Value::Sint(v as i8),
+        ScalarType::Int => Value::Int(v as i16),
+        ScalarType::Dint => Value::Dint(v as i32),
+        ScalarType::Lint => Value::Lint(v),
+        ScalarType::Usint => Value::Usint(v as u8),
+        ScalarType::Uint => Value::Uint(v as u16),
+        ScalarType::Udint => Value::Udint(v as u32),
+        ScalarType::Ulint => Value::Ulint(v as u64),
+        ScalarType::Byte => Value::Byte(v as u8),
+        ScalarType::Word => Value::Word(v as u16),
+        ScalarType::Dword => Value::Dword(v as u32),
+        ScalarType::Lword => Value::Lword(v as u64),
+        ScalarType::Real => Value::Real(v as f32),
+        ScalarType::Lreal => Value::Lreal(v as f64),
+        ScalarType::Time
+        | ScalarType::String { .. }
+        | ScalarType::Template
+        | ScalarType::Analog
+        | ScalarType::Duty
+        | ScalarType::Code { .. } => Value::Dint(v as i32),
+    }
 }
 
 fn topo_sort_modules(board: &Board) -> Result<Vec<usize>, RuntimeError> {

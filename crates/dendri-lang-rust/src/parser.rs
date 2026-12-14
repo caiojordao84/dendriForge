@@ -360,6 +360,9 @@ struct RustParser<'a> {
     in_fb_owner: Option<String>,
     in_loop_depth: usize,
     local_var_types: BTreeMap<String, TypeRef>,
+    /// Pre-scanned return types for top-level functions and FB methods (Pass 1).
+    predeclared_fn_returns: BTreeMap<String, TypeRef>,
+    predeclared_method_returns: BTreeMap<(String, String), TypeRef>,
 }
 
 impl<'a> RustParser<'a> {
@@ -408,6 +411,8 @@ impl<'a> RustParser<'a> {
             in_fb_owner: None,
             in_loop_depth: 0,
             local_var_types: BTreeMap::new(),
+            predeclared_fn_returns: BTreeMap::new(),
+            predeclared_method_returns: BTreeMap::new(),
         }
     }
 
@@ -566,6 +571,7 @@ impl<'a> RustParser<'a> {
 
     fn parse_program(&mut self) -> BoardProgramBundle {
         self.prescan_types();
+        self.prescan_signatures();
 
         // Attach header comments appearing before `use dendri_hal::...`
         let board_anchor = CommentAnchor::Board {
@@ -704,6 +710,128 @@ impl<'a> RustParser<'a> {
             } else {
                 self.struct_names.insert(s);
             }
+        }
+    }
+
+    fn prescan_signatures(&mut self) {
+        let len = self.tokens.len();
+        let mut idx = 0usize;
+        let mut brace_depth = 0usize;
+        let mut cur_impl_target: Option<String> = None;
+        let mut impl_brace_depth: Option<usize> = None;
+
+        while idx < len {
+            let Some(tok) = self.tokens.get(idx).cloned() else {
+                break;
+            };
+            if matches!(tok.kind, TokenKind::Eof) {
+                break;
+            }
+            if matches!(tok.kind, TokenKind::LBrace) {
+                brace_depth = brace_depth.saturating_add(1);
+                idx = idx.saturating_add(1);
+                continue;
+            }
+            if matches!(tok.kind, TokenKind::RBrace) {
+                brace_depth = brace_depth.saturating_sub(1);
+                if impl_brace_depth.is_some_and(|d| brace_depth < d) {
+                    cur_impl_target = None;
+                    impl_brace_depth = None;
+                }
+                idx = idx.saturating_add(1);
+                continue;
+            }
+            if brace_depth == 0 && matches!(tok.kind, TokenKind::KwImpl) {
+                let mut scan = idx.saturating_add(1);
+                let mut first = None;
+                while let Some(Token {
+                    kind: TokenKind::Ident(seg),
+                    ..
+                }) = self.tokens.get(scan)
+                {
+                    first = Some(seg.clone());
+                    scan = scan.saturating_add(1);
+                    if matches!(
+                        self.tokens.get(scan).map(|t| &t.kind),
+                        Some(TokenKind::ColonColon)
+                    ) {
+                        scan = scan.saturating_add(1);
+                    } else {
+                        break;
+                    }
+                }
+                let target = if matches!(
+                    self.tokens.get(scan).map(|t| &t.kind),
+                    Some(TokenKind::KwFor)
+                ) && let Some(Token {
+                    kind: TokenKind::Ident(t),
+                    ..
+                }) = self.tokens.get(scan.saturating_add(1))
+                {
+                    scan = scan.saturating_add(2);
+                    Some(t.clone())
+                } else {
+                    first
+                };
+                while let Some(t) = self.tokens.get(scan) {
+                    if matches!(t.kind, TokenKind::LBrace) {
+                        cur_impl_target = target.filter(|t| t != "Program");
+                        impl_brace_depth = Some(1);
+                        break;
+                    }
+                    if matches!(t.kind, TokenKind::Semi | TokenKind::Eof) {
+                        break;
+                    }
+                    scan = scan.saturating_add(1);
+                }
+            } else if (brace_depth == 0 || (brace_depth == 1 && cur_impl_target.is_some()))
+                && matches!(tok.kind, TokenKind::KwFn)
+                && let Some(Token {
+                    kind: TokenKind::Ident(fn_name),
+                    ..
+                }) = self.tokens.get(idx.saturating_add(1)).cloned()
+            {
+                let mut scan = idx.saturating_add(2);
+                let mut pdepth = 0usize;
+                while let Some(ptok) = self.tokens.get(scan) {
+                    if matches!(ptok.kind, TokenKind::LParen) {
+                        pdepth = pdepth.saturating_add(1);
+                    } else if matches!(ptok.kind, TokenKind::RParen) {
+                        pdepth = pdepth.saturating_sub(1);
+                        if pdepth == 0 {
+                            scan = scan.saturating_add(1);
+                            break;
+                        }
+                    } else if matches!(ptok.kind, TokenKind::Eof) {
+                        break;
+                    }
+                    scan = scan.saturating_add(1);
+                }
+                if matches!(
+                    self.tokens.get(scan).map(|t| &t.kind),
+                    Some(TokenKind::Arrow)
+                ) {
+                    let saved = self.pos;
+                    let saved_diag = self.diagnostics.len();
+                    self.pos = scan.saturating_add(1);
+                    let ret_ty = if self.eat(&TokenKind::Bang) {
+                        TypeRef::Void
+                    } else {
+                        self.parse_type()
+                    };
+                    if self.diagnostics.len() == saved_diag {
+                        if let Some(ref owner) = cur_impl_target {
+                            self.predeclared_method_returns
+                                .insert((owner.clone(), fn_name), ret_ty);
+                        } else {
+                            self.predeclared_fn_returns.insert(fn_name, ret_ty);
+                        }
+                    }
+                    self.diagnostics.truncate(saved_diag);
+                    self.pos = saved;
+                }
+            }
+            idx = idx.saturating_add(1);
         }
     }
 
@@ -924,7 +1052,10 @@ impl<'a> RustParser<'a> {
         let _ = self.expect(&TokenKind::Colon, "`:`");
         let ty = self.parse_type();
         let _ = self.expect(&TokenKind::Eq, "`=`");
-        let init = self.parse_expr();
+        let mut init = self.parse_expr();
+        if ty == TypeRef::scalar(ScalarType::Time) {
+            init = coerce_expr_to_time(init);
+        }
         let end = self.expect(&TokenKind::Semi, "`;`");
         let id = self.fresh_id();
         self.attach_leading_comments(start_span.start, CommentAnchor::Node { id: id.clone() });
@@ -1431,6 +1562,13 @@ impl<'a> RustParser<'a> {
         for (id, name, ty, span) in data_fields {
             let init = field_inits
                 .remove(&name)
+                .map(|e| {
+                    if ty == TypeRef::scalar(ScalarType::Time) {
+                        coerce_expr_to_time(e)
+                    } else {
+                        e
+                    }
+                })
                 .filter(|e| !is_default_or_repeat_array_init(e, &ty));
             self.data.push(DataDecl {
                 id,
@@ -1756,6 +1894,13 @@ impl<'a> RustParser<'a> {
                     }
                     let initial = inits
                         .remove(&f.name)
+                        .map(|e| {
+                            if f.ty == TypeRef::scalar(ScalarType::Time) {
+                                coerce_expr_to_time(e)
+                            } else {
+                                e
+                            }
+                        })
                         .filter(|e| !is_default_or_repeat_array_init(e, &f.ty));
                     locals.push(DataDecl {
                         id: f.id,
@@ -2162,7 +2307,14 @@ impl<'a> RustParser<'a> {
                 |e| self.infer_expr_type(e),
             )
         });
-        let initial = init_expr.filter(|e| !is_default_or_repeat_array_init(e, &ty));
+        let coerced_init = init_expr.map(|e| {
+            if ty == TypeRef::scalar(ScalarType::Time) {
+                coerce_expr_to_time(e)
+            } else {
+                e
+            }
+        });
+        let initial = coerced_init.filter(|e| !is_default_or_repeat_array_init(e, &ty));
         if let Some(runtime_expr) = initial.as_ref()
             && (has_prior_stmts || !is_pure_const_literal(runtime_expr))
         {
@@ -2480,7 +2632,15 @@ impl<'a> RustParser<'a> {
 
         // Direct assignment `lhs = rhs;`
         if self.eat(&TokenKind::Eq) {
-            let rhs = self.parse_expr();
+            let mut rhs = self.parse_expr();
+            if matches!(
+                self.try_infer_expr_type(&lhs),
+                Some(TypeRef::Scalar {
+                    ty: ScalarType::Time
+                })
+            ) {
+                rhs = coerce_expr_to_time(rhs);
+            }
             let end = self.expect(&TokenKind::Semi, "`;`");
             let sp = lhs.span.merge(end);
             let id = self.fresh_id();
@@ -2848,17 +3008,29 @@ impl<'a> RustParser<'a> {
                 lhs = match target_ty {
                     TypeRef::Scalar {
                         ty: ScalarType::Real,
-                    } => Expr::new(
-                        ExprKind::Call {
-                            callee: "DINT_TO_REAL".to_owned(),
-                            args: vec![CallArg {
-                                name: None,
-                                value: lhs,
-                                span: sp,
-                            }],
-                        },
-                        sp,
-                    ),
+                    } => {
+                        let callee = if matches!(
+                            self.try_infer_expr_type(&lhs),
+                            Some(TypeRef::Scalar {
+                                ty: ScalarType::Dint
+                            })
+                        ) {
+                            "DINT_TO_REAL"
+                        } else {
+                            "TO_REAL"
+                        };
+                        Expr::new(
+                            ExprKind::Call {
+                                callee: callee.to_owned(),
+                                args: vec![CallArg {
+                                    name: None,
+                                    value: lhs,
+                                    span: sp,
+                                }],
+                            },
+                            sp,
+                        )
+                    }
                     TypeRef::Scalar {
                         ty: ScalarType::Lreal,
                     } => Expr::new(
@@ -3108,7 +3280,36 @@ impl<'a> RustParser<'a> {
                 );
             }
             let _ = self.bump();
-            let rhs = self.parse_expr_bp(r_bp, depth.saturating_add(1));
+            let mut rhs = self.parse_expr_bp(r_bp, depth.saturating_add(1));
+            if matches!(
+                op,
+                BinaryOp::Add
+                    | BinaryOp::Sub
+                    | BinaryOp::Eq
+                    | BinaryOp::Ne
+                    | BinaryOp::Lt
+                    | BinaryOp::Le
+                    | BinaryOp::Gt
+                    | BinaryOp::Ge
+            ) {
+                let lhs_is_time = matches!(
+                    self.try_infer_expr_type(&lhs),
+                    Some(TypeRef::Scalar {
+                        ty: ScalarType::Time
+                    })
+                );
+                let rhs_is_time = matches!(
+                    self.try_infer_expr_type(&rhs),
+                    Some(TypeRef::Scalar {
+                        ty: ScalarType::Time
+                    })
+                );
+                if lhs_is_time {
+                    rhs = coerce_expr_to_time(rhs);
+                } else if rhs_is_time {
+                    lhs = coerce_expr_to_time(lhs);
+                }
+            }
             let sp = lhs.span.merge(rhs.span);
             let final_op = if op == BinaryOp::BitXor
                 && matches!(
@@ -3860,8 +4061,8 @@ impl<'a> RustParser<'a> {
             FbKind::Ctd => Some(&["CD", "LD", "PV"]),
             FbKind::Ctud => Some(&["CU", "CD", "R", "LD", "PV"]),
             FbKind::RTrig | FbKind::FTrig => Some(&["CLK"]),
-            FbKind::Sr => Some(&["SET1", "RESET"]),
-            FbKind::Rs => Some(&["SET", "RESET1"]),
+            FbKind::Sr => Some(&["S1", "R"]),
+            FbKind::Rs => Some(&["S", "R1"]),
             FbKind::UartSend
             | FbKind::UartRecv
             | FbKind::I2cXfer
@@ -3871,6 +4072,7 @@ impl<'a> RustParser<'a> {
             | FbKind::User { .. } => None,
         };
         if let Some(names) = canonical {
+            let is_timer = matches!(fb_kind, FbKind::Ton | FbKind::Tof | FbKind::Tp);
             return args
                 .into_iter()
                 .enumerate()
@@ -3880,32 +4082,45 @@ impl<'a> RustParser<'a> {
                         .copied()
                         .unwrap_or("IN")
                         .to_owned();
-                    (pname, a.value)
+                    let val = if is_timer && pname == "PT" {
+                        coerce_expr_to_time(a.value)
+                    } else {
+                        a.value
+                    };
+                    (pname, val)
                 })
                 .collect();
         }
         if let FbKind::User { fb_name } = fb_kind {
-            let param_names: Vec<String> = if let Some((ps, _)) = self.fb_execute.get(fb_name) {
-                ps.iter().map(|p| p.name.clone()).collect()
+            let param_specs: Vec<ParamDecl> = if let Some((ps, _)) = self.fb_execute.get(fb_name) {
+                ps.clone()
             } else if let Some(pou) = self
                 .pous
                 .iter()
                 .find(|p| p.name == *fb_name && matches!(p.kind, PouKind::Fb))
             {
-                pou.params.iter().map(|p| p.name.clone()).collect()
+                pou.params.clone()
             } else {
                 Vec::new()
             };
-            if !param_names.is_empty() {
+            if !param_specs.is_empty() {
                 return args
                     .into_iter()
                     .enumerate()
                     .map(|(i, a)| {
-                        let pname = param_names
-                            .get(i)
-                            .cloned()
-                            .unwrap_or_else(|| format!("in_{i}"));
-                        (pname, a.value)
+                        let (pname, is_time) = match param_specs.get(i) {
+                            Some(p) => (
+                                p.name.clone(),
+                                p.ty == TypeRef::scalar(ScalarType::Time),
+                            ),
+                            None => (format!("in_{i}"), false),
+                        };
+                        let val = if is_time {
+                            coerce_expr_to_time(a.value)
+                        } else {
+                            a.value
+                        };
+                        (pname, val)
                     })
                     .collect();
             }
@@ -4106,6 +4321,9 @@ impl<'a> RustParser<'a> {
                 {
                     return Some(return_type.clone());
                 }
+                if let Some(ret_ty) = self.predeclared_fn_returns.get(callee) {
+                    return Some(ret_ty.clone());
+                }
                 None
             }
             ExprKind::MethodCall {
@@ -4115,7 +4333,7 @@ impl<'a> RustParser<'a> {
                     fb_kind: FbKind::User { fb_name },
                 }) = self.try_infer_expr_type(receiver)
                 {
-                    let mut cur_fb = Some(fb_name);
+                    let mut cur_fb = Some(fb_name.clone());
                     let mut hops = 0usize;
                     while let Some(owner) = cur_fb
                         && hops < 8
@@ -4132,6 +4350,12 @@ impl<'a> RustParser<'a> {
                         }) && let PouKind::Method { return_type, .. } = &m.kind
                         {
                             return Some(return_type.clone());
+                        }
+                        if let Some(ret_ty) = self
+                            .predeclared_method_returns
+                            .get(&(owner.clone(), method.clone()))
+                        {
+                            return Some(ret_ty.clone());
                         }
                         cur_fb = self
                             .raw_structs
@@ -4260,6 +4484,7 @@ fn parse_scalar_type_name(name: &str) -> Option<ScalarType> {
         "i16" => Some(ScalarType::Int),
         "i32" => Some(ScalarType::Dint),
         "i64" => Some(ScalarType::Lint),
+        "TimeUs" | "Duration" | "Time" => Some(ScalarType::Time),
         "u8" => Some(ScalarType::Usint),
         "u16" => Some(ScalarType::Uint),
         "u32" => Some(ScalarType::Udint),
@@ -4267,6 +4492,68 @@ fn parse_scalar_type_name(name: &str) -> Option<ScalarType> {
         "f32" => Some(ScalarType::Real),
         "f64" => Some(ScalarType::Lreal),
         _ => None,
+    }
+}
+
+fn coerce_expr_to_time(expr: Expr) -> Expr {
+    let sp = expr.span;
+    match expr.kind {
+        ExprKind::Literal(Literal::Int(n)) => {
+            Expr::new(ExprKind::Literal(Literal::TimeUs(i64::try_from(n).unwrap_or(0))), sp)
+        }
+        ExprKind::Unary {
+            op: op @ (UnaryOp::Pos | UnaryOp::Neg),
+            operand,
+        } => {
+            let coerced = coerce_expr_to_time(*operand);
+            if op == UnaryOp::Neg
+                && let ExprKind::Literal(Literal::TimeUs(us)) = coerced.kind
+            {
+                return Expr::new(
+                    ExprKind::Literal(Literal::TimeUs(us.saturating_neg())),
+                    sp,
+                );
+            }
+            Expr::new(
+                ExprKind::Unary {
+                    op,
+                    operand: Box::new(coerced),
+                },
+                sp,
+            )
+        }
+        ExprKind::Binary {
+            op: op @ (BinaryOp::Add | BinaryOp::Sub),
+            left,
+            right,
+        } => Expr::new(
+            ExprKind::Binary {
+                op,
+                left: Box::new(coerce_expr_to_time(*left)),
+                right: Box::new(coerce_expr_to_time(*right)),
+            },
+            sp,
+        ),
+        ExprKind::Literal(lit) => Expr::new(ExprKind::Literal(lit), sp),
+        ExprKind::Ident(s) => Expr::new(ExprKind::Ident(s), sp),
+        ExprKind::Index { base, index } => Expr::new(ExprKind::Index { base, index }, sp),
+        ExprKind::Field { base, field } => Expr::new(ExprKind::Field { base, field }, sp),
+        ExprKind::Call { callee, args } => Expr::new(ExprKind::Call { callee, args }, sp),
+        ExprKind::MethodCall {
+            receiver,
+            method,
+            args,
+        } => Expr::new(
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+            },
+            sp,
+        ),
+        ExprKind::Unary { op, operand } => Expr::new(ExprKind::Unary { op, operand }, sp),
+        ExprKind::Binary { op, left, right } => Expr::new(ExprKind::Binary { op, left, right }, sp),
+        ExprKind::Foreign { language, text } => Expr::new(ExprKind::Foreign { language, text }, sp),
     }
 }
 

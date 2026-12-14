@@ -22,8 +22,8 @@ use crate::validate_types::{
 use dendri_ast::{
     AccessModifier, AuthoringLanguage, Board, CodecError, CommentEncoding, Endpoint, ExecutionKind,
     Expr, ExprKind, HardwareKind, LadderBoxKind, LadderCell, LadderCellKind, NodeId, ObKind, Pou,
-    PouBody, PouKind, Project, SourceProgram, Stmt, StmtKind, TypeDecl, is_valid_instance_id,
-    is_valid_profile_id,
+    PouBody, PouKind, Project, SourceProgram, Stmt, StmtKind, StorageScope, TypeDecl, TypeRef,
+    is_valid_instance_id, is_valid_profile_id,
 };
 use dendri_span::{Diagnostic, DiagnosticBag, ErrorCode, FileId, Span};
 use dendri_stdlib::StdCatalog;
@@ -777,6 +777,7 @@ fn validate_board(
             TypeDecl::Enum {
                 name,
                 backing,
+                variants,
                 span,
                 ..
             } => {
@@ -789,6 +790,34 @@ fn validate_board(
                     );
                 }
                 env.enums.insert(name.clone(), backing.clone());
+                for variant in variants {
+                    if hw_labels.contains(&variant.name) {
+                        push(
+                            bag,
+                            ErrorCode::ErrNameCollision,
+                            *span,
+                            format!(
+                                "enum variant `{}` collides with hardware label `{}`",
+                                variant.name, variant.name
+                            ),
+                        );
+                    } else if env.globals.contains_key(&variant.name) {
+                        push(
+                            bag,
+                            ErrorCode::ErrDuplicateDecl,
+                            *span,
+                            format!("duplicate enum variant `{}`", variant.name),
+                        );
+                    } else {
+                        env.globals.insert(
+                            variant.name.clone(),
+                            SymbolEntry::Data {
+                                ty: TypeRef::Named { name: name.clone() },
+                                scope: StorageScope::Const,
+                            },
+                        );
+                    }
+                }
             }
             TypeDecl::Interface {
                 name,
@@ -905,7 +934,7 @@ fn validate_board(
                     d.name, d.name
                 ),
             );
-        } else if !seen_data.insert(d.name.clone()) {
+        } else if !seen_data.insert(d.name.clone()) || env.globals.contains_key(&d.name) {
             push(
                 bag,
                 ErrorCode::ErrDuplicateDecl,

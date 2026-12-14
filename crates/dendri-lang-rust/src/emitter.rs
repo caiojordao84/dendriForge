@@ -1152,8 +1152,26 @@ impl<'a> RustEmitter<'a> {
                         } else {
                             inputs.as_slice()
                         };
-                        for (_, v) in trimmed {
-                            vals.push(self.format_expr(v)?);
+                        let has_en_param = param_names.iter().any(|p| p.eq_ignore_ascii_case("EN"));
+                        let has_en_input = trimmed.iter().any(|(k, _)| k.eq_ignore_ascii_case("EN"));
+                        let mut matched = Vec::with_capacity(trimmed.len());
+                        for pname in &param_names {
+                            if let Some((_, v)) = trimmed.iter().find(|(k, _)| {
+                                k.eq_ignore_ascii_case(pname)
+                                    || (has_en_param
+                                        && !has_en_input
+                                        && pname.eq_ignore_ascii_case("EN")
+                                        && k.eq_ignore_ascii_case("IN"))
+                            }) {
+                                matched.push(self.format_expr(v)?);
+                            }
+                        }
+                        if matched.len() == trimmed.len() {
+                            vals = matched;
+                        } else {
+                            for (_, v) in trimmed {
+                                vals.push(self.format_expr(v)?);
+                            }
                         }
                         emitted = true;
                     }
@@ -2342,8 +2360,8 @@ fn standard_fb_param_order(fb_kind: &FbKind) -> Option<&'static [&'static str]> 
         FbKind::Ctd => Some(&["CD", "LD", "PV"]),
         FbKind::Ctud => Some(&["CU", "CD", "R", "LD", "PV"]),
         FbKind::RTrig | FbKind::FTrig => Some(&["CLK"]),
-        FbKind::Sr => Some(&["SET1", "RESET"]),
-        FbKind::Rs => Some(&["SET", "RESET1"]),
+        FbKind::Sr => Some(&["S1", "R"]),
+        FbKind::Rs => Some(&["S", "R1"]),
         FbKind::UartSend
         | FbKind::UartRecv
         | FbKind::I2cXfer
@@ -2384,7 +2402,8 @@ fn format_scalar_type(s: &ScalarType) -> &'static str {
         ScalarType::Sint => "i8",
         ScalarType::Int => "i16",
         ScalarType::Dint | ScalarType::Analog | ScalarType::Duty | ScalarType::Code { .. } => "i32",
-        ScalarType::Lint | ScalarType::Time => "i64",
+        ScalarType::Lint => "i64",
+        ScalarType::Time => "TimeUs",
         ScalarType::Usint | ScalarType::Byte => "u8",
         ScalarType::Uint | ScalarType::Word => "u16",
         ScalarType::Udint | ScalarType::Dword => "u32",

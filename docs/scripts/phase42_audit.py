@@ -186,6 +186,7 @@ def run_audit_with_hang_recovery(tsv_path: Path, skip_path: Path) -> list[dict[s
                 f"frontend hung (> {HANG_TIMEOUT_SEC:.0f}s) during parse/validate/roundtrip",
                 "", "0", "0", "0", "BLOCKED", "BLOCKED",
                 "BLOCKED", "BLOCKED", "BLOCKED", "BLOCKED",
+                "TIMEOUT", "0.0", "0", "0",
             ]
             with tsv_path.open("a", encoding="utf-8") as fh:
                 fh.write("\t".join(hang_row) + "\n")
@@ -368,25 +369,35 @@ def build_report(
         "Cada linha mede o total de ficheiros que completam com êxito: **Parse** → **Validação ASL** → "
         "**TOML `0.0.1`** (gravação, reabertura, idempotência e revalidação) → **Self Round-trip** → "
         "tradução cruzada com reimportação e revalidação para **C++**, **MicroPython**, **ST** e **Rust HAL**. "
-        "As 4 células com origem escrita à mão em **Rust HAL** ficam reservadas para a etapa `4.1d`."
+        "O termómetro desmascarado distingue `PASS_NATIVE` (`F0 = 0`, sem contratos), `PASS_CONTRACT` (`F0 = 0`, por contrato de utilidade) "
+        "e `PASS_WITH_F0` (execução aprovada à custa de nós `Foreign` F0). As 4 células com origem escrita à mão em **Rust HAL** ficam reservadas para a etapa `4.1d`."
     )
     add("")
-    add("| Recorte | Ficheiros | Parse | Validate | TOML 0.0.1 | Self RT | → C++ | → MPY | → ST | → Rust HAL |")
-    add("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    add("| Recorte | Ficheiros | Parse | Validate | TOML 0.0.1 | Self RT | Nativos (`PASS_NATIVE`) | Contratos (`PASS_CONTRACT`) | Mascarados (`PASS_WITH_F0`) | F0 (% médio bytes) | → C++ | → MPY | → ST | → Rust HAL |")
+    add("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for label, sub in slices:
         n = len(sub)
         n_parse = sum(1 for r in sub if r["stage"] not in ("io", "parse", "hang", "panic"))
         n_val = sum(1 for r in sub if r["stage"] not in ("io", "parse", "validate", "hang", "panic"))
         n_toml = sum(1 for r in sub if r["toml"] == "PASS")
         n_self = sum(1 for r in sub if r["self_rt"] == "PASS")
+        n_native = sum(1 for r in sub if r.get("classification") == "PASS_NATIVE")
+        n_contract = sum(1 for r in sub if r.get("classification") == "PASS_CONTRACT")
+        n_masked = sum(1 for r in sub if r.get("classification") == "PASS_WITH_F0")
+        avg_f0_pct = (
+            sum(float(r.get("foreign_bytes_pct") or 0.0) for r in sub if r["status"] == "PASS") / n_self
+            if n_self
+            else 0.0
+        )
         n_cpp = sum(1 for r in sub if r["to_cpp"] == "PASS")
         n_mpy = sum(1 for r in sub if r["to_mpy"] == "PASS")
         n_st = sum(1 for r in sub if r["to_st"] == "PASS")
         n_rs = sum(1 for r in sub if r["to_rust"] == "PASS")
         add(
             f"| {label} | {n} | {fmt_pct(n_parse, n)} | {fmt_pct(n_val, n)} | "
-            f"{fmt_pct(n_toml, n)} | {fmt_pct(n_self, n)} | {fmt_pct(n_cpp, n)} | "
-            f"{fmt_pct(n_mpy, n)} | {fmt_pct(n_st, n)} | {fmt_pct(n_rs, n)} |"
+            f"{fmt_pct(n_toml, n)} | {fmt_pct(n_self, n)} | {fmt_pct(n_native, n)} | "
+            f"{fmt_pct(n_contract, n)} | {fmt_pct(n_masked, n)} | {avg_f0_pct:.1f}% | "
+            f"{fmt_pct(n_cpp, n)} | {fmt_pct(n_mpy, n)} | {fmt_pct(n_st, n)} | {fmt_pct(n_rs, n)} |"
         )
     add("")
 
@@ -401,8 +412,13 @@ def build_report(
         total_c = len(by_case)
         all_ok = sum(1 for items in by_case.values() if all(i["status"] == "PASS" for i in items))
         any_ok = sum(1 for items in by_case.values() if any(i["status"] == "PASS" for i in items))
+        all_native = sum(1 for items in by_case.values() if all(i.get("classification") == "PASS_NATIVE" for i in items))
+        any_masked = sum(1 for items in by_case.values() if any(i.get("classification") == "PASS_WITH_F0" for i in items))
         any_parse = sum(1 for items in by_case.values() if any(i["stage"] not in ("io", "parse", "hang", "panic") for i in items))
-        add(f"- **{label}:** parse em {any_parse}/{total_c} cenários; `Self RT` completo em todos os ficheiros em **{all_ok}/{total_c}** ({any_ok}/{total_c} com pelo menos 1 variante verde).")
+        add(
+            f"- **{label}:** parse em {any_parse}/{total_c} cenários; `Self RT` completo em todos os ficheiros em **{all_ok}/{total_c}** "
+            f"({any_ok}/{total_c} com pelo menos 1 variante verde; **`PASS_NATIVE` integral em {all_native}/{total_c}**, com F0 mascarado em {any_masked}/{total_c})."
+        )
     add("")
 
     # 3. Lexical, negative and boundary probes
@@ -516,8 +532,8 @@ def build_report(
     ):
         add(heading)
         add("")
-        add("| Caso | Variante | Ficheiro | Etapa | Estado | Diagnóstico (`linha:col`) | Foreigns | TOML | Self RT | → C++ | → MPY | → ST | → Rust |")
-        add("|---|---|---|---|---|---|---:|:---:|:---:|:---:|:---:|:---:|:---:|")
+        add("| Caso | Variante | Ficheiro | Etapa | Estado | Class. | Diagnóstico (`linha:col`) | F0 (nós / %) | TOML | Self RT | → C++ | → MPY | → ST | → Rust |")
+        add("|---|---|---|---|---|---|---|---:|:---:|:---:|:---:|:---:|:---:|:---:|")
         for r in [x for x in case_rows if x["bank"] == bank_key]:
             flink = md_link(Path(r["rel_path"]).name, r["rel_path"], r["line"])
             if r["status"] == "PASS":
@@ -526,9 +542,11 @@ def build_report(
                 loc = f"{r['line']}:{r['col']}" if r["line"] != "0" else "-"
                 msg_short = r["message"][:55].replace("|", "\\|")
                 diag = f"`{r['diag_code']}` ({loc}): {msg_short}"
+            cls = r.get("classification") or r["status"]
+            f0_cell = f"{r['foreigns']} ({r.get('foreign_bytes_pct', '0.0')}%)"
             add(
-                f"| {r['case_id']} | {r['variant']} | {flink} | `{r['stage']}` | **{r['status']}** | "
-                f"{diag} | {r['foreigns']} | {r['toml']} | {r['self_rt']} | "
+                f"| {r['case_id']} | {r['variant']} | {flink} | `{r['stage']}` | **{r['status']}** | `{cls}` | "
+                f"{diag} | {f0_cell} | {r['toml']} | {r['self_rt']} | "
                 f"{short_cell(r['to_cpp'])} | {short_cell(r['to_mpy'])} | {short_cell(r['to_st'])} | {short_cell(r['to_rust'])} |"
             )
         add("")

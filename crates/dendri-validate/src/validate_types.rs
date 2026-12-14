@@ -536,7 +536,6 @@ impl<'a> BoardTypeEnv<'a> {
                     callee,
                     args,
                     stmt.span,
-                    true,
                     locals,
                     ctx.current_fb_owner,
                     bag,
@@ -955,7 +954,6 @@ impl<'a> BoardTypeEnv<'a> {
                         callee,
                         &call_args,
                         Span::default(),
-                        false,
                         locals,
                         None,
                         bag,
@@ -1232,7 +1230,8 @@ impl<'a> BoardTypeEnv<'a> {
                 Literal::Bool(_) => Some(TypeRef::scalar(ScalarType::Bool)),
                 Literal::Int(_) => {
                     if let Some(exp) = expected
-                        && is_int_like_target(exp)
+                        && (is_int_like_target(exp)
+                            || matches!(exp, TypeRef::Named { name } if self.enums.contains_key(name)))
                     {
                         return Some(exp.clone());
                     }
@@ -1262,7 +1261,7 @@ impl<'a> BoardTypeEnv<'a> {
                 self.check_field_access(&base_ty, field, expr.span, owner, bag)
             }
             ExprKind::Call { callee, args } => {
-                self.check_call(callee, args, expr.span, false, locals, owner, bag)
+                self.check_call(callee, args, expr.span, locals, owner, bag)
             }
             ExprKind::MethodCall {
                 receiver,
@@ -1814,7 +1813,6 @@ impl<'a> BoardTypeEnv<'a> {
         callee: &str,
         args: &[CallArg],
         span: Span,
-        _is_stmt: bool,
         locals: &BTreeMap<String, SymbolEntry>,
         owner: Option<&str>,
         bag: &mut DiagnosticBag,

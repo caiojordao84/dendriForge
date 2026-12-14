@@ -163,11 +163,28 @@ impl BoardVm {
             dynamic_method_irqs: Vec::new(),
         };
 
+        // Pre-populate immutable enum variant constants before global initializers
+        for (name, val) in vm.compiled.enum_consts.clone() {
+            vm.globals.insert(name, val);
+        }
+
         // Pre-populate zero/default values for all globals in topological order
         let data_list = vm.compiled.ordered_data.clone();
         for d in &data_list {
+            let effective_ty = match &d.ty {
+                TypeRef::Named { name } => vm
+                    .compiled
+                    .enum_backings
+                    .get(name)
+                    .map(|b| TypeRef::scalar(b.clone()))
+                    .unwrap_or_else(|| d.ty.clone()),
+                TypeRef::Void
+                | TypeRef::Scalar { .. }
+                | TypeRef::Array { .. }
+                | TypeRef::Fb { .. } => d.ty.clone(),
+            };
             let def = Value::default_for_type(
-                &d.ty,
+                &effective_ty,
                 &vm.compiled.struct_defs,
                 &vm.compiled.user_fb_fields,
             );
@@ -793,8 +810,20 @@ impl BoardVm {
         let rail_len = usize::try_from(pou.rail_count).unwrap_or(0);
         for local in &locals_meta {
             initial_locals.entry(local.name.clone()).or_insert_with(|| {
+                let effective_ty = match &local.ty {
+                    TypeRef::Named { name } => self
+                        .compiled
+                        .enum_backings
+                        .get(name)
+                        .map(|b| TypeRef::scalar(b.clone()))
+                        .unwrap_or_else(|| local.ty.clone()),
+                    TypeRef::Void
+                    | TypeRef::Scalar { .. }
+                    | TypeRef::Array { .. }
+                    | TypeRef::Fb { .. } => local.ty.clone(),
+                };
                 Value::default_for_type(
-                    &local.ty,
+                    &effective_ty,
                     &self.compiled.struct_defs,
                     &self.compiled.user_fb_fields,
                 )

@@ -84,15 +84,13 @@ pub fn lower_charts_for_text_export<'a>(
         );
     }
     let scan_period = ctx.scan_period_us.unwrap_or(DEFAULT_SCAN_DT_US as u64);
-    for pou in projected.program.pous.iter_mut().chain(
-        projected
-            .program
-            .modules
-            .iter_mut()
-            .flat_map(|module| module.pous.iter_mut()),
-    ) {
+    let project_pou = |pou: &mut dendri_ast::Pou,
+                       target_data: &mut Vec<DataDecl>,
+                       visible: &mut BTreeSet<String>,
+                       anchors: &mut BTreeMap<NodeId, NodeId>|
+     -> Result<(), Vec<Diagnostic>> {
         let PouBody::Chart(chart) = &pou.body else {
-            continue;
+            return Ok(());
         };
         let reject = |reason: &str| {
             vec![
@@ -128,11 +126,13 @@ pub fn lower_charts_for_text_export<'a>(
         }
         let mut state = project_chart_state_decls(chart);
         for declaration in &mut state {
-            if visible.contains(&declaration.name.to_ascii_lowercase()) {
+            let key = declaration.name.to_ascii_lowercase();
+            if visible.contains(&key) {
                 return Err(reject(
                     "user declarations conflict with generated scan state",
                 ));
             }
+            visible.insert(key);
             if declaration.name == "sfc_scan_dt" {
                 declaration.initial = Some(time_lit(scan_period));
             }
@@ -146,8 +146,27 @@ pub fn lower_charts_for_text_export<'a>(
         for transition in &chart.transitions {
             anchors.insert(transition.id.clone(), pou.id.clone());
         }
-        pou.locals.extend(state);
+        if matches!(pou.kind, PouKind::Fb) {
+            pou.locals.extend(state);
+        } else {
+            target_data.extend(state);
+        }
         pou.body = PouBody::Statements(project_chart_to_statements(chart));
+        Ok(())
+    };
+
+    for pou in &mut projected.program.pous {
+        project_pou(
+            pou,
+            &mut projected.program.data,
+            &mut visible,
+            &mut anchors,
+        )?;
+    }
+    for module in &mut projected.program.modules {
+        for pou in &mut module.pous {
+            project_pou(pou, &mut module.data, &mut visible, &mut anchors)?;
+        }
     }
     for comment in &mut projected.comments {
         if let CommentAnchor::Node { id } = &mut comment.anchor

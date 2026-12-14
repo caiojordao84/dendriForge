@@ -71,7 +71,7 @@ To prevent every structural failure mode identified in the v1 audit, every v2 cr
 - **Context:** Waiting until Phase 9 to verify generated code against real compilers risks letting emitters drift into uncompilable output before the IDE is even built.
 - **Decision:** Introduce a dedicated **Phase 6b** immediately after Wave 1 frontends (and before IDE Phases 7–8) that compiles and executes emitted C++ (host deterministic Arduino shim via `g++` + nightly `arduino-cli` + `avr-gcc`/`simavr` AVR oracle) and emitted IEC 61131-3 ST using **RuSTy** (`plc` — pure-Rust IEC 61131-3 compiler compiling directly to optimized native machine code via LLVM, eliminating any intermediate C transpilation step and supporting native multi-architecture targets, ratified to close `DEF-003`), comparing traces directly against the ASL VM and exercising the hostile comment corpus (`C3`). Ladder and GRAFCET are verified through their emitted ST. MicroPython and Rust differential gates open with their respective waves.
 
-### Complete ADR Index (ADR-005 through ADR-030)
+### Complete ADR Index (ADR-005 through ADR-031)
 
 | ADR | Decision Summary | Normative Spec |
 |---|---|---|
@@ -101,6 +101,7 @@ To prevent every structural failure mode identified in the v1 audit, every v2 cr
 | **ADR-028** | Modules, domain-split stdlib (`std.iec.*` vs platform modules), versioned capability negotiation (`requires`), hash-locked Packs & 3-level `Foreign` (`Decl`/`Stmt`/`Expr`, `F0`/`F1`/`F2` + explicit `[[boards.assumptions]]`, replacing `VendorExtension`) | [`01-asl-ir-and-project-schema.md`](./01-asl-ir-and-project-schema.md) |
 | **ADR-029** | Cycle-based virtual clock (`fiber_cycles` + `clock_hz` in 128-bit arithmetic), event-driven + time-varying source transient stepping (`steps_per_period = 200`), round-half-even solver→ASL boundary, `libm` & `clippy::iter_over_hash_type` determinism | [`02-simulation-and-electrical-engine.md`](./02-simulation-and-electrical-engine.md) |
 | **ADR-030** | Original IEC 60617-style symbology with IEC 61082 conventions, source-neutral `[provenance]` (ML-restriction enforcement), canonical SVG sanitization, composite component sub-circuits & Deferral Ledger (`docs/deferrals.toml` + `docs/milestone.toml`) | [`03-asset-and-profile-contract.md`](./03-asset-and-profile-contract.md) |
+| **ADR-031** | Zero silent `Foreign(F0)` masking: utility-based translation to IEC 61131-3/Ed.4/IEC 61131-5 (`asl-utility@1`: `BYTES[N]`/`ByteSlice`, `Option<T>`, 2D arrays + `StructField.default`, `TcpServer`/`TcpClient`, `[[boards.contracts]]`, monomorphized generics, `uasyncio` → `CyclicInt`/SFC, `F2` HAL/register recognizers) + unmasked audit classification (`PASS_NATIVE`/`PASS_CONTRACT`/`PASS_WITH_F0`) | [`06-utility-contracts-and-phase43-plan.md`](./06-utility-contracts-and-phase43-plan.md) |
 
 ---
 
@@ -108,10 +109,11 @@ To prevent every structural failure mode identified in the v1 audit, every v2 cr
 
 | Doc | Topic | Status |
 |---|---|---|
-| [`00-overview-and-adrs.md`](./00-overview-and-adrs.md) | Vision, Principles (P1–P6), Invariants, Core ADRs (ADR-001..ADR-030) | Baseline (Rev 2) |
+| [`00-overview-and-adrs.md`](./00-overview-and-adrs.md) | Vision, Principles (P1–P6), Invariants, Core ADRs (ADR-001..ADR-031) | Baseline (Rev 2) |
 | [`01-asl-ir-and-project-schema.md`](./01-asl-ir-and-project-schema.md) | ASL Type System, Numeric Contract (`M = 10⁹`), OBs/POUs (`Network`/`Chart`), Modules/Packs/`Foreign`, Comments, Pratt Expressions & Error Codes | Baseline (Rev 2) |
 | [`02-simulation-and-electrical-engine.md`](./02-simulation-and-electrical-engine.md) | Cycle-Based Microsecond Kernel, SPICE-Class Event/Transient MNA Solver, Bus Fabric & Multi-Domain Physics | Baseline (Rev 2) |
 | [`03-asset-and-profile-contract.md`](./03-asset-and-profile-contract.md) | 48×48 px Grid, 8 px Semantic `df-pins`, Original IEC 60617-Style Dual-View SVGs, Provenance, Sanitization & Asset Gate | Baseline (Rev 2) |
 | [`04-frontends-visual-and-sync.md`](./04-frontends-visual-and-sync.md) | Pure-Rust Polyglot Frontends, LBC, OBs/POUs, Structural Ladder/GRAFCET, Comments/Foreign Sync & Horizon Appendix | Baseline (Rev 2) |
 | [`05-ide-and-roadmap.md`](./05-ide-and-roadmap.md) | `egui`/`eframe` IDE Architecture, 12-Gate CI Suite, DoD Templates, Deferral Ledger & Phases 0–9 (incl. Phase 6b & Slices 7a–7e) Roadmap | Amended (Phase 7 UI Spec) |
+| [`06-utility-contracts-and-phase43-plan.md`](./06-utility-contracts-and-phase43-plan.md) | **ADR-031**, Unmasked Audit Metrics (`PASS_NATIVE` / `PASS_CONTRACT` / `PASS_WITH_F0`), `asl-utility@1` Utility Contracts & Phase 4.3 Wave 3A–3F Execution Plan | Ratified (Wave 3 Entry) |
 | [`../ui/DESIGN.md`](../ui/DESIGN.md) | Workstation Shell & Apps UI/UX Architecture (`dendri-wm`, Floating/Dwindle, Visual Language, Keymap/A11Y, `Files` `DEF-010`, Slices 7a–7e) | Ratified (Phase 7 Entry) |
