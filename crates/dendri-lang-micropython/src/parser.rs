@@ -64,6 +64,8 @@ pub(crate) struct ExternalMpyTypes {
     pub structs: BTreeSet<String>,
     pub enums: BTreeSet<String>,
     pub globals: BTreeSet<String>,
+    pub scoped_globals: BTreeMap<String, BTreeMap<String, String>>,
+    pub dynamic_exports: BTreeMap<String, BTreeSet<String>>,
     pub funcs: BTreeSet<String>,
     /// Declared (and inherited) field names + types per FB so derived `__init__` never re-declares
     /// an inherited field and can infer untyped parameter types from inherited field assignments.
@@ -83,6 +85,8 @@ pub(crate) struct ExternalMpyTypes {
     pub wiring_factories: BTreeMap<(String, String), BTreeMap<String, WiringEntry>>,
 }
 
+#[path = "dynamic.rs"]
+mod dynamic;
 #[path = "pin_handles.rs"]
 mod pin_handles;
 
@@ -297,6 +301,9 @@ struct MpyParser<'a> {
     pending_irqs: Vec<PendingIrq>,
     in_method_owner: Option<String>,
     in_loop_depth: usize,
+    scoped_globals: &'a BTreeMap<String, BTreeMap<String, String>>,
+    dynamic_exports: &'a BTreeMap<String, BTreeSet<String>>,
+    dynamic_names: BTreeSet<String>,
     arithmetic_helpers: BTreeSet<String>,
 }
 
@@ -307,7 +314,7 @@ impl<'a> MpyParser<'a> {
         raw_comments: Vec<RawComment>,
         ctx: &'a BoardContext,
         local_modules: &'a BTreeMap<String, String>,
-        external_types: &ExternalMpyTypes,
+        external_types: &'a ExternalMpyTypes,
     ) -> Self {
         let mut imports = BTreeSet::new();
         imports.insert("std.iec.*".to_owned());
@@ -355,6 +362,9 @@ impl<'a> MpyParser<'a> {
             pending_irqs: Vec::new(),
             in_method_owner: None,
             in_loop_depth: 0,
+            scoped_globals: &external_types.scoped_globals,
+            dynamic_exports: &external_types.dynamic_exports,
+            dynamic_names: BTreeSet::new(),
             arithmetic_helpers: BTreeSet::new(),
         }
     }
@@ -418,7 +428,7 @@ impl<'a> MpyParser<'a> {
         }
     }
 
-    fn expect(&mut self, expected: &TokenKind, what: &str) -> Span {
+    fn require_token(&mut self, expected: &TokenKind, what: &str) -> Span {
         if &self.peek().kind == expected {
             self.bump().span
         } else {
@@ -428,6 +438,9 @@ impl<'a> MpyParser<'a> {
                 span,
                 format!("expected {what}, found `{:?}`", self.peek().kind),
             );
+            if !self.is_eof() {
+                let _ = self.bump();
+            }
             span
         }
     }
@@ -443,6 +456,9 @@ impl<'a> MpyParser<'a> {
                 tok.span,
                 format!("expected {what} identifier, found `{:?}`", tok.kind),
             );
+            if !self.is_eof() {
+                let _ = self.bump();
+            }
             (String::new(), tok.span)
         }
     }
@@ -557,8 +573,13 @@ impl<'a> MpyParser<'a> {
                 break;
             }
             let start_tok = self.peek().clone();
+            let first_type = self.types.len();
             if matches!(start_tok.kind, TokenKind::KwFrom | TokenKind::KwImport) {
                 self.parse_import();
+            } else if self.take_iec_definition() {
+                continue;
+            } else if self.preserve_dynamic_binding() {
+                // A dynamic binding and its consumers must stay in the same language.
             } else if matches!(start_tok.kind, TokenKind::At) {
                 self.parse_decorated_item();
             } else if matches!(start_tok.kind, TokenKind::KwClass) {
@@ -627,6 +648,14 @@ impl<'a> MpyParser<'a> {
                     pack_hint: None,
                     span,
                 });
+            }
+            for ty in self.types.iter().skip(first_type) {
+                if let TypeDecl::Foreign {
+                    name: Some(name), ..
+                } = ty
+                {
+                    self.dynamic_names.insert(name.clone());
+                }
             }
         }
 
@@ -876,8 +905,8 @@ impl<'a> MpyParser<'a> {
     fn parse_top_level_main_loop(&mut self) {
         let while_tok = self.bump(); // `while`
         let _ = self.bump(); // `True` or `1`
-        let _ = self.expect(&TokenKind::Colon, "`:`");
-        let _ = self.expect(&TokenKind::Newline, "newline after `while True:`");
+        let _ = self.require_token(&TokenKind::Colon, "`:`");
+        let _ = self.require_token(&TokenKind::Newline, "newline after `while True:`");
         let id = self.fresh_id();
         self.attach_leading_comments(while_tok.span.start, CommentAnchor::Node { id: id.clone() });
         self.attach_trailing_comment(while_tok.line, CommentAnchor::Node { id: id.clone() });
@@ -1320,9 +1349,10 @@ impl<'a> MpyParser<'a> {
             } else {
                 self.parse_dotted_ident("module")
             };
-            let _ = self.expect(&TokenKind::KwImport, "`import`");
+            let _ = self.require_token(&TokenKind::KwImport, "`import`");
             let has_parens = self.eat(&TokenKind::LParen);
             let mut imported_aliases: Vec<(String, String)> = Vec::new();
+            let mut bindings = BTreeSet::new();
             if self.eat(&TokenKind::Star) {
                 last_span = self
                     .tokens
@@ -1339,8 +1369,11 @@ impl<'a> MpyParser<'a> {
                         let (alias, alias_sp) = self.expect_ident("alias");
                         last_span = alias_sp;
                         if !alias.is_empty() && !sym.is_empty() {
+                            bindings.insert(alias.clone());
                             imported_aliases.push((alias, sym));
                         }
+                    } else {
+                        bindings.insert(sym);
                     }
                     if !self.eat(&TokenKind::Comma) {
                         break;
@@ -1348,7 +1381,7 @@ impl<'a> MpyParser<'a> {
                 }
             }
             if has_parens {
-                last_span = self.expect(&TokenKind::RParen, "`)`");
+                last_span = self.require_token(&TokenKind::RParen, "`)`");
             }
             let _ = self.eat(&TokenKind::Newline);
             let span = start_tok.span.merge(last_span);
@@ -1405,10 +1438,32 @@ impl<'a> MpyParser<'a> {
                 .cloned()
             {
                 self.imports.insert(format!("project.{resolved_mod}"));
-                for (alias, sym) in imported_aliases {
-                    self.symbol_aliases.insert(alias, sym);
+                let aliases: BTreeMap<_, _> = imported_aliases.into_iter().collect();
+                for binding in bindings {
+                    let sym = aliases.get(&binding).unwrap_or(&binding);
+                    if self
+                        .dynamic_exports
+                        .get(&resolved_mod)
+                        .is_some_and(|names| names.contains(sym))
+                    {
+                        self.dynamic_names.insert(binding.clone());
+                    }
+                    let resolved = self
+                        .scoped_globals
+                        .get(&resolved_mod)
+                        .and_then(|names| names.get(sym))
+                        .unwrap_or(sym);
+                    if resolved != &binding {
+                        self.symbol_aliases
+                            .insert(binding.clone(), resolved.clone());
+                    }
                 }
-                return;
+                if aliases.is_empty() || !self.scoped_globals.contains_key(&resolved_mod) {
+                    return;
+                }
+                // A Python consumer can still use the original import aliases in F0 text.
+            } else {
+                self.dynamic_names.extend(bindings);
             }
             let id = self.fresh_id();
             self.attach_leading_comments(
@@ -1466,6 +1521,7 @@ impl<'a> MpyParser<'a> {
                 self.module_aliases.insert(bound_name, resolved_mod);
                 return;
             }
+            self.dynamic_names.insert(bound_name);
             let id = self.fresh_id();
             self.attach_leading_comments(
                 start_tok.span.start,
@@ -1547,11 +1603,11 @@ impl<'a> MpyParser<'a> {
                     break;
                 }
             }
-            let _ = self.expect(&TokenKind::RParen, "`)`");
+            let _ = self.require_token(&TokenKind::RParen, "`)`");
         }
-        let _ = self.expect(&TokenKind::Colon, "`:`");
-        let _ = self.expect(&TokenKind::Newline, "newline after class header");
-        let _ = self.expect(&TokenKind::Indent, "indented class body");
+        let _ = self.require_token(&TokenKind::Colon, "`:`");
+        let _ = self.require_token(&TokenKind::Newline, "newline after class header");
+        let _ = self.require_token(&TokenKind::Indent, "indented class body");
 
         let is_protocol = bases.iter().any(|b| b == "Protocol");
         let is_enum = bases.iter().any(|b| b == "IntEnum" || b == "Enum");
@@ -1636,7 +1692,7 @@ impl<'a> MpyParser<'a> {
                     let _ = self.consume_line_as_foreign_text();
                 }
             }
-            let end_span = self.expect(&TokenKind::Dedent, "dedent");
+            let end_span = self.require_token(&TokenKind::Dedent, "dedent");
             for m in &methods {
                 self.method_returns
                     .insert((name.clone(), m.name.clone()), m.return_type.clone());
@@ -1679,7 +1735,7 @@ impl<'a> MpyParser<'a> {
                     value: i64::try_from(val).unwrap_or(0),
                 });
             }
-            let end_span = self.expect(&TokenKind::Dedent, "dedent");
+            let end_span = self.require_token(&TokenKind::Dedent, "dedent");
             self.types.push(TypeDecl::Enum {
                 id,
                 name,
@@ -1697,12 +1753,16 @@ impl<'a> MpyParser<'a> {
                 if matches!(self.peek().kind, TokenKind::Dedent | TokenKind::Eof) {
                     break;
                 }
+                if matches!(self.peek().kind, TokenKind::KwDef) {
+                    let _ = self.skip_block_and_get_end_span();
+                    continue;
+                }
                 if self.eat(&TokenKind::KwPass) {
                     let _ = self.eat(&TokenKind::Newline);
                     continue;
                 }
                 let (fname, _fspan) = self.expect_ident("struct field");
-                let _ = self.expect(&TokenKind::Colon, "`:`");
+                let _ = self.require_token(&TokenKind::Colon, "`:`");
                 let fty = self.parse_type_annotation();
                 if self.eat(&TokenKind::Assign) {
                     let _ = self.parse_expr();
@@ -1713,7 +1773,7 @@ impl<'a> MpyParser<'a> {
                     ty: fty,
                 });
             }
-            let end_span = self.expect(&TokenKind::Dedent, "dedent");
+            let end_span = self.require_token(&TokenKind::Dedent, "dedent");
             self.types.push(TypeDecl::Struct {
                 id,
                 name,
@@ -1840,6 +1900,7 @@ impl<'a> MpyParser<'a> {
                         None,
                         None,
                     );
+                    fb_locals.extend(m.locals);
                     fb_params = m.params;
                     fb_body = m.body;
                 } else {
@@ -1935,7 +1996,7 @@ impl<'a> MpyParser<'a> {
                 let _ = self.consume_line_as_foreign_text();
             }
         }
-        let end_span = self.expect(&TokenKind::Dedent, "dedent");
+        let end_span = self.require_token(&TokenKind::Dedent, "dedent");
         let full_span = start_tok.span.merge(end_span);
 
         if let Some(bfb) = base_fb {
@@ -2063,7 +2124,7 @@ impl<'a> MpyParser<'a> {
         } else {
             TypeRef::Void
         };
-        let _ = self.expect(&TokenKind::Colon, "`:`");
+        let _ = self.require_token(&TokenKind::Colon, "`:`");
         if self.eat(&TokenKind::Ellipsis) || self.eat(&TokenKind::KwPass) {
             let _ = self.eat(&TokenKind::Newline);
         } else {
@@ -2101,9 +2162,9 @@ impl<'a> MpyParser<'a> {
         if self.eat(&TokenKind::Arrow) {
             let _ = self.parse_type_annotation();
         }
-        let _ = self.expect(&TokenKind::Colon, "`:`");
-        let _ = self.expect(&TokenKind::Newline, "newline");
-        let _ = self.expect(&TokenKind::Indent, "indent");
+        let _ = self.require_token(&TokenKind::Colon, "`:`");
+        let _ = self.require_token(&TokenKind::Newline, "newline");
+        let _ = self.require_token(&TokenKind::Indent, "indent");
 
         let mut param_types: BTreeMap<String, TypeRef> = init_params
             .iter()
@@ -2155,7 +2216,7 @@ impl<'a> MpyParser<'a> {
                         break;
                     }
                 }
-                let _ = self.expect(&TokenKind::Assign, "`=`");
+                let _ = self.require_token(&TokenKind::Assign, "`=`");
                 let mut rhs_exprs: Vec<Expr> = Vec::new();
                 while !self.is_eof()
                     && !matches!(self.peek().kind, TokenKind::Newline | TokenKind::Dedent)
@@ -2547,7 +2608,7 @@ impl<'a> MpyParser<'a> {
         }
         self.local_hw_handles.clear();
         self.in_method_owner = prev_owner;
-        let end_span = self.expect(&TokenKind::Dedent, "dedent");
+        let end_span = self.require_token(&TokenKind::Dedent, "dedent");
         if has_params || has_imperative_stmts {
             self.auto_declare_untyped_locals(
                 &init_params,
@@ -2618,8 +2679,8 @@ impl<'a> MpyParser<'a> {
         } else {
             TypeRef::Void
         };
-        let _ = self.expect(&TokenKind::Colon, "`:`");
-        let _ = self.expect(&TokenKind::Newline, "newline");
+        let _ = self.require_token(&TokenKind::Colon, "`:`");
+        let _ = self.require_token(&TokenKind::Newline, "newline");
 
         let id = self.fresh_id();
         self.attach_leading_comments(def_tok.span.start, CommentAnchor::Node { id: id.clone() });
@@ -2676,8 +2737,34 @@ impl<'a> MpyParser<'a> {
         {
             return_type = iret.clone();
         }
-        // 5. Shadow mutated IN parameters cleanly.
-        self.rewrite_mutated_in_params(&params, &mut locals, &mut body);
+        // IEC FB outputs appear as written parameters of the callable instance.
+        if name == "__call__" {
+            // Consume only the trailing output publications emitted for IEC
+            // blocks. Ordinary method field assignments are left untouched.
+            for param in params.iter_mut().rev() {
+                if param.default_value.is_none()
+                    || !matches!(body.last().map(|stmt| &stmt.kind), Some(StmtKind::Assign {
+                        target: LValue::Field { base, field, .. },
+                        value: Expr { kind: ExprKind::Ident(rhs), .. }
+                    }) if matches!(base.as_ref(), LValue::Var { name, .. } if name == "THIS")
+                        && field == &param.name && rhs == field)
+                {
+                    break;
+                }
+                param.direction = ParamDirection::Out;
+                param.default_value = None;
+                body.pop();
+            }
+            let mut written = BTreeSet::new();
+            collect_assigned_var_names(&body, &mut written);
+            for param in &mut params {
+                if param.direction == ParamDirection::In && written.contains(&param.name) {
+                    param.direction = ParamDirection::Out;
+                }
+            }
+        } else {
+            self.rewrite_mutated_in_params(&params, &mut locals, &mut body);
+        }
         // 6. Coerce mixed numeric, BOOL bitwise/shift, and integer condition truthiness.
         let type_env = self.build_pou_type_env(&params, fb_locals, inherited_fields, &locals);
         coerce_mixed_numeric_stmts(&mut body, &type_env, MPY_INT);
@@ -3055,8 +3142,8 @@ impl<'a> MpyParser<'a> {
         } else {
             TypeRef::Void
         };
-        let _ = self.expect(&TokenKind::Colon, "`:`");
-        let _ = self.expect(&TokenKind::Newline, "newline");
+        let _ = self.require_token(&TokenKind::Colon, "`:`");
+        let _ = self.require_token(&TokenKind::Newline, "newline");
 
         let id = self.fresh_id();
         self.attach_leading_comments(def_tok.span.start, CommentAnchor::Node { id: id.clone() });
@@ -3124,7 +3211,7 @@ impl<'a> MpyParser<'a> {
         &mut self,
         skip_self: bool,
     ) -> (Vec<ParamDecl>, BTreeSet<String>) {
-        let _ = self.expect(&TokenKind::LParen, "`(`");
+        let _ = self.require_token(&TokenKind::LParen, "`(`");
         let mut params = Vec::new();
         let mut annotated = BTreeSet::new();
         while !self.is_eof() && !matches!(self.peek().kind, TokenKind::RParen) {
@@ -3138,7 +3225,19 @@ impl<'a> MpyParser<'a> {
             let mut default_value: Option<String> = None;
             if self.eat(&TokenKind::Assign) {
                 let def_expr = self.parse_expr();
-                if let Some(lit) = extract_const_default_literal(&def_expr) {
+                let default = if let ExprKind::Ident(name) = &def_expr.kind {
+                    self.data
+                        .iter()
+                        .find(|d| {
+                            d.name == *name
+                                && (d.scope == StorageScope::Const || is_all_caps_const_name(name))
+                        })
+                        .and_then(|d| d.initial.as_ref())
+                        .and_then(extract_const_default_literal)
+                } else {
+                    extract_const_default_literal(&def_expr)
+                };
+                if let Some(lit) = default {
                     if !annotated.contains(&pname) {
                         ty = type_from_literal(&lit, MPY_INT);
                         annotated.insert(pname.clone());
@@ -3169,7 +3268,7 @@ impl<'a> MpyParser<'a> {
                 break;
             }
         }
-        let _ = self.expect(&TokenKind::RParen, "`)`");
+        let _ = self.require_token(&TokenKind::RParen, "`)`");
         (params, annotated)
     }
 
@@ -3688,7 +3787,7 @@ impl<'a> MpyParser<'a> {
             let _ = self.bump(); // pin ident
             let _ = self.bump(); // `.`
             let _ = self.bump(); // `irq`
-            let _ = self.expect(&TokenKind::LParen, "`(`");
+            let _ = self.require_token(&TokenKind::LParen, "`(`");
             let mut edge = InterruptEdge::Rising;
             let mut handler = String::new();
             while !self.is_eof() && !matches!(self.peek().kind, TokenKind::RParen) {
@@ -3727,7 +3826,7 @@ impl<'a> MpyParser<'a> {
                     break;
                 }
             }
-            let end_span = self.expect(&TokenKind::RParen, "`)`");
+            let end_span = self.require_token(&TokenKind::RParen, "`)`");
             let _ = self.eat(&TokenKind::Newline);
             self.pending_irqs.push(PendingIrq {
                 pin_label: ident,
@@ -3875,6 +3974,11 @@ impl<'a> MpyParser<'a> {
             }
             self.pos = saved_pos;
             self.diagnostics.truncate(saved_diag_len);
+            if valid_lhs && !self.has_top_level_main_loop {
+                // All unpacked names are bound by the same preserved statement.
+                self.dynamic_names
+                    .extend(names.into_iter().map(|(name, _)| name));
+            }
             if self.has_top_level_main_loop {
                 self.parse_top_level_startup_stmt();
                 return;
@@ -4327,7 +4431,7 @@ impl<'a> MpyParser<'a> {
 
     fn parse_hardware_binding(&mut self, label: String, label_span: Span, line: u32) {
         let (ctor, ctor_span) = self.expect_ident("hardware constructor");
-        let _ = self.expect(&TokenKind::LParen, "`(`");
+        let _ = self.require_token(&TokenKind::LParen, "`(`");
         let mut positional: Vec<Expr> = Vec::new();
         let mut named: BTreeMap<String, Expr> = BTreeMap::new();
         while !self.is_eof() && !matches!(self.peek().kind, TokenKind::RParen) {
@@ -4345,7 +4449,7 @@ impl<'a> MpyParser<'a> {
                 break;
             }
         }
-        let end_span = self.expect(&TokenKind::RParen, "`)`");
+        let end_span = self.require_token(&TokenKind::RParen, "`)`");
         let _ = self.eat(&TokenKind::Newline);
         let full_span = label_span.merge(end_span);
 
@@ -4667,7 +4771,7 @@ impl<'a> MpyParser<'a> {
     fn parse_indented_body(&mut self, collect_locals: bool) -> (Vec<DataDecl>, Vec<Stmt>, Span) {
         let mut locals = Vec::new();
         let mut stmts = Vec::new();
-        let _ = self.expect(&TokenKind::Indent, "indented block");
+        let _ = self.require_token(&TokenKind::Indent, "indented block");
         while !self.is_eof() && !matches!(self.peek().kind, TokenKind::Dedent) {
             self.skip_newlines();
             if matches!(self.peek().kind, TokenKind::Dedent | TokenKind::Eof) {
@@ -4756,7 +4860,7 @@ impl<'a> MpyParser<'a> {
             }
             self.parse_stmt_into(&mut stmts);
         }
-        let end_span = self.expect(&TokenKind::Dedent, "dedent");
+        let end_span = self.require_token(&TokenKind::Dedent, "dedent");
         (locals, stmts, end_span)
     }
 
@@ -5198,24 +5302,24 @@ impl<'a> MpyParser<'a> {
         let id = self.fresh_id();
         self.attach_leading_comments(start_tok.span.start, CommentAnchor::Node { id: id.clone() });
         let condition = self.parse_expr();
-        let _ = self.expect(&TokenKind::Colon, "`:`");
-        let _ = self.expect(&TokenKind::Newline, "newline");
+        let _ = self.require_token(&TokenKind::Colon, "`:`");
+        let _ = self.require_token(&TokenKind::Newline, "newline");
         let (_, then_body, mut end_span) = self.parse_indented_body(false);
 
         let mut elif_arms = Vec::new();
         while matches!(self.peek().kind, TokenKind::KwElif) {
             let _ = self.bump();
             let c = self.parse_expr();
-            let _ = self.expect(&TokenKind::Colon, "`:`");
-            let _ = self.expect(&TokenKind::Newline, "newline");
+            let _ = self.require_token(&TokenKind::Colon, "`:`");
+            let _ = self.require_token(&TokenKind::Newline, "newline");
             let (_, body, sp) = self.parse_indented_body(false);
             end_span = sp;
             elif_arms.push(ElifArm { condition: c, body });
         }
 
         let else_body = if self.eat(&TokenKind::KwElse) {
-            let _ = self.expect(&TokenKind::Colon, "`:`");
-            let _ = self.expect(&TokenKind::Newline, "newline");
+            let _ = self.require_token(&TokenKind::Colon, "`:`");
+            let _ = self.require_token(&TokenKind::Newline, "newline");
             let (_, body, sp) = self.parse_indented_body(false);
             end_span = sp;
             body
@@ -5240,8 +5344,8 @@ impl<'a> MpyParser<'a> {
         let id = self.fresh_id();
         self.attach_leading_comments(start_tok.span.start, CommentAnchor::Node { id: id.clone() });
         let condition = self.parse_expr();
-        let _ = self.expect(&TokenKind::Colon, "`:`");
-        let _ = self.expect(&TokenKind::Newline, "newline");
+        let _ = self.require_token(&TokenKind::Colon, "`:`");
+        let _ = self.require_token(&TokenKind::Newline, "newline");
         self.in_loop_depth = self.in_loop_depth.saturating_add(1);
         let (_, body, end_span) = self.parse_indented_body(false);
         self.in_loop_depth = self.in_loop_depth.saturating_sub(1);
@@ -5267,7 +5371,7 @@ impl<'a> MpyParser<'a> {
         } else {
             raw_var
         };
-        let _ = self.expect(&TokenKind::KwIn, "`in`");
+        let _ = self.require_token(&TokenKind::KwIn, "`in`");
         let range_expr = self.parse_expr();
         let is_range = matches!(
             &range_expr.kind,
@@ -5284,7 +5388,7 @@ impl<'a> MpyParser<'a> {
                     CommentAnchor::Node { id: id.clone() },
                 );
                 let _ = self.bump(); // `:`
-                let _ = self.expect(&TokenKind::Newline, "newline");
+                let _ = self.require_token(&TokenKind::Newline, "newline");
                 self.in_loop_depth = self.in_loop_depth.saturating_add(1);
                 let (_, mut body, end_span) = self.parse_indented_body(false);
                 self.in_loop_depth = self.in_loop_depth.saturating_sub(1);
@@ -5375,8 +5479,8 @@ impl<'a> MpyParser<'a> {
             );
         }
         self.attach_leading_comments(start_tok.span.start, CommentAnchor::Node { id: id.clone() });
-        let _ = self.expect(&TokenKind::Colon, "`:`");
-        let _ = self.expect(&TokenKind::Newline, "newline");
+        let _ = self.require_token(&TokenKind::Colon, "`:`");
+        let _ = self.require_token(&TokenKind::Newline, "newline");
         self.in_loop_depth = self.in_loop_depth.saturating_add(1);
         let (_, body, end_span) = self.parse_indented_body(false);
         self.in_loop_depth = self.in_loop_depth.saturating_sub(1);
@@ -5944,7 +6048,7 @@ impl<'a> MpyParser<'a> {
         if matches!(self.peek().kind, TokenKind::KwIf) {
             let _ = self.bump();
             let cond = self.parse_expr_bp(0, depth.saturating_add(1));
-            let _ = self.expect(&TokenKind::KwElse, "`else`");
+            let _ = self.require_token(&TokenKind::KwElse, "`else`");
             let else_expr = self.parse_expr_with_depth(depth.saturating_add(1));
             let sp = lhs.span.merge(else_expr.span);
             if !expr_contains_foreign(&lhs)
@@ -5993,6 +6097,57 @@ impl<'a> MpyParser<'a> {
         lhs
     }
 
+    // A pure subject and literal sequence can safely become equality tests.
+    // Avoid duplicating calls, subscripts or other potentially effectful operands.
+    fn literal_membership(&mut self, subject: &Expr, negate: bool) -> Option<Expr> {
+        if !matches!(subject.kind, ExprKind::Ident(_) | ExprKind::Literal(_)) {
+            return None;
+        }
+        let tuple = matches!(self.peek().kind, TokenKind::LParen);
+        if !tuple && !matches!(self.peek().kind, TokenKind::LBracket) {
+            return None;
+        }
+        let mut i = 1usize;
+        let mut tests = Vec::new();
+        loop {
+            let t = self.peek_n(i);
+            let value = if let TokenKind::IntLit(n) = t.kind {
+                Literal::Int(n)
+            } else if let TokenKind::StrLit(ref s) = t.kind {
+                Literal::String(s.clone())
+            } else {
+                return None;
+            };
+            let op = if negate { BinaryOp::Ne } else { BinaryOp::Eq };
+            tests.push(binary_expr(
+                op,
+                subject.clone(),
+                Expr::new(ExprKind::Literal(value), t.span),
+                subject.span.merge(t.span),
+            ));
+            i = i.saturating_add(1);
+            let comma = matches!(self.peek_n(i).kind, TokenKind::Comma);
+            if comma {
+                i = i.saturating_add(1);
+            }
+            if matches!(self.peek_n(i).kind, TokenKind::RParen | TokenKind::RBracket) {
+                if tuple && !comma && tests.len() == 1 {
+                    return None;
+                }
+                break;
+            }
+            if !comma || tests.len() >= 32 {
+                return None;
+            }
+        }
+        let span = subject.span.merge(self.peek_n(i).span);
+        self.pos = self.pos.saturating_add(i).saturating_add(1);
+        let join = if negate { BinaryOp::And } else { BinaryOp::Or };
+        tests
+            .into_iter()
+            .reduce(|a, b| binary_expr(join, a, b, span))
+    }
+
     fn parse_expr_bp(&mut self, min_bp: u8, depth: usize) -> Expr {
         if depth > 64 {
             let sp = self.peek().span;
@@ -6014,7 +6169,7 @@ impl<'a> MpyParser<'a> {
                 let (field, fspan) = self.expect_ident("attribute");
                 if self.eat(&TokenKind::LParen) {
                     let args = self.parse_call_args(depth);
-                    let end_sp = self.expect(&TokenKind::RParen, "`)`");
+                    let end_sp = self.require_token(&TokenKind::RParen, "`)`");
                     let sp = lhs.span.merge(end_sp);
                     lhs = self.lower_method_call_expr(lhs, field, args, sp);
                 } else {
@@ -6044,7 +6199,13 @@ impl<'a> MpyParser<'a> {
                         && !matches!(target_mod.as_str(), "time" | "math" | "machine")
                     {
                         // Resolve module-qualified symbol access (`c.MIN_LEVEL`, `config.LOOP_MS`)
-                        lhs = Expr::new(ExprKind::Ident(field), sp);
+                        let name = self
+                            .scoped_globals
+                            .get(target_mod)
+                            .and_then(|names| names.get(&field))
+                            .cloned()
+                            .unwrap_or(field);
+                        lhs = Expr::new(ExprKind::Ident(name), sp);
                     } else {
                         lhs = Expr::new(
                             ExprKind::Field {
@@ -6060,16 +6221,52 @@ impl<'a> MpyParser<'a> {
             }
             if matches!(self.peek().kind, TokenKind::LBracket) {
                 let _ = self.bump();
-                let index = self.parse_expr_bp(0, depth.saturating_add(1));
-                let end_sp = self.expect(&TokenKind::RBracket, "`]`");
+                let index = if matches!(self.peek().kind, TokenKind::Colon | TokenKind::RBracket) {
+                    None
+                } else {
+                    Some(self.parse_expr_bp(0, depth.saturating_add(1)))
+                };
+                if self.eat(&TokenKind::Colon) {
+                    if !matches!(self.peek().kind, TokenKind::Colon | TokenKind::RBracket) {
+                        let _ = self.parse_expr_bp(0, depth.saturating_add(1));
+                    }
+                    if self.eat(&TokenKind::Colon)
+                        && !matches!(self.peek().kind, TokenKind::RBracket)
+                    {
+                        let _ = self.parse_expr_bp(0, depth.saturating_add(1));
+                    }
+                    let end_sp = self.require_token(&TokenKind::RBracket, "`]`");
+                    let sp = lhs.span.merge(end_sp);
+                    let raw = self
+                        .src
+                        .get(
+                            usize::try_from(sp.start).unwrap_or(0)
+                                ..usize::try_from(sp.end).unwrap_or(0),
+                        )
+                        .unwrap_or("")
+                        .to_owned();
+                    lhs = Expr::new(
+                        ExprKind::Foreign {
+                            language: LanguageId::Micropython.as_str().to_owned(),
+                            text: raw,
+                        },
+                        sp,
+                    );
+                    comparison_end = None;
+                    continue;
+                }
+                let end_sp = self.require_token(&TokenKind::RBracket, "`]`");
                 let sp = lhs.span.merge(end_sp);
-                lhs = Expr::new(
-                    ExprKind::Index {
-                        base: Box::new(lhs),
-                        index: Box::new(index),
-                    },
-                    sp,
-                );
+                lhs =
+                    Expr::new(
+                        ExprKind::Index {
+                            base: Box::new(lhs),
+                            index: Box::new(index.unwrap_or_else(|| {
+                                Expr::new(ExprKind::Literal(Literal::Int(0)), sp)
+                            })),
+                        },
+                        sp,
+                    );
                 comparison_end = None;
                 continue;
             }
@@ -6106,13 +6303,60 @@ impl<'a> MpyParser<'a> {
                 }
                 let _ = self.bump();
                 let args = self.parse_call_args(depth);
-                let end_sp = self.expect(&TokenKind::RParen, "`)`");
+                let end_sp = self.require_token(&TokenKind::RParen, "`)`");
                 let sp = lhs.span.merge(end_sp);
                 lhs = self.lower_call_expr(lhs, args, sp);
                 comparison_end = None;
                 continue;
             }
 
+            let is_identity = matches!(&self.peek().kind, TokenKind::Ident(word) if word == "is");
+            let is_membership = matches!(self.peek().kind, TokenKind::KwIn)
+                || (matches!(self.peek().kind, TokenKind::KwNot)
+                    && matches!(self.peek_n(1).kind, TokenKind::KwIn));
+            if min_bp <= 30 && (is_identity || is_membership) {
+                let negate = if is_identity {
+                    let _ = self.bump();
+                    self.eat(&TokenKind::KwNot)
+                } else {
+                    let not = self.eat(&TokenKind::KwNot);
+                    let _ = self.bump(); // `in`
+                    not
+                };
+                if is_membership && let Some(test) = self.literal_membership(&lhs, negate) {
+                    lhs = test;
+                    comparison_end = None;
+                    continue;
+                }
+                let rhs = self.parse_expr_bp(31, depth.saturating_add(1));
+                let sp = lhs.span.merge(rhs.span);
+                lhs = if is_identity {
+                    binary_expr(
+                        if negate { BinaryOp::Ne } else { BinaryOp::Eq },
+                        lhs,
+                        rhs,
+                        sp,
+                    )
+                } else {
+                    let raw = self
+                        .src
+                        .get(
+                            usize::try_from(sp.start).unwrap_or(0)
+                                ..usize::try_from(sp.end).unwrap_or(0),
+                        )
+                        .unwrap_or("")
+                        .to_owned();
+                    Expr::new(
+                        ExprKind::Foreign {
+                            language: LanguageId::Micropython.as_str().to_owned(),
+                            text: raw,
+                        },
+                        sp,
+                    )
+                };
+                comparison_end = None;
+                continue;
+            }
             let Some((l_bp, r_bp, op, is_cmp)) = infix_binding_power(&self.peek().kind) else {
                 break;
             };
@@ -6209,23 +6453,19 @@ impl<'a> MpyParser<'a> {
         };
         for token in &mut lexed.tokens {
             token.span = token.span.shift(start);
-            match &mut token.kind {
-                TokenKind::FormattedStr { fields, .. } => {
-                    for field in fields {
-                        *field = field.shift(start);
-                    }
+            if let TokenKind::FormattedStr { fields, .. } = &mut token.kind {
+                for field in fields {
+                    *field = field.shift(start);
                 }
-                TokenKind::TemplateStr { fields, .. } => {
-                    for field in fields {
-                        field.expression = field.expression.shift(start);
-                        for part in &mut field.format_spec {
-                            if let TemplateFormatPart::Field(span) = part {
-                                *span = span.shift(start);
-                            }
+            } else if let TokenKind::TemplateStr { fields, .. } = &mut token.kind {
+                for field in fields {
+                    field.expression = field.expression.shift(start);
+                    for part in &mut field.format_spec {
+                        if let TemplateFormatPart::Field(span) = part {
+                            *span = span.shift(start);
                         }
                     }
                 }
-                _ => {}
             }
         }
         let saved_tokens = std::mem::replace(&mut self.tokens, lexed.tokens);
@@ -6392,16 +6632,17 @@ impl<'a> MpyParser<'a> {
             )
         } else if matches!(tok.kind, TokenKind::LParen) {
             let _ = self.bump();
-            if self.eat(&TokenKind::RParen) {
+            if matches!(self.peek().kind, TokenKind::RParen) {
+                let span = tok.span.merge(self.bump().span);
                 return Expr::new(
                     ExprKind::Foreign {
                         language: LanguageId::Micropython.as_str().to_owned(),
                         text: "()".to_owned(),
                     },
-                    tok.span,
+                    span,
                 );
             }
-            let inner = self.parse_expr_with_depth(depth.saturating_add(1));
+            let mut inner = self.parse_expr_with_depth(depth.saturating_add(1));
             if self.eat(&TokenKind::Comma) {
                 while !self.is_eof() && !matches!(self.peek().kind, TokenKind::RParen) {
                     let _ = self.parse_expr_bp(0, depth.saturating_add(1));
@@ -6409,7 +6650,7 @@ impl<'a> MpyParser<'a> {
                         break;
                     }
                 }
-                let end_sp = self.expect(&TokenKind::RParen, "`)`");
+                let end_sp = self.require_token(&TokenKind::RParen, "`)`");
                 let sp = tok.span.merge(end_sp);
                 let raw = self
                     .src
@@ -6427,7 +6668,10 @@ impl<'a> MpyParser<'a> {
                     sp,
                 );
             }
-            let _ = self.expect(&TokenKind::RParen, "`)`");
+            let end = self.require_token(&TokenKind::RParen, "`)`");
+            // Include grouping in a surrounding verbatim expression, e.g.
+            // (n + 1) in choices. Omitting the opening delimiter corrupts it.
+            inner.span = tok.span.merge(end);
             inner
         } else if matches!(tok.kind, TokenKind::LBrace) {
             let _ = self.bump();
@@ -6445,7 +6689,7 @@ impl<'a> MpyParser<'a> {
                     let _ = self.bump();
                 }
             }
-            let end_sp = self.expect(&TokenKind::RBrace, "`}`");
+            let end_sp = self.require_token(&TokenKind::RBrace, "`}`");
             let sp = tok.span.merge(end_sp);
             let raw = self
                 .src
@@ -6475,7 +6719,7 @@ impl<'a> MpyParser<'a> {
                     let _ = self.bump();
                 }
             }
-            let end_sp = self.expect(&TokenKind::RBracket, "`]`");
+            let end_sp = self.require_token(&TokenKind::RBracket, "`]`");
             let sp = tok.span.merge(end_sp);
             let raw = self
                 .src
@@ -7383,7 +7627,7 @@ impl<'a> MpyParser<'a> {
             let _ = self.bump();
             let _ = self.bump();
             let inner = self.parse_type_annotation();
-            let _ = self.expect(&TokenKind::RBracket, "`]`");
+            let _ = self.require_token(&TokenKind::RBracket, "`]`");
             return (inner, true);
         }
         (self.parse_type_annotation(), false)
@@ -7394,9 +7638,27 @@ impl<'a> MpyParser<'a> {
             return TypeRef::Void;
         }
         // A string annotation preserves the ASL width without requiring a Python type alias.
-        if matches!(&self.peek().kind, TokenKind::StrLit(name) if name == "int16") {
-            let _ = self.bump();
-            return TypeRef::scalar(ScalarType::Int);
+        if let TokenKind::StrLit(name) = &self.peek().kind {
+            let scalar = match name.as_str() {
+                "int8" => Some(ScalarType::Sint),
+                "int16" => Some(ScalarType::Int),
+                "int64" => Some(ScalarType::Lint),
+                "uint8" => Some(ScalarType::Usint),
+                "uint16" => Some(ScalarType::Uint),
+                "uint32" => Some(ScalarType::Udint),
+                "uint64" => Some(ScalarType::Ulint),
+                "float64" => Some(ScalarType::Lreal),
+                "TIME" => Some(ScalarType::Time),
+                "BYTE" => Some(ScalarType::Byte),
+                "WORD" => Some(ScalarType::Word),
+                "DWORD" => Some(ScalarType::Dword),
+                "LWORD" => Some(ScalarType::Lword),
+                _ => None,
+            };
+            if let Some(scalar) = scalar {
+                let _ = self.bump();
+                return TypeRef::scalar(scalar);
+            }
         }
         let (name, span) = self.expect_ident("type annotation");
         match name.as_str() {
@@ -7429,7 +7691,7 @@ impl<'a> MpyParser<'a> {
                     } else {
                         0
                     };
-                    let _ = self.expect(&TokenKind::RBracket, "`]`");
+                    let _ = self.require_token(&TokenKind::RBracket, "`]`");
                     TypeRef::Array {
                         elem: Box::new(elem),
                         len,
@@ -7452,6 +7714,8 @@ impl<'a> MpyParser<'a> {
                             fb_name: other.to_owned(),
                         },
                     }
+                } else if let Some(fb_kind) = standard_fb_kind(other) {
+                    TypeRef::Fb { fb_kind }
                 } else {
                     TypeRef::Named {
                         name: other.to_owned(),
@@ -7482,7 +7746,35 @@ impl<'a> MpyParser<'a> {
                 None,
             );
         }
-        let expr = self.parse_expr();
+        let mut expr = self.parse_expr();
+        if matches!(
+            declared_ty,
+            TypeRef::Scalar {
+                ty: ScalarType::String { .. }
+            }
+        ) {
+            let env = self.build_pou_type_env(&[], &[], &BTreeMap::new(), &[]);
+            coerce_mixed_numeric_expr(&mut expr, &env, MPY_INT);
+        }
+        if matches!(
+            declared_ty,
+            TypeRef::Scalar {
+                ty: ScalarType::Time
+            }
+        ) {
+            contextualize_time_literal(&mut expr);
+        }
+        if let TypeRef::Fb { fb_kind } = &declared_ty
+            && !matches!(fb_kind, FbKind::User { .. })
+        {
+            let ctor = matches!(&expr.kind, ExprKind::Call { callee, args }
+                if standard_fb_kind(callee).as_ref() == Some(fb_kind)
+                    && (args.is_empty() || (matches!(fb_kind, FbKind::Ton | FbKind::Tof | FbKind::Tp)
+                        && matches!(args.as_slice(), [CallArg { name: None, value: Expr { kind: ExprKind::Literal(Literal::Int(_)), .. }, .. }]))));
+            if ctor || matches!(expr.kind, ExprKind::Literal(Literal::Int(0))) {
+                return (declared_ty, None);
+            }
+        }
         if self.is_zero_arg_type_ctor(&expr) {
             return (declared_ty, None);
         }
@@ -7551,7 +7843,7 @@ impl<'a> MpyParser<'a> {
     }
 
     fn parse_plain_list_elements(&mut self) -> Vec<Expr> {
-        let _ = self.expect(&TokenKind::LBracket, "`[`");
+        let _ = self.require_token(&TokenKind::LBracket, "`[`");
         let mut elems = Vec::new();
         while !self.is_eof() && !matches!(self.peek().kind, TokenKind::RBracket) {
             elems.push(self.parse_expr());
@@ -7559,7 +7851,7 @@ impl<'a> MpyParser<'a> {
                 break;
             }
         }
-        let _ = self.expect(&TokenKind::RBracket, "`]`");
+        let _ = self.require_token(&TokenKind::RBracket, "`]`");
         elems
     }
 
@@ -7826,6 +8118,11 @@ impl<'a> MpyParser<'a> {
                 },
             );
         }
+        for pou in &self.pous {
+            if let PouKind::Fc { return_type } = &pou.kind {
+                env.insert(format!("__ret__:{}", pou.name), return_type.clone());
+            }
+        }
         for ((owner, mname), rty) in &self.method_returns {
             env.insert(format!("__ret__:{owner}.{mname}"), rty.clone());
         }
@@ -7997,6 +8294,28 @@ static EOF_TOKEN: Token = Token {
     span: Span { start: 0, end: 0 },
     line: 1,
 };
+
+fn standard_fb_kind(name: &str) -> Option<FbKind> {
+    match name {
+        "TON" => Some(FbKind::Ton),
+        "TOF" => Some(FbKind::Tof),
+        "TP" => Some(FbKind::Tp),
+        "CTU" => Some(FbKind::Ctu),
+        "CTD" => Some(FbKind::Ctd),
+        "CTUD" => Some(FbKind::Ctud),
+        "R_TRIG" => Some(FbKind::RTrig),
+        "F_TRIG" => Some(FbKind::FTrig),
+        "SR" => Some(FbKind::Sr),
+        "RS" => Some(FbKind::Rs),
+        "UART_SEND" => Some(FbKind::UartSend),
+        "UART_RECV" => Some(FbKind::UartRecv),
+        "I2C_XFER" => Some(FbKind::I2cXfer),
+        "SPI_XFER" => Some(FbKind::SpiXfer),
+        "MB_CLIENT" => Some(FbKind::MbClient),
+        "MB_SERVER" => Some(FbKind::MbServer),
+        _ => None,
+    }
+}
 
 const fn infix_binding_power(kind: &TokenKind) -> Option<(u8, u8, BinaryOp, bool)> {
     if matches!(kind, TokenKind::KwOr) {
@@ -8983,16 +9302,27 @@ fn infer_expr_type_with_env(
         ExprKind::Literal(Literal::String(_)) => {
             TypeRef::scalar(ScalarType::String { max_len: 128 })
         }
-        ExprKind::Literal(Literal::Int(_) | Literal::TimeUs(_)) => TypeRef::scalar(default_int),
+        ExprKind::Literal(Literal::Int(_)) => TypeRef::scalar(default_int),
+        ExprKind::Literal(Literal::TimeUs(_)) => TypeRef::scalar(ScalarType::Time),
         ExprKind::Ident(n) => env
             .get(n)
             .cloned()
             .unwrap_or_else(|| TypeRef::scalar(default_int)),
         ExprKind::Field { base, field } => {
-            if matches!(&base.kind, ExprKind::Ident(n) if n == "THIS")
-                && let Some(t) = env.get(&format!("THIS.{field}"))
-            {
-                return t.clone();
+            if let ExprKind::Ident(name) = &base.kind {
+                if let Some(t) = env.get(&format!("{name}.{field}")) {
+                    return t.clone();
+                }
+                if let Some(TypeRef::Fb { fb_kind }) = env.get(name)
+                    && !matches!(fb_kind, FbKind::User { .. })
+                {
+                    if matches!(field.as_str(), "Q" | "Q1" | "QU" | "QD") {
+                        return TypeRef::scalar(ScalarType::Bool);
+                    }
+                    if matches!(field.as_str(), "PT" | "ET") {
+                        return TypeRef::scalar(ScalarType::Time);
+                    }
+                }
             }
             TypeRef::scalar(default_int)
         }
@@ -9052,6 +9382,15 @@ fn infer_expr_type_with_env(
             }
         },
         ExprKind::Call { callee, args } => {
+            if let Some(ret) = env.get(&format!("__ret__:{callee}")) {
+                return ret.clone();
+            }
+            if callee == "DINT_TO_LREAL" || callee == "REAL_TO_LREAL" {
+                return TypeRef::scalar(ScalarType::Lreal);
+            }
+            if callee == "LREAL_TO_REAL" {
+                return TypeRef::scalar(ScalarType::Real);
+            }
             if callee == "TEMPLATE" {
                 return TypeRef::scalar(ScalarType::Template);
             }
@@ -9620,6 +9959,24 @@ fn wrap_to_udint(expr: Expr) -> Expr {
     )
 }
 
+fn contextualize_time_literal(value: &mut Expr) {
+    let micros = if let ExprKind::Literal(Literal::Int(n)) = value.kind {
+        Some(n)
+    } else if let ExprKind::Unary {
+        op: UnaryOp::Neg,
+        operand,
+    } = &value.kind
+        && let ExprKind::Literal(Literal::Int(n)) = operand.kind
+    {
+        n.checked_neg()
+    } else {
+        None
+    };
+    if let Some(us) = micros.and_then(|n| i64::try_from(n).ok()) {
+        value.kind = ExprKind::Literal(Literal::TimeUs(us));
+    }
+}
+
 fn coerce_mixed_numeric_stmts(
     stmts: &mut [Stmt],
     env: &BTreeMap<String, TypeRef>,
@@ -9627,12 +9984,40 @@ fn coerce_mixed_numeric_stmts(
 ) {
     for stmt in stmts {
         match &mut stmt.kind {
-            StmtKind::Assign { value, .. } => {
+            StmtKind::Assign { target, value } => {
                 coerce_mixed_numeric_expr(value, env, default_int.clone());
+                if let LValue::Var { name, .. } = target
+                    && env.get(name) == Some(&TypeRef::scalar(ScalarType::Time))
+                {
+                    contextualize_time_literal(value);
+                }
             }
             StmtKind::Call { callee, args } => {
                 for a in args.iter_mut() {
                     coerce_mixed_numeric_expr(&mut a.value, env, default_int.clone());
+                }
+                if let Some(TypeRef::Fb { fb_kind }) = env.get(callee)
+                    && args.iter().all(|arg| arg.name.is_some())
+                {
+                    let instance = LValue::Var {
+                        name: callee.clone(),
+                        span: stmt.span,
+                    };
+                    let inputs = std::mem::take(args)
+                        .into_iter()
+                        .filter_map(|arg| {
+                            let name = arg.name?;
+                            let mut value = arg.value;
+                            if name == "PT"
+                                && matches!(fb_kind, FbKind::Ton | FbKind::Tof | FbKind::Tp)
+                            {
+                                contextualize_time_literal(&mut value);
+                            }
+                            Some((name, value))
+                        })
+                        .collect();
+                    stmt.kind = StmtKind::FbInvoke { instance, inputs };
+                    continue;
                 }
                 if matches!(callee.as_str(), "DIGITAL_WRITE" | "PULSE_IN_US")
                     && let Some(val_arg) = args.get_mut(1)
@@ -9838,6 +10223,27 @@ fn coerce_mixed_numeric_expr(
             }
             let mut lt = infer_expr_type_with_env(left, env, default_int.clone());
             let mut rt = infer_expr_type_with_env(right, env, default_int.clone());
+            if matches!(
+                op,
+                BinaryOp::Add
+                    | BinaryOp::Sub
+                    | BinaryOp::Eq
+                    | BinaryOp::Ne
+                    | BinaryOp::Gt
+                    | BinaryOp::Ge
+                    | BinaryOp::Lt
+                    | BinaryOp::Le
+            ) {
+                if lt == TypeRef::scalar(ScalarType::Time) {
+                    contextualize_time_literal(right);
+                } else if rt == TypeRef::scalar(ScalarType::Time) {
+                    contextualize_time_literal(left);
+                }
+            }
+            if *op == BinaryOp::BitXor && lt == TypeRef::scalar(ScalarType::Bool) && rt == lt {
+                *op = BinaryOp::Xor;
+                return;
+            }
             // String concatenation `a + b` -> `STR_CONCAT(a, b)`
             if *op == BinaryOp::Add
                 && matches!(
@@ -10455,6 +10861,32 @@ fn collect_bare_var_assigns(stmts: &[Stmt], out: &mut Vec<(String, Span, Expr)>)
             | StmtKind::Break
             | StmtKind::Continue
             | StmtKind::Foreign { .. } => {}
+        }
+    }
+}
+
+/// Rename a module binding without touching local shadows, attribute names,
+/// keyword labels, or the source retained in Python-only declarations.
+pub(crate) fn rename_global(program: &mut BoardProgram, from: &str, to: &str) {
+    for decl in &mut program.data {
+        if decl.name == from {
+            decl.name = to.to_owned();
+        }
+        if let Some(init) = &mut decl.initial {
+            rewrite_ident_in_expr(init, from, to);
+        }
+    }
+    for pou in &mut program.pous {
+        if pou.params.iter().any(|p| p.name == from) || pou.locals.iter().any(|l| l.name == from) {
+            continue;
+        }
+        for local in &mut pou.locals {
+            if let Some(init) = &mut local.initial {
+                rewrite_ident_in_expr(init, from, to);
+            }
+        }
+        if let PouBody::Statements(body) = &mut pou.body {
+            rewrite_ident_in_stmts(body, from, to);
         }
     }
 }

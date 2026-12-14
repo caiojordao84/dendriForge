@@ -359,6 +359,7 @@ struct RustParser<'a> {
     in_program_impl: bool,
     in_fb_owner: Option<String>,
     in_loop_depth: usize,
+    local_var_types: BTreeMap<String, TypeRef>,
 }
 
 impl<'a> RustParser<'a> {
@@ -406,6 +407,7 @@ impl<'a> RustParser<'a> {
             in_program_impl: false,
             in_fb_owner: None,
             in_loop_depth: 0,
+            local_var_types: BTreeMap::new(),
         }
     }
 
@@ -1220,7 +1222,15 @@ impl<'a> RustParser<'a> {
                 );
                 self.attach_trailing_comment(fn_line, CommentAnchor::Node { id: id.clone() });
                 let prev_fb = self.in_fb_owner.replace(target_name.clone());
+                let prev_vars = std::mem::replace(
+                    &mut self.local_var_types,
+                    params
+                        .iter()
+                        .map(|p| (p.name.clone(), p.ty.clone()))
+                        .collect(),
+                );
                 let (locals, body, end_sp) = self.parse_block(true);
+                self.local_var_types = prev_vars;
                 self.in_fb_owner = prev_fb;
 
                 if mname == "execute" && !is_trait_impl {
@@ -1315,7 +1325,15 @@ impl<'a> RustParser<'a> {
                 self.attach_trailing_comment(fn_line, CommentAnchor::Node { id: id.clone() });
 
                 let prev_in_prog = std::mem::replace(&mut self.in_program_impl, true);
+                let prev_vars = std::mem::replace(
+                    &mut self.local_var_types,
+                    params
+                        .iter()
+                        .map(|p| (p.name.clone(), p.ty.clone()))
+                        .collect(),
+                );
                 let (locals, body, end_sp) = self.parse_block(true);
+                self.local_var_types = prev_vars;
                 self.in_program_impl = prev_in_prog;
 
                 let (pou_name, pou_kind) = if let Some(irq) = attrs
@@ -1588,7 +1606,15 @@ impl<'a> RustParser<'a> {
         let id = self.fresh_id();
         self.attach_leading_comments(start_span.start, CommentAnchor::Node { id: id.clone() });
         self.attach_trailing_comment(fn_tok.line, CommentAnchor::Node { id: id.clone() });
+        let prev_vars = std::mem::replace(
+            &mut self.local_var_types,
+            params
+                .iter()
+                .map(|p| (p.name.clone(), p.ty.clone()))
+                .collect(),
+        );
         let (locals, body, end_sp) = self.parse_block(true);
+        self.local_var_types = prev_vars;
         let (pou_name, pou_kind) = if name == "setup" && params.is_empty() {
             (
                 "OB_STARTUP".to_owned(),
@@ -1982,6 +2008,9 @@ impl<'a> RustParser<'a> {
             let before = self.pos;
             if collect_locals && matches!(self.peek().kind, TokenKind::KwLet) {
                 let (mut decls, mut init_stmts) = self.parse_local_let_many(!stmts.is_empty());
+                for d in &decls {
+                    self.local_var_types.insert(d.name.clone(), d.ty.clone());
+                }
                 locals.append(&mut decls);
                 stmts.append(&mut init_stmts);
             } else if let Some(st) = self.parse_stmt() {
@@ -2577,6 +2606,19 @@ impl<'a> RustParser<'a> {
                     return hw_stmt;
                 }
                 if let Some(recv_lv) = expr_to_lvalue(&receiver) {
+                    if method == "execute"
+                        && let Some(fb_kind) = self.resolve_lvalue_fb_kind(&recv_lv)
+                    {
+                        let inputs = self.map_fb_execute_inputs(&fb_kind, args);
+                        return Stmt::new(
+                            id,
+                            StmtKind::FbInvoke {
+                                instance: recv_lv,
+                                inputs,
+                            },
+                            sp,
+                        );
+                    }
                     Stmt::new(
                         id,
                         StmtKind::MethodCall {
@@ -2805,7 +2847,7 @@ impl<'a> RustParser<'a> {
                 let sp = lhs.span.merge(self.peek().span);
                 lhs = match target_ty {
                     TypeRef::Scalar {
-                        ty: ScalarType::Real | ScalarType::Lreal,
+                        ty: ScalarType::Real,
                     } => Expr::new(
                         ExprKind::Call {
                             callee: "DINT_TO_REAL".to_owned(),
@@ -2818,10 +2860,114 @@ impl<'a> RustParser<'a> {
                         sp,
                     ),
                     TypeRef::Scalar {
-                        ty: ScalarType::Udint,
+                        ty: ScalarType::Lreal,
+                    } => Expr::new(
+                        ExprKind::Call {
+                            callee: "TO_LREAL".to_owned(),
+                            args: vec![CallArg {
+                                name: None,
+                                value: lhs,
+                                span: sp,
+                            }],
+                        },
+                        sp,
+                    ),
+                    TypeRef::Scalar {
+                        ty: ScalarType::Sint,
+                    } => Expr::new(
+                        ExprKind::Call {
+                            callee: "TO_SINT".to_owned(),
+                            args: vec![CallArg {
+                                name: None,
+                                value: lhs,
+                                span: sp,
+                            }],
+                        },
+                        sp,
+                    ),
+                    TypeRef::Scalar {
+                        ty: ScalarType::Int,
+                    } => Expr::new(
+                        ExprKind::Call {
+                            callee: "TO_INT".to_owned(),
+                            args: vec![CallArg {
+                                name: None,
+                                value: lhs,
+                                span: sp,
+                            }],
+                        },
+                        sp,
+                    ),
+                    TypeRef::Scalar {
+                        ty: ScalarType::Lint,
+                    } => Expr::new(
+                        ExprKind::Call {
+                            callee: "TO_LINT".to_owned(),
+                            args: vec![CallArg {
+                                name: None,
+                                value: lhs,
+                                span: sp,
+                            }],
+                        },
+                        sp,
+                    ),
+                    TypeRef::Scalar {
+                        ty: ScalarType::Time,
+                    } => Expr::new(
+                        ExprKind::Call {
+                            callee: "TO_TIME".to_owned(),
+                            args: vec![CallArg {
+                                name: None,
+                                value: lhs,
+                                span: sp,
+                            }],
+                        },
+                        sp,
+                    ),
+                    TypeRef::Scalar {
+                        ty: ScalarType::Usint | ScalarType::Byte,
+                    } => Expr::new(
+                        ExprKind::Call {
+                            callee: "TO_USINT".to_owned(),
+                            args: vec![CallArg {
+                                name: None,
+                                value: lhs,
+                                span: sp,
+                            }],
+                        },
+                        sp,
+                    ),
+                    TypeRef::Scalar {
+                        ty: ScalarType::Uint | ScalarType::Word,
+                    } => Expr::new(
+                        ExprKind::Call {
+                            callee: "TO_UINT".to_owned(),
+                            args: vec![CallArg {
+                                name: None,
+                                value: lhs,
+                                span: sp,
+                            }],
+                        },
+                        sp,
+                    ),
+                    TypeRef::Scalar {
+                        ty: ScalarType::Udint | ScalarType::Dword,
                     } => Expr::new(
                         ExprKind::Call {
                             callee: "TO_UDINT".to_owned(),
+                            args: vec![CallArg {
+                                name: None,
+                                value: lhs,
+                                span: sp,
+                            }],
+                        },
+                        sp,
+                    ),
+                    TypeRef::Scalar {
+                        ty: ScalarType::Ulint | ScalarType::Lword,
+                    } => Expr::new(
+                        ExprKind::Call {
+                            callee: "TO_ULINT".to_owned(),
                             args: vec![CallArg {
                                 name: None,
                                 value: lhs,
@@ -2964,9 +3110,26 @@ impl<'a> RustParser<'a> {
             let _ = self.bump();
             let rhs = self.parse_expr_bp(r_bp, depth.saturating_add(1));
             let sp = lhs.span.merge(rhs.span);
+            let final_op = if op == BinaryOp::BitXor
+                && matches!(
+                    self.infer_expr_type(&lhs),
+                    TypeRef::Scalar {
+                        ty: ScalarType::Bool
+                    }
+                )
+                && matches!(
+                    self.infer_expr_type(&rhs),
+                    TypeRef::Scalar {
+                        ty: ScalarType::Bool
+                    }
+                ) {
+                BinaryOp::Xor
+            } else {
+                op
+            };
             lhs = Expr::new(
                 ExprKind::Binary {
-                    op,
+                    op: final_op,
                     left: Box::new(lhs),
                     right: Box::new(rhs),
                 },
@@ -3049,9 +3212,17 @@ impl<'a> RustParser<'a> {
             let _ = self.bump();
             let operand = self.parse_expr_bp(90, depth.saturating_add(1));
             let sp = tok.span.merge(operand.span);
+            let op = match self.try_infer_expr_type(&operand) {
+                Some(TypeRef::Scalar { ty })
+                    if ty.is_signed_int() || ty.is_unsigned_int() || ty.is_bitstring() =>
+                {
+                    UnaryOp::BitNot
+                }
+                Some(_) | None => UnaryOp::Not,
+            };
             Expr::new(
                 ExprKind::Unary {
-                    op: UnaryOp::Not,
+                    op,
                     operand: Box::new(operand),
                 },
                 sp,
@@ -3059,6 +3230,9 @@ impl<'a> RustParser<'a> {
         } else if matches!(tok.kind, TokenKind::Amp) {
             let _ = self.bump();
             let _ = self.eat(&TokenKind::KwMut);
+            self.parse_expr_bp(90, depth.saturating_add(1))
+        } else if matches!(tok.kind, TokenKind::Star) {
+            let _ = self.bump();
             self.parse_expr_bp(90, depth.saturating_add(1))
         } else if matches!(tok.kind, TokenKind::KwIf) {
             // Conditional expression `if cond { then_expr } else { else_expr }` -> `SEL(cond, else_expr, then_expr)`
@@ -3626,6 +3800,9 @@ impl<'a> RustParser<'a> {
         if matches!(name.as_str(), "String" | "str") {
             return TypeRef::scalar(ScalarType::String { max_len: 128 });
         }
+        if let Some(std_fb) = parse_standard_fb_kind(&name) {
+            return TypeRef::Fb { fb_kind: std_fb };
+        }
         if self.fb_names.contains(&name) {
             return TypeRef::Fb {
                 fb_kind: FbKind::User { fb_name: name },
@@ -3634,62 +3811,347 @@ impl<'a> RustParser<'a> {
         TypeRef::Named { name }
     }
 
-    fn infer_expr_type(&self, expr: &Expr) -> TypeRef {
-        match &expr.kind {
-            ExprKind::Literal(Literal::Bool(_)) => TypeRef::scalar(ScalarType::Bool),
-            ExprKind::Literal(Literal::Int(_)) => TypeRef::scalar(self.ctx.c_int_asl_type()),
-            ExprKind::Literal(Literal::Float(_)) => TypeRef::scalar(ScalarType::Real),
-            ExprKind::Literal(Literal::String(_)) => {
-                TypeRef::scalar(ScalarType::String { max_len: 128 })
+    fn lookup_var_type(&self, name: &str) -> Option<&TypeRef> {
+        if let Some(ty) = self.local_var_types.get(name) {
+            return Some(ty);
+        }
+        if let Some(owner) = self.in_fb_owner.as_deref()
+            && let Some(rs) = self.raw_structs.get(owner)
+            && let Some(f) = rs.fields.iter().find(|f| f.name == name)
+        {
+            return Some(&f.ty);
+        }
+        if let Some((_, _, ty, _)) = self
+            .program_data_fields
+            .iter()
+            .find(|(_, n, _, _)| n == name)
+        {
+            return Some(ty);
+        }
+        self.data.iter().find(|d| d.name == name).map(|d| &d.ty)
+    }
+
+    fn resolve_lvalue_fb_kind(&self, lv: &LValue) -> Option<FbKind> {
+        match lv {
+            LValue::Var { name, .. } => match self.lookup_var_type(name)? {
+                TypeRef::Fb { fb_kind } => Some(fb_kind.clone()),
+                TypeRef::Void | TypeRef::Scalar { .. } | TypeRef::Array { .. } | TypeRef::Named { .. } => {
+                    None
+                }
+            },
+            LValue::Field { base, field, .. } => {
+                if let Some(FbKind::User { fb_name }) = self.resolve_lvalue_fb_kind(base)
+                    && let Some(rs) = self.raw_structs.get(&fb_name)
+                    && let Some(f) = rs.fields.iter().find(|f| f.name == *field)
+                    && let TypeRef::Fb { fb_kind } = &f.ty
+                {
+                    return Some(fb_kind.clone());
+                }
+                None
             }
+            LValue::Index { .. } => None,
+        }
+    }
+
+    fn map_fb_execute_inputs(&self, fb_kind: &FbKind, args: Vec<CallArg>) -> Vec<(String, Expr)> {
+        let canonical: Option<&'static [&'static str]> = match fb_kind {
+            FbKind::Ton | FbKind::Tof | FbKind::Tp => Some(&["IN", "PT"]),
+            FbKind::Ctu => Some(&["CU", "R", "PV"]),
+            FbKind::Ctd => Some(&["CD", "LD", "PV"]),
+            FbKind::Ctud => Some(&["CU", "CD", "R", "LD", "PV"]),
+            FbKind::RTrig | FbKind::FTrig => Some(&["CLK"]),
+            FbKind::Sr => Some(&["SET1", "RESET"]),
+            FbKind::Rs => Some(&["SET", "RESET1"]),
+            FbKind::UartSend
+            | FbKind::UartRecv
+            | FbKind::I2cXfer
+            | FbKind::SpiXfer
+            | FbKind::MbClient
+            | FbKind::MbServer
+            | FbKind::User { .. } => None,
+        };
+        if let Some(names) = canonical {
+            return args
+                .into_iter()
+                .enumerate()
+                .map(|(i, a)| {
+                    let pname = names
+                        .get(i)
+                        .copied()
+                        .unwrap_or("IN")
+                        .to_owned();
+                    (pname, a.value)
+                })
+                .collect();
+        }
+        if let FbKind::User { fb_name } = fb_kind {
+            let param_names: Vec<String> = if let Some((ps, _)) = self.fb_execute.get(fb_name) {
+                ps.iter().map(|p| p.name.clone()).collect()
+            } else if let Some(pou) = self
+                .pous
+                .iter()
+                .find(|p| p.name == *fb_name && matches!(p.kind, PouKind::Fb))
+            {
+                pou.params.iter().map(|p| p.name.clone()).collect()
+            } else {
+                Vec::new()
+            };
+            if !param_names.is_empty() {
+                return args
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, a)| {
+                        let pname = param_names
+                            .get(i)
+                            .cloned()
+                            .unwrap_or_else(|| format!("in_{i}"));
+                        (pname, a.value)
+                    })
+                    .collect();
+            }
+        }
+        args.into_iter()
+            .enumerate()
+            .map(|(i, a)| (format!("in_{i}"), a.value))
+            .collect()
+    }
+
+    fn infer_expr_type(&self, expr: &Expr) -> TypeRef {
+        self.try_infer_expr_type(expr)
+            .unwrap_or_else(|| TypeRef::scalar(self.ctx.c_int_asl_type()))
+    }
+
+    fn try_infer_expr_type(&self, expr: &Expr) -> Option<TypeRef> {
+        match &expr.kind {
+            ExprKind::Literal(Literal::Bool(_)) => Some(TypeRef::scalar(ScalarType::Bool)),
+            ExprKind::Literal(Literal::Int(_)) => {
+                Some(TypeRef::scalar(self.ctx.c_int_asl_type()))
+            }
+            ExprKind::Literal(Literal::Float(_)) => Some(TypeRef::scalar(ScalarType::Real)),
+            ExprKind::Literal(Literal::TimeUs(_)) => Some(TypeRef::scalar(ScalarType::Time)),
+            ExprKind::Literal(Literal::String(_)) => {
+                Some(TypeRef::scalar(ScalarType::String { max_len: 128 }))
+            }
+            ExprKind::Ident(name) => {
+                if name == "THIS"
+                    && let Some(owner) = self.in_fb_owner.as_deref()
+                {
+                    return Some(TypeRef::Fb {
+                        fb_kind: FbKind::User {
+                            fb_name: owner.to_owned(),
+                        },
+                    });
+                }
+                if name == "SUPER"
+                    && let Some(owner) = self.in_fb_owner.as_deref()
+                    && let Some(rs) = self.raw_structs.get(owner)
+                    && let Some(base_f) = rs.fields.iter().find(|f| f.name == "base")
+                {
+                    return Some(base_f.ty.clone());
+                }
+                if let Some(ty) = self.lookup_var_type(name) {
+                    return Some(ty.clone());
+                }
+                if let Some(hk) = self.hw_by_label.get(name) {
+                    return Some(match hk {
+                        HardwareKind::DigitalIn
+                        | HardwareKind::DigitalOut
+                        | HardwareKind::DigitalBidirectional => TypeRef::scalar(ScalarType::Bool),
+                        HardwareKind::AnalogIn
+                        | HardwareKind::AnalogOut
+                        | HardwareKind::PwmOut
+                        | HardwareKind::BusPin => TypeRef::scalar(self.ctx.c_int_asl_type()),
+                    });
+                }
+                None
+            }
+            ExprKind::Index { base, .. } => match self.try_infer_expr_type(base)? {
+                TypeRef::Array { elem, .. } => Some(*elem),
+                TypeRef::Void
+                | TypeRef::Scalar { .. }
+                | TypeRef::Named { .. }
+                | TypeRef::Fb { .. } => None,
+            },
+            ExprKind::Field { base, field } => {
+                if matches!(
+                    field.as_str(),
+                    "Q" | "QU" | "QD" | "Q1" | "DONE" | "NDR" | "BUSY" | "ERROR"
+                ) {
+                    return Some(TypeRef::scalar(ScalarType::Bool));
+                }
+                if field == "ET" {
+                    return Some(TypeRef::scalar(ScalarType::Time));
+                }
+                match self.try_infer_expr_type(base)? {
+                    TypeRef::Named { name }
+                    | TypeRef::Fb {
+                        fb_kind: FbKind::User { fb_name: name },
+                    } => {
+                        if let Some(rs) = self.raw_structs.get(&name)
+                            && let Some(f) = rs.fields.iter().find(|f| f.name == *field)
+                        {
+                            return Some(f.ty.clone());
+                        }
+                        if let Some(td) = self
+                            .types
+                            .iter()
+                            .find(|t| matches!(t, TypeDecl::Struct { name: sn, .. } if sn == &name))
+                            && let TypeDecl::Struct { fields, .. } = td
+                            && let Some(f) = fields.iter().find(|f| f.name == *field)
+                        {
+                            return Some(f.ty.clone());
+                        }
+                        None
+                    }
+                    TypeRef::Void
+                    | TypeRef::Scalar { .. }
+                    | TypeRef::Array { .. }
+                    | TypeRef::Fb { .. } => None,
+                }
+            }
+            ExprKind::Unary { op, operand } => match op {
+                UnaryOp::Not => Some(TypeRef::scalar(ScalarType::Bool)),
+                UnaryOp::Neg | UnaryOp::Pos | UnaryOp::BitNot => self.try_infer_expr_type(operand),
+            },
+            ExprKind::Binary { op, left, .. } => match op {
+                BinaryOp::Eq
+                | BinaryOp::Ne
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge
+                | BinaryOp::And
+                | BinaryOp::Xor
+                | BinaryOp::Or => Some(TypeRef::scalar(ScalarType::Bool)),
+                BinaryOp::Add
+                | BinaryOp::Sub
+                | BinaryOp::Mul
+                | BinaryOp::Div
+                | BinaryOp::Mod
+                | BinaryOp::FloorDiv
+                | BinaryOp::FloorMod
+                | BinaryOp::BitAnd
+                | BinaryOp::BitOr
+                | BinaryOp::BitXor
+                | BinaryOp::Shl
+                | BinaryOp::Shr => self.try_infer_expr_type(left),
+            },
             ExprKind::Call { callee, .. } => {
                 if matches!(
                     callee.as_str(),
                     "String::new" | "STR_CHAR_AT" | "STR_CONCAT" | "INT_TO_STR_PAD"
                 ) {
-                    return TypeRef::scalar(ScalarType::String { max_len: 128 });
+                    return Some(TypeRef::scalar(ScalarType::String { max_len: 128 }));
                 }
                 if matches!(
                     callee.as_str(),
                     "TO_BOOL" | "I2C_WRITE_BYTE" | "DIGITAL_READ"
                 ) {
-                    return TypeRef::scalar(ScalarType::Bool);
+                    return Some(TypeRef::scalar(ScalarType::Bool));
+                }
+                if matches!(callee.as_str(), "TO_SINT") {
+                    return Some(TypeRef::scalar(ScalarType::Sint));
+                }
+                if matches!(callee.as_str(), "TO_INT") {
+                    return Some(TypeRef::scalar(ScalarType::Int));
+                }
+                if matches!(callee.as_str(), "TO_DINT") {
+                    return Some(TypeRef::scalar(ScalarType::Dint));
+                }
+                if matches!(callee.as_str(), "TO_LINT") {
+                    return Some(TypeRef::scalar(ScalarType::Lint));
+                }
+                if matches!(callee.as_str(), "TO_TIME") {
+                    return Some(TypeRef::scalar(ScalarType::Time));
+                }
+                if matches!(callee.as_str(), "TO_USINT" | "TO_BYTE") {
+                    return Some(TypeRef::scalar(ScalarType::Usint));
+                }
+                if matches!(callee.as_str(), "TO_UINT" | "TO_WORD") {
+                    return Some(TypeRef::scalar(ScalarType::Uint));
+                }
+                if matches!(callee.as_str(), "TO_ULINT" | "TO_LWORD") {
+                    return Some(TypeRef::scalar(ScalarType::Ulint));
                 }
                 if matches!(callee.as_str(), "DINT_TO_REAL" | "TO_REAL") {
-                    return TypeRef::scalar(ScalarType::Real);
+                    return Some(TypeRef::scalar(ScalarType::Real));
                 }
                 if callee == "TO_LREAL" {
-                    return TypeRef::scalar(ScalarType::Lreal);
+                    return Some(TypeRef::scalar(ScalarType::Lreal));
                 }
                 if matches!(callee.as_str(), "TO_UDINT" | "MILLIS" | "MICROS") {
-                    return TypeRef::scalar(ScalarType::Udint);
+                    return Some(TypeRef::scalar(ScalarType::Udint));
                 }
                 if let Some((cls, method)) = callee.split_once("::")
                     && method == "default"
                 {
+                    if let Some(std_fb) = parse_standard_fb_kind(cls) {
+                        return Some(TypeRef::Fb { fb_kind: std_fb });
+                    }
                     if self.fb_names.contains(cls) {
-                        return TypeRef::Fb {
+                        return Some(TypeRef::Fb {
                             fb_kind: FbKind::User {
                                 fb_name: cls.to_owned(),
                             },
-                        };
+                        });
                     }
                     if self.struct_names.contains(cls) {
-                        return TypeRef::Named {
+                        return Some(TypeRef::Named {
                             name: cls.to_owned(),
-                        };
+                        });
                     }
                 }
-                TypeRef::scalar(self.ctx.c_int_asl_type())
+                if let Some(pou) = self.pous.iter().find(|p| p.name == *callee)
+                    && let PouKind::Fc { return_type } = &pou.kind
+                {
+                    return Some(return_type.clone());
+                }
+                None
             }
-            ExprKind::Literal(Literal::TimeUs(_))
-            | ExprKind::Ident(_)
-            | ExprKind::Index { .. }
-            | ExprKind::Field { .. }
-            | ExprKind::MethodCall { .. }
-            | ExprKind::Unary { .. }
-            | ExprKind::Binary { .. }
-            | ExprKind::Foreign { .. } => TypeRef::scalar(self.ctx.c_int_asl_type()),
+            ExprKind::MethodCall {
+                receiver, method, ..
+            } => {
+                if let Some(TypeRef::Fb {
+                    fb_kind: FbKind::User { fb_name },
+                }) = self.try_infer_expr_type(receiver)
+                {
+                    let mut cur_fb = Some(fb_name);
+                    let mut hops = 0usize;
+                    while let Some(owner) = cur_fb
+                        && hops < 8
+                    {
+                        hops = hops.saturating_add(1);
+                        if let Some(ms) = self.fb_methods.get(&owner)
+                            && let Some(m) = ms.iter().find(|p| p.name == *method)
+                            && let PouKind::Method { return_type, .. } = &m.kind
+                        {
+                            return Some(return_type.clone());
+                        }
+                        if let Some(m) = self.pous.iter().find(|p| {
+                            matches!(&p.kind, PouKind::Method { owner_fb, .. } if owner_fb == &owner && p.name == *method)
+                        }) && let PouKind::Method { return_type, .. } = &m.kind
+                        {
+                            return Some(return_type.clone());
+                        }
+                        cur_fb = self
+                            .raw_structs
+                            .get(&owner)
+                            .and_then(|rs| rs.fields.iter().find(|f| f.name == "base"))
+                            .and_then(|f| match &f.ty {
+                                TypeRef::Fb {
+                                    fb_kind: FbKind::User { fb_name },
+                                } => Some(fb_name.clone()),
+                                TypeRef::Void
+                                | TypeRef::Scalar { .. }
+                                | TypeRef::Array { .. }
+                                | TypeRef::Named { .. }
+                                | TypeRef::Fb { .. } => None,
+                            });
+                    }
+                }
+                None
+            }
+            ExprKind::Foreign { .. } => None,
         }
     }
 
@@ -3765,6 +4227,28 @@ fn parse_hal_hw_type(name: &str) -> Option<HardwareKind> {
         "PinIn" => Some(HardwareKind::DigitalIn),
         "AdcPin" => Some(HardwareKind::AnalogIn),
         "PwmPin" => Some(HardwareKind::PwmOut),
+        _ => None,
+    }
+}
+
+fn parse_standard_fb_kind(name: &str) -> Option<FbKind> {
+    match name {
+        "TON" => Some(FbKind::Ton),
+        "TOF" => Some(FbKind::Tof),
+        "TP" => Some(FbKind::Tp),
+        "CTU" => Some(FbKind::Ctu),
+        "CTD" => Some(FbKind::Ctd),
+        "CTUD" => Some(FbKind::Ctud),
+        "R_TRIG" => Some(FbKind::RTrig),
+        "F_TRIG" => Some(FbKind::FTrig),
+        "SR" => Some(FbKind::Sr),
+        "RS" => Some(FbKind::Rs),
+        "UART_SEND" => Some(FbKind::UartSend),
+        "UART_RECV" => Some(FbKind::UartRecv),
+        "I2C_XFER" => Some(FbKind::I2cXfer),
+        "SPI_XFER" => Some(FbKind::SpiXfer),
+        "MB_CLIENT" => Some(FbKind::MbClient),
+        "MB_SERVER" => Some(FbKind::MbServer),
         _ => None,
     }
 }

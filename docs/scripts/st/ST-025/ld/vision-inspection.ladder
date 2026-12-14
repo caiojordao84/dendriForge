@@ -1,0 +1,266 @@
+(* Dual-MCU vision inspection timeouts, standby arming, and PWM steering in Ladder for ST-025. *)
+VAR_GLOBAL
+    NowMs (st_0001) : DINT := 0;
+    RxByteValid (st_0002) : BOOL := false;
+    RxByte (st_0003) : BYTE := 0;
+    RangeSampleValid (st_0004) : BOOL := false;
+    RangeSampleMm (st_0005) : DINT := 0;
+
+    CameraLinked (st_0006) : BOOL := false;
+    LastSeq (st_0007) : DINT := 0;
+    ValidFrames (st_0008) : DINT := 0;
+    ObsValid (st_0009) : BOOL := false;
+    ObsOffset (st_0010) : DINT := 0;
+    LastCameraMs (st_0011) : DINT := 0;
+    CrcErrors (st_0012) : DINT := 0;
+    StaleSeqCount (st_0013) : DINT := 0;
+
+    RawDistMm (st_0014) : DINT := 0;
+    EmaQ8 (st_0015) : DINT := 0;
+    FilteredDistMm (st_0016) : DINT := 0;
+    LastRangeMs (st_0017) : DINT := 0;
+
+    MotionActive (st_0018) : BOOL := false;
+    LinkLostLight (st_0019) : BOOL := true;
+    BasePwm (st_0020) : DINT := 0;
+    LeftPwm (st_0021) : DINT := 0;
+    RightPwm (st_0022) : DINT := 0;
+
+    RxLen (st_0023) : DINT := 0;
+    RxBuf (st_0024) : ARRAY[6] OF BYTE;
+END_VAR
+
+STRUCTURED_POU CopyDint (st_0025) KIND FC : DINT
+    VAR_INPUT
+        Val : DINT;
+    END_VAR
+    BEGIN
+        #st_0026: RETURN Val;
+END_STRUCTURED_POU
+
+STRUCTURED_POU CalcElapsedMs (st_0027) KIND FC : DINT
+    VAR_INPUT
+        CurMs : DINT;
+        RefMs : DINT;
+    END_VAR
+    BEGIN
+        #st_0028: RETURN CurMs - RefMs;
+END_STRUCTURED_POU
+
+STRUCTURED_POU XorDint8 (st_0400) KIND FC : DINT
+    VAR_INPUT
+        A : DINT;
+        B : DINT;
+    END_VAR
+    VAR_TEMP
+        Pow2 (st_0401) : DINT;
+        BitIdx (st_0402) : DINT;
+        Acc (st_0403) : DINT;
+    END_VAR
+    BEGIN
+        #st_0404: Pow2 := 1;
+        #st_0405: Acc := 0;
+        #st_0406: FOR BitIdx := 0 TO 7 BY 1 DO
+            #st_0407: IF ((A / Pow2) MOD 2) != ((B / Pow2) MOD 2) THEN
+                #st_0408: Acc := Acc + Pow2;
+            END_IF;
+            #st_0409: Pow2 := Pow2 * 2;
+        END_FOR;
+        #st_0410: RETURN Acc;
+END_STRUCTURED_POU
+
+STRUCTURED_POU ComputeVisionCrc8 (st_0411) KIND FC : DINT
+    VAR_INPUT
+        B1 : BYTE;
+        B2 : BYTE;
+        B3 : BYTE;
+    END_VAR
+    VAR_TEMP
+        Crc (st_0412) : DINT;
+        Idx (st_0413) : DINT;
+        BitIdx (st_0414) : DINT;
+        CurByte (st_0415) : DINT;
+    END_VAR
+    BEGIN
+        #st_0416: Crc := 0;
+        #st_0417: FOR Idx := 1 TO 3 BY 1 DO
+            #st_0418: IF Idx == 1 THEN
+                #st_0419: CurByte := BYTE_TO_DINT(B1);
+            ELSIF Idx == 2 THEN
+                #st_0420: CurByte := BYTE_TO_DINT(B2);
+            ELSE
+                #st_0421: CurByte := BYTE_TO_DINT(B3);
+            END_IF;
+            #st_0422: Crc := XorDint8(Crc, CurByte);
+            #st_0423: FOR BitIdx := 0 TO 7 BY 1 DO
+                #st_0424: IF (Crc / 128) != 0 THEN
+                    #st_0425: Crc := XorDint8((Crc * 2) MOD 256, 7);
+                ELSE
+                    #st_0426: Crc := (Crc * 2) MOD 256;
+                END_IF;
+            END_FOR;
+        END_FOR;
+        #st_0427: RETURN Crc;
+END_STRUCTURED_POU
+
+STRUCTURED_POU PushVisionByte (st_0046) KIND FC : BOOL
+    VAR_INPUT
+        ByteIn : BYTE;
+        CurMs : DINT;
+    END_VAR
+    VAR_TEMP
+        BVal (st_0047) : DINT;
+        SeqVal (st_0048) : DINT;
+        ValidVal (st_0049) : DINT;
+        EncOff (st_0050) : DINT;
+        HiNib (st_0051) : DINT;
+        LoNib (st_0052) : DINT;
+        CalcCrc (st_0053) : DINT;
+        Forward (st_0054) : DINT;
+    END_VAR
+    BEGIN
+        #st_0055: BVal := BYTE_TO_DINT(ByteIn);
+        #st_0059: IF RxLen == 0 THEN
+            #st_0057: IF BVal == 165 THEN
+                #st_0056: RxBuf[0] := ByteIn;
+                #st_0058: RxLen := 1;
+            END_IF;
+            #st_0060: RETURN false;
+        END_IF;
+
+        #st_0064: IF BVal == 165 THEN
+            #st_0061: RxBuf[0] := ByteIn;
+            #st_0062: RxLen := 1;
+            #st_0063: RETURN false;
+        END_IF;
+
+        #st_0065: RxBuf[RxLen] := ByteIn;
+        #st_0066: RxLen := RxLen + 1;
+        #st_0068: IF RxLen < 6 THEN
+            #st_0067: RETURN false;
+        END_IF;
+
+        #st_0069: RxLen := 0;
+        #st_0070: SeqVal := BYTE_TO_DINT(RxBuf[1]);
+        #st_0071: ValidVal := BYTE_TO_DINT(RxBuf[2]);
+        #st_0072: EncOff := BYTE_TO_DINT(RxBuf[3]);
+        #st_0073: HiNib := BYTE_TO_DINT(RxBuf[4]);
+        #st_0074: LoNib := BYTE_TO_DINT(RxBuf[5]);
+        #st_0077: IF (SeqVal > 127) OR (ValidVal > 1) OR (EncOff > 126) OR (HiNib > 15) OR (LoNib > 15) THEN
+            #st_0075: CrcErrors := CrcErrors + 1;
+            #st_0076: RETURN false;
+        END_IF;
+
+        #st_0078: CalcCrc := ComputeVisionCrc8(RxBuf[1], RxBuf[2], RxBuf[3]);
+        #st_0081: IF ((HiNib * 16) + LoNib) != CalcCrc THEN
+            #st_0079: CrcErrors := CrcErrors + 1;
+            #st_0080: RETURN false;
+        END_IF;
+
+        #st_0082: Forward := (SeqVal + 128 - LastSeq) MOD 128;
+        #st_0085: IF CameraLinked AND ((Forward == 0) OR (Forward >= 64)) THEN
+            #st_0083: StaleSeqCount := StaleSeqCount + 1;
+            #st_0084: RETURN false;
+        END_IF;
+
+        #st_0086: CameraLinked := true;
+        #st_0087: LastSeq := SeqVal;
+        #st_0088: LastCameraMs := CurMs;
+        #st_0089: ObsValid := ValidVal == 1;
+        #st_0090: ObsOffset := EncOff - 63;
+        #st_0094: IF NOT ObsValid THEN
+            #st_0091: ValidFrames := 0;
+        ELSIF ValidFrames < 2 THEN
+            #st_0093: ValidFrames := ValidFrames + 1;
+        END_IF;
+        #st_0095: RETURN true;
+END_STRUCTURED_POU
+
+STRUCTURED_POU UpdateRangeEma (st_0096) KIND FC : DINT
+    VAR_INPUT
+        SampleMm : DINT;
+        CurMs : DINT;
+    END_VAR
+    VAR_TEMP
+        SampleQ8 (st_0097) : DINT;
+    END_VAR
+    BEGIN
+        #st_0102: IF (SampleMm < 20) OR (SampleMm > 4000) THEN
+            #st_0098: RawDistMm := 0;
+            #st_0099: EmaQ8 := 0;
+            #st_0100: FilteredDistMm := 0;
+            #st_0101: RETURN 0;
+        END_IF;
+        #st_0103: SampleQ8 := SampleMm * 256;
+        #st_0106: IF RawDistMm == 0 THEN
+            #st_0104: EmaQ8 := SampleQ8;
+        ELSE
+            #st_0105: EmaQ8 := (3 * EmaQ8 + SampleQ8) / 4;
+        END_IF;
+        #st_0107: RawDistMm := SampleMm;
+        #st_0108: LastRangeMs := CurMs;
+        #st_0109: FilteredDistMm := (EmaQ8 + 128) / 256;
+        #st_0110: RETURN FilteredDistMm;
+END_STRUCTURED_POU
+
+STRUCTURED_POU ComputeWheelPwm (st_0111) KIND FC : DINT
+    VAR_INPUT
+        Base : DINT;
+        Offset : DINT;
+        SideSign : DINT;
+    END_VAR
+    VAR_TEMP
+        Turn (st_0112) : DINT;
+        Val (st_0113) : DINT;
+    END_VAR
+    BEGIN
+        #st_0115: IF Base <= 0 THEN
+            #st_0114: RETURN 0;
+        END_IF;
+        #st_0116: Turn := Offset / 2;
+        #st_0117: Val := Base + (SideSign * Turn);
+        #st_0121: IF Val < 0 THEN
+            #st_0118: Val := 0;
+        ELSIF Val > 255 THEN
+            #st_0120: Val := 255;
+        END_IF;
+        #st_0122: RETURN Val;
+END_STRUCTURED_POU
+
+NETWORK OB_MAIN
+    VAR
+        CamElapsed : DINT := 0;
+        RngElapsed : DINT := 0;
+        CamExpired : BOOL := false;
+        RngExpired : BOOL := false;
+        FrameAccepted : BOOL := false;
+    END_VAR
+
+    RUNG 1 (cam_elapsed): | | CameraLinked @(0,0) -- CALL CalcElapsedMs (NowMs, LastCameraMs) => CamElapsed @(0,1);
+    RUNG 2 (cam_timeout): | | CameraLinked @(0,0) -- CMP GE(CamElapsed, 300) @(0,1) -- ( ) CamExpired @(0,2);
+    RUNG 3 (cam_expire_clear): | | CamExpired @(0,0) -- (R) CameraLinked @(0,1) -- CALL CopyDint (0) => ValidFrames @(0,2) -- CALL CopyDint (0) => RxLen @(0,3);
+
+    RUNG 4 (range_elapsed): CMP GT(RawDistMm, 0) @(0,0) -- CALL CalcElapsedMs (NowMs, LastRangeMs) => RngElapsed @(0,1);
+    RUNG 5 (range_timeout): CMP GT(RawDistMm, 0) @(0,0) -- CMP GE(RngElapsed, 150) @(0,1) -- ( ) RngExpired @(0,2);
+    RUNG 6 (range_expire_clear):
+        | | RngExpired @(0,0) --
+        CALL CopyDint (0) => RawDistMm @(0,1) --
+        CALL CopyDint (0) => EmaQ8 @(0,2) --
+        CALL CopyDint (0) => FilteredDistMm @(0,3);
+
+    RUNG 7 (uart_byte_decode): | | RxByteValid @(0,0) -- CALL PushVisionByte (RxByte, NowMs) => FrameAccepted @(0,1);
+    RUNG 8 (range_ema_update): | | RangeSampleValid @(0,0) -- CALL UpdateRangeEma (RangeSampleMm, NowMs) => FilteredDistMm @(0,1);
+
+    RUNG 9 (motion_enable): | | CameraLinked @(0,0) -- CMP GE(ValidFrames, 2) @(0,1) -- CMP GT(RawDistMm, 250) @(0,2) -- ( ) MotionActive @(0,3);
+    RUNG 10 (base_pwm_zero): |/| MotionActive @(0,0) -- CALL CopyDint (0) => BasePwm @(0,1);
+    RUNG 11 (base_pwm_slow):
+        | | MotionActive @(0,0) --
+        BRANCH @(0,1) { CMP LE(RawDistMm, 450) @(0,1) || CMP LE(FilteredDistMm, 450) @(1,1) } --
+        CALL CopyDint (64) => BasePwm @(0,2);
+    RUNG 12 (base_pwm_cruise):
+        | | MotionActive @(0,0) -- CMP GT(RawDistMm, 450) @(0,1) -- CMP GT(FilteredDistMm, 450) @(0,2) --
+        CALL CopyDint (120) => BasePwm @(0,3);
+    RUNG 13 (wheel_pwm_left): CALL ComputeWheelPwm (BasePwm, ObsOffset, 1) => LeftPwm @(0,0);
+    RUNG 14 (wheel_pwm_right): CALL ComputeWheelPwm (BasePwm, ObsOffset, -1) => RightPwm @(0,0);
+    RUNG 15 (link_lost_lamp): |/| CameraLinked @(0,0) -- ( ) LinkLostLight @(0,1);
+END_NETWORK

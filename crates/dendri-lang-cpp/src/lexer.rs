@@ -166,9 +166,14 @@ pub(crate) fn lex_cpp(src: &str, board_id: &str) -> Result<LexedFile, Vec<Diagno
             continue;
         }
 
-        // 3. Ordinary and raw narrow string literals
-        if cur.peek() == Some('"') || cur.starts_with("R\"") {
+        // 3. Ordinary, UTF-8 (`u8`), and raw narrow string literals
+        if cur.peek() == Some('"')
+            || cur.starts_with("R\"")
+            || cur.starts_with("u8\"")
+            || cur.starts_with("u8R\"")
+        {
             let start = cur.pos();
+            let _ = cur.eat_str("u8");
             let value = if cur.starts_with("R\"") {
                 lex_raw_string_literal(&mut cur, board_id)
             } else {
@@ -239,20 +244,20 @@ pub(crate) fn lex_cpp(src: &str, board_id: &str) -> Result<LexedFile, Vec<Diagno
             continue;
         }
 
-        // 6. Identifier or keyword
-        if cur.peek().is_some_and(is_ident_start) {
-            if let Some((ident, span)) = cur.eat_ident() {
-                let start_line = line_index.line_of(span.start);
-                let end_line = line_index.line_of(span.end.saturating_sub(1).max(span.start));
-                last_code_line = Some(end_line);
-                tokens.push(Token {
-                    kind: TokenKind::Ident(ident.to_owned()),
-                    span,
-                    start_line,
-                    end_line,
-                    blank_lines_before: blank_lines,
-                });
-            }
+        // 6. Identifier or keyword (including UTF-8 and \uXXXX / \UXXXXXXXX UCNs)
+        if starts_cpp_ident(&mut cur)
+            && let Some((ident, span)) = lex_cpp_ident(&mut cur)
+        {
+            let start_line = line_index.line_of(span.start);
+            let end_line = line_index.line_of(span.end.saturating_sub(1).max(span.start));
+            last_code_line = Some(end_line);
+            tokens.push(Token {
+                kind: TokenKind::Ident(ident),
+                span,
+                start_line,
+                end_line,
+                blank_lines_before: blank_lines,
+            });
             continue;
         }
 
@@ -294,6 +299,21 @@ pub(crate) fn lex_cpp(src: &str, board_id: &str) -> Result<LexedFile, Vec<Diagno
 
     let eof_pos = cur.pos_u32();
     let eof_line = line_index.line_of(eof_pos);
+    // C++ translation phase 6: concatenate adjacent string literal tokens.
+    let mut merged_tokens: Vec<Token> = Vec::with_capacity(tokens.len());
+    for tok in tokens {
+        if let TokenKind::StringLit(ref s) = tok.kind
+            && let Some(prev) = merged_tokens.last_mut()
+            && let TokenKind::StringLit(ref mut ps) = prev.kind
+        {
+            ps.push_str(s);
+            prev.span = prev.span.merge(tok.span);
+            prev.end_line = tok.end_line;
+            continue;
+        }
+        merged_tokens.push(tok);
+    }
+    let mut tokens = merged_tokens;
     tokens.push(Token {
         kind: TokenKind::Eof,
         span: Span::point(eof_pos),
@@ -549,21 +569,16 @@ fn lex_narrow_escape(
             }
             u8::try_from(value).ok().map(NarrowEscape::Byte)
         }
-        Some(ch @ ('u' | 'U')) => {
-            let mut value = 0u32;
-            for _ in 0..if ch == 'u' { 4 } else { 8 } {
-                let Some(digit) = cur.peek().and_then(|c| c.to_digit(16)) else {
-                    return Err(syntax_err(
-                        "invalid C++ Unicode escape",
-                        cur.span_from(lit_start),
-                        board_id,
-                    ));
-                };
-                let _ = cur.bump();
-                value = value * 16 + digit;
-            }
-            char::from_u32(value).map(NarrowEscape::Scalar)
-        }
+        Some(ch @ ('u' | 'U')) => decode_ucn_digits(cur, if ch == 'u' { 4 } else { 8 })
+            .ok_or_else(|| {
+                syntax_err(
+                    "invalid C++ Unicode escape",
+                    cur.span_from(lit_start),
+                    board_id,
+                )
+            })
+            .map(NarrowEscape::Scalar)
+            .map(Some)?,
         _ => None,
     };
     value.ok_or_else(|| {
@@ -581,6 +596,7 @@ fn lex_number_literal(cur: &mut Cursor<'_>, board_id: &str) -> Result<TokenKind,
     // Hex: 0x... / 0X...
     if cur.eat_str("0x") || cur.eat_str("0X") {
         let digits = cur.eat_while(|c| c.is_ascii_hexdigit() || c == '\'');
+        check_digit_separators(digits, |c| c.is_ascii_hexdigit(), cur.span_from(start), board_id)?;
         let cleaned = digits.replace('\'', "");
         let (unsigned, long_count) = lex_int_suffix(cur, start, board_id)?;
         if cleaned.is_empty() {
@@ -607,6 +623,7 @@ fn lex_number_literal(cur: &mut Cursor<'_>, board_id: &str) -> Result<TokenKind,
     // Binary: 0b... / 0B...
     if cur.eat_str("0b") || cur.eat_str("0B") {
         let digits = cur.eat_while(|c| c.is_ascii_alphanumeric() || c == '\'');
+        check_digit_separators(digits, |c| matches!(c, '0' | '1'), cur.span_from(start), board_id)?;
         let cleaned = digits.replace('\'', "");
         if cleaned.is_empty() {
             return Err(syntax_err(
@@ -645,12 +662,14 @@ fn lex_number_literal(cur: &mut Cursor<'_>, board_id: &str) -> Result<TokenKind,
 
     // Decimal, octal, or floating-point
     let int_part = cur.eat_while(|c| c.is_ascii_digit() || c == '\'');
+    check_digit_separators(int_part, |c| c.is_ascii_digit(), cur.span_from(start), board_id)?;
     let mut is_float = false;
 
     if cur.peek() == Some('.') {
         is_float = true;
         let _ = cur.bump();
-        let _ = cur.eat_while(|c| c.is_ascii_digit() || c == '\'');
+        let fraction = cur.eat_while(|c| c.is_ascii_digit() || c == '\'');
+        check_digit_separators(fraction, |c| c.is_ascii_digit(), cur.span_from(start), board_id)?;
     }
 
     if matches!(cur.peek(), Some('e' | 'E')) {
@@ -659,7 +678,8 @@ fn lex_number_literal(cur: &mut Cursor<'_>, board_id: &str) -> Result<TokenKind,
         if matches!(cur.peek(), Some('+' | '-')) {
             let _ = cur.bump();
         }
-        let exp_digits = cur.eat_while(|c| c.is_ascii_digit());
+        let exp_digits = cur.eat_while(|c| c.is_ascii_digit() || c == '\'');
+        check_digit_separators(exp_digits, |c| c.is_ascii_digit(), cur.span_from(start), board_id)?;
         if exp_digits.is_empty() {
             return Err(syntax_err(
                 "invalid floating-point exponent",
@@ -725,6 +745,26 @@ fn lex_number_literal(cur: &mut Cursor<'_>, board_id: &str) -> Result<TokenKind,
         unsigned,
         long_count,
     })
+}
+
+fn check_digit_separators(
+    digits: &str,
+    is_digit: impl Fn(char) -> bool,
+    span: Span,
+    board_id: &str,
+) -> Result<(), Diagnostic> {
+    let mut previous = None;
+    let mut chars = digits.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\''
+            && (!previous.is_some_and(&is_digit)
+                || !chars.peek().copied().is_some_and(&is_digit))
+        {
+            return Err(syntax_err("invalid integer digit separator placement", span, board_id));
+        }
+        previous = Some(ch);
+    }
+    Ok(())
 }
 
 fn lex_int_suffix(
@@ -852,6 +892,82 @@ fn lex_operator(cur: &mut Cursor<'_>) -> Option<TokenKind> {
     };
     let _ = cur.bump();
     Some(kind)
+}
+
+fn is_cpp_ident_start(ch: char) -> bool {
+    is_ident_start(ch) || (!ch.is_ascii() && (ch.is_alphabetic() || ch == '_'))
+}
+
+fn is_cpp_ident_continue(ch: char) -> bool {
+    is_ident_continue(ch) || (!ch.is_ascii() && (ch.is_alphanumeric() || ch == '_'))
+}
+
+fn decode_ucn_digits(cur: &mut Cursor<'_>, count: usize) -> Option<char> {
+    let mut value = 0u32;
+    for _ in 0..count {
+        let digit = cur.peek().and_then(|c| c.to_digit(16))?;
+        let _ = cur.bump();
+        value = value * 16 + digit;
+    }
+    char::from_u32(value)
+}
+
+fn try_eat_ucn(cur: &mut Cursor<'_>) -> Option<char> {
+    if cur.peek() != Some('\\') {
+        return None;
+    }
+    let cp = cur.checkpoint();
+    let _ = cur.bump();
+    let count = match cur.bump() {
+        Some('u') => 4,
+        Some('U') => 8,
+        _ => {
+            cur.restore(cp);
+            return None;
+        }
+    };
+    if let Some(ch) = decode_ucn_digits(cur, count) {
+        Some(ch)
+    } else {
+        cur.restore(cp);
+        None
+    }
+}
+
+fn starts_cpp_ident(cur: &mut Cursor<'_>) -> bool {
+    if cur.peek().is_some_and(is_cpp_ident_start) {
+        return true;
+    }
+    if cur.peek() == Some('\\') {
+        let cp = cur.checkpoint();
+        let ok = try_eat_ucn(cur).is_some_and(is_cpp_ident_start);
+        cur.restore(cp);
+        return ok;
+    }
+    false
+}
+
+fn lex_cpp_ident(cur: &mut Cursor<'_>) -> Option<(String, Span)> {
+    let start = cur.pos();
+    let mut ident = String::new();
+    let first = if let Some(ch) = cur.peek().filter(|&c| is_cpp_ident_start(c)) {
+        let _ = cur.bump();
+        ch
+    } else {
+        try_eat_ucn(cur).filter(|&c| is_cpp_ident_start(c))?
+    };
+    ident.push(first);
+    while !cur.is_eof() {
+        if let Some(ch) = cur.peek().filter(|&c| is_cpp_ident_continue(c)) {
+            let _ = cur.bump();
+            ident.push(ch);
+        } else if let Some(ch) = try_eat_ucn(cur).filter(|&c| is_cpp_ident_continue(c)) {
+            ident.push(ch);
+        } else {
+            break;
+        }
+    }
+    Some((ident, cur.span_from(start)))
 }
 
 fn syntax_err(msg: impl Into<String>, span: Span, board_id: &str) -> Diagnostic {

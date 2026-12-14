@@ -62,6 +62,7 @@ pub(crate) struct ExternalCppDecls {
     pub fb_const_inits: BTreeMap<(String, String), (Expr, TypeRef)>,
     pub user_fcs: BTreeMap<String, (Vec<ParamDecl>, TypeRef)>,
     pub globals: BTreeMap<String, (TypeRef, StorageScope)>,
+    pub const_ints: BTreeMap<String, i128>,
 }
 
 impl ExternalCppDecls {
@@ -129,6 +130,12 @@ impl ExternalCppDecls {
         }
         for d in &program.data {
             self.globals.insert(d.name.clone(), (d.ty.clone(), d.scope));
+            if d.scope == StorageScope::Const
+                && let Some(init) = &d.initial
+                && let Some(val) = eval_const_asl_int(init)
+            {
+                self.const_ints.insert(d.name.clone(), val);
+            }
         }
         for pou in &program.pous {
             match &pou.kind {
@@ -382,6 +389,9 @@ pub(crate) fn lower_and_check_with_externals(
             },
         );
     }
+    for (k, v) in &externals.const_ints {
+        lowerer.const_ints.insert(k.clone(), *v);
+    }
     let program = lowerer.run(unit);
 
     if !lowerer.errors.is_empty() {
@@ -465,6 +475,11 @@ struct Lowerer<'a> {
     port_to_label: BTreeMap<String, String>,
     isr_bindings: BTreeMap<String, (String, InterruptEdge, u8)>,
     globals: BTreeMap<String, SymbolInfo>,
+    const_ints: BTreeMap<String, i128>,
+    promoted_time_globals: BTreeSet<String>,
+    promoted_time_locals: BTreeMap<String, BTreeSet<String>>,
+    promoted_time_params: BTreeSet<(String, usize)>,
+    promoted_time_returns: BTreeSet<String>,
     namespace_aliases: BTreeMap<String, String>,
     known_namespaces: BTreeSet<String>,
     used_iec_math: bool,
@@ -509,6 +524,11 @@ impl<'a> Lowerer<'a> {
             port_to_label: BTreeMap::new(),
             isr_bindings: BTreeMap::new(),
             globals: BTreeMap::new(),
+            const_ints: BTreeMap::new(),
+            promoted_time_globals: BTreeSet::new(),
+            promoted_time_locals: BTreeMap::new(),
+            promoted_time_params: BTreeSet::new(),
+            promoted_time_returns: BTreeSet::new(),
             namespace_aliases: BTreeMap::new(),
             known_namespaces: BTreeSet::new(),
             used_iec_math: false,
@@ -562,7 +582,10 @@ impl<'a> Lowerer<'a> {
 
     fn run(&mut self, unit: &CppUnit) -> BoardProgram {
         let mut flat_items: Vec<&CppTopItem> = Vec::with_capacity(unit.items.len());
-        self.flatten_namespace_items(&unit.items, &mut flat_items);
+        self.flatten_namespace_items(&unit.items, "", &mut flat_items);
+        for _ in 0..3 {
+            self.collect_const_ints(&unit.items, "");
+        }
 
         let mut imports: Vec<String> = Vec::new();
         let mut seen_imports: BTreeSet<String> = BTreeSet::new();
@@ -725,7 +748,9 @@ impl<'a> Lowerer<'a> {
                     let mut next_val: i64 = 0;
                     for v in variants {
                         let val = if let Some(expr) = &v.value {
-                            if let Some(n) = eval_const_cpp_int(expr, &self.enum_variants) {
+                            if let Some(n) =
+                                eval_const_cpp_int(expr, &self.enum_variants, &self.const_ints)
+                            {
                                 i64::try_from(n).unwrap_or(0)
                             } else {
                                 self.push_err(
@@ -966,6 +991,7 @@ impl<'a> Lowerer<'a> {
             }
         }
         self.propagate_fb_inheritance();
+        self.compute_time_promotions(&flat_items);
 
         // ------------------------------------------------------------------
         // Pass B: Reconcile Hardware I/O Tag Table & `attachInterrupt` ISRs
@@ -1132,11 +1158,14 @@ impl<'a> Lowerer<'a> {
                         );
                         continue;
                     }
-                    let Some(resolved_ty) =
+                    let Some(mut resolved_ty) =
                         self.resolve_decl_type(ty, array_len.as_ref(), false, *span)
                     else {
                         continue;
                     };
+                    if self.promoted_time_globals.contains(name) {
+                        resolved_ty = TypeRef::scalar(ScalarType::Time);
+                    }
                     let scope = if *is_constexpr
                         || (*is_const && !(ty.is_pointer && array_len.is_some()))
                     {
@@ -1356,6 +1385,7 @@ impl<'a> Lowerer<'a> {
     fn flatten_namespace_items<'b>(
         &mut self,
         items: &'b [CppTopItem],
+        prefix: &str,
         out: &mut Vec<&'b CppTopItem>,
     ) {
         for item in items {
@@ -1363,10 +1393,77 @@ impl<'a> Lowerer<'a> {
                 name, items: inner, ..
             } = item
             {
-                self.known_namespaces.insert(name.clone());
-                self.flatten_namespace_items(inner, out);
+                let next_prefix = if name.is_empty() {
+                    prefix.to_owned()
+                } else if prefix.is_empty() {
+                    self.known_namespaces.insert(name.clone());
+                    name.clone()
+                } else {
+                    self.known_namespaces.insert(name.clone());
+                    let joined = format!("{prefix}::{name}");
+                    self.known_namespaces.insert(joined.clone());
+                    joined
+                };
+                self.flatten_namespace_items(inner, &next_prefix, out);
             } else {
                 out.push(item);
+            }
+        }
+    }
+
+    fn collect_const_ints(&mut self, items: &[CppTopItem], prefix: &str) {
+        for item in items {
+            match item {
+                CppTopItem::NamespaceBlock {
+                    name, items: inner, ..
+                } => {
+                    let next_prefix = if name.is_empty() {
+                        prefix.to_owned()
+                    } else if prefix.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{prefix}::{name}")
+                    };
+                    self.collect_const_ints(inner, &next_prefix);
+                }
+                CppTopItem::DefineConst { name, expr, .. } => {
+                    if let Some(v) =
+                        eval_const_cpp_int(expr, &self.enum_variants, &self.const_ints)
+                    {
+                        self.const_ints.insert(name.clone(), v);
+                        if !prefix.is_empty() {
+                            self.const_ints.insert(format!("{prefix}::{name}"), v);
+                        }
+                    }
+                }
+                CppTopItem::GlobalVar {
+                    is_const,
+                    is_constexpr,
+                    name,
+                    array_len,
+                    initial,
+                    ..
+                } if (*is_const || *is_constexpr) && array_len.is_none() => {
+                    if let Some(init_expr) = initial
+                        && let Some(v) =
+                            eval_const_cpp_int(init_expr, &self.enum_variants, &self.const_ints)
+                    {
+                        self.const_ints.insert(name.clone(), v);
+                        if !prefix.is_empty() {
+                            self.const_ints.insert(format!("{prefix}::{name}"), v);
+                        }
+                    }
+                }
+                CppTopItem::Include { .. }
+                | CppTopItem::Struct { .. }
+                | CppTopItem::Class { .. }
+                | CppTopItem::Enum { .. }
+                | CppTopItem::GlobalVar { .. }
+                | CppTopItem::FunctionProto { .. }
+                | CppTopItem::Function { .. }
+                | CppTopItem::NamespaceAlias { .. }
+                | CppTopItem::UsingDirective { .. }
+                | CppTopItem::ForeignDecl { .. } => {}
             }
         }
     }
@@ -1399,7 +1496,7 @@ impl<'a> Lowerer<'a> {
                     continue;
                 }
                 let empty_locals = Vec::new();
-                let resolved_ty = if let Some(spec) = ty {
+                let mut resolved_ty = if let Some(spec) = ty {
                     self.resolve_decl_type(spec, array_len.as_ref(), false, stmt.span)
                         .unwrap_or_else(|| TypeRef::scalar(self.ctx.c_int_asl_type()))
                 } else if let Some(init_e) = initial {
@@ -1408,6 +1505,14 @@ impl<'a> Lowerer<'a> {
                 } else {
                     TypeRef::scalar(self.ctx.c_int_asl_type())
                 };
+                if self.promoted_time_globals.contains(name)
+                    || self
+                        .promoted_time_locals
+                        .get("OB_MAIN")
+                        .is_some_and(|s| s.contains(name))
+                {
+                    resolved_ty = TypeRef::scalar(ScalarType::Time);
+                }
                 let scope = if *is_const {
                     StorageScope::Const
                 } else {
@@ -1518,10 +1623,33 @@ impl<'a> Lowerer<'a> {
                 }
             }
             CppExprKind::ScopedIdent { scope, member }
-                if self.namespace_aliases.contains_key(scope)
+                if self
+                    .namespace_aliases
+                    .contains_key(scope.split("::").next().unwrap_or(scope))
+                    || self
+                        .known_namespaces
+                        .contains(scope.split("::").next().unwrap_or(scope))
                     || self.known_namespaces.contains(scope) =>
             {
-                self.pin_candidates.get(member).cloned()
+                let key = format!("{scope}::{member}");
+                if let Some(c) = self
+                    .pin_candidates
+                    .get(&key)
+                    .or_else(|| self.pin_candidates.get(member))
+                    .cloned()
+                {
+                    Some(c)
+                } else {
+                    eval_const_cpp_int(expr, &self.enum_variants, &self.const_ints).map(|v| {
+                        PinCandidate {
+                            port: resolve_pin_from_int(v, self.ctx),
+                            raw_int: Some(v),
+                            raw_ident: None,
+                            is_analog_ident: false,
+                            span,
+                        }
+                    })
+                }
             }
             CppExprKind::BoolLit(_)
             | CppExprKind::FloatLit { .. }
@@ -2039,11 +2167,47 @@ impl<'a> Lowerer<'a> {
             if let Some(existing) = self.hardware_by_label.get(name) {
                 return Some((name.clone(), existing.pin.clone()));
             }
+            if let Some(&val) = self.const_ints.get(name)
+                && let Some(port) = resolve_pin_from_int(val, self.ctx)
+            {
+                return Some((name.clone(), port));
+            }
             self.push_err(
                 ErrorCode::ErrUnknownPort,
                 expr.span,
                 format!(
                     "unknown hardware pin `{name}` on board profile `{}`",
+                    self.ctx.profile_id
+                ),
+            );
+            None
+        } else if let CppExprKind::ScopedIdent { scope, member } = &expr.kind {
+            let key = format!("{scope}::{member}");
+            let root = scope.split("::").next().unwrap_or(scope);
+            let known_ns = self.namespace_aliases.contains_key(root)
+                || self.known_namespaces.contains(root)
+                || self.known_namespaces.contains(scope);
+            if let Some(cand) = self
+                .pin_candidates
+                .get(&key)
+                .or_else(|| known_ns.then(|| self.pin_candidates.get(member)).flatten())
+                .cloned()
+            {
+                self.consumed_pin_consts.insert(member.clone());
+                if let Some(port) = cand.port {
+                    return Some((member.clone(), port));
+                }
+            }
+            if let Some(val) = eval_const_cpp_int(expr, &self.enum_variants, &self.const_ints)
+                && let Some(port) = resolve_pin_from_int(val, self.ctx)
+            {
+                return Some((member.clone(), port));
+            }
+            self.push_err(
+                ErrorCode::ErrUnknownPort,
+                expr.span,
+                format!(
+                    "unknown hardware pin `{key}` on board profile `{}`",
                     self.ctx.profile_id
                 ),
             );
@@ -2149,23 +2313,24 @@ impl<'a> Lowerer<'a> {
         if spec.words.len() == 1
             && let Some(single) = spec.words.first()
         {
-            if let Some(fb_kind) = builtin_fb_kind(single) {
+            let leaf = single.rsplit("::").next().unwrap_or(single);
+            if let Some(fb_kind) = builtin_fb_kind(leaf) {
                 return Some(TypeRef::Fb { fb_kind });
             }
-            if self.user_fbs.contains_key(single) {
+            if self.user_fbs.contains_key(leaf) {
                 return Some(TypeRef::Fb {
                     fb_kind: FbKind::User {
-                        fb_name: single.clone(),
+                        fb_name: leaf.to_owned(),
                     },
                 });
             }
-            if self.structs.contains_key(single)
-                || self.enums.contains_key(single)
-                || self.interfaces.contains_key(single)
-                || self.foreign_types.contains(single)
+            if self.structs.contains_key(leaf)
+                || self.enums.contains_key(leaf)
+                || self.interfaces.contains_key(leaf)
+                || self.foreign_types.contains(leaf)
             {
                 return Some(TypeRef::Named {
-                    name: single.clone(),
+                    name: leaf.to_owned(),
                 });
             }
             self.push_err(
@@ -2194,7 +2359,9 @@ impl<'a> Lowerer<'a> {
         let Some(len_expr) = array_len else {
             return Some(base);
         };
-        let Some(len_i128) = eval_const_cpp_int(len_expr, &self.enum_variants) else {
+        let Some(len_i128) =
+            eval_const_cpp_int(len_expr, &self.enum_variants, &self.const_ints)
+        else {
             self.push_err(
                 ErrorCode::ErrArrayBoundsConst,
                 len_expr.span,
@@ -2387,11 +2554,19 @@ impl<'a> Lowerer<'a> {
                     let Some(spec) = ty else {
                         return Vec::new();
                     };
-                    let Some(rty) =
+                    let Some(mut rty) =
                         self.resolve_decl_type(spec, array_len.as_ref(), false, stmt.span)
                     else {
                         return Vec::new();
                     };
+                    if self.current_fb_owner.is_none()
+                        && self
+                            .promoted_time_locals
+                            .get(fn_ctx.pou_name)
+                            .is_some_and(|s| s.contains(name))
+                    {
+                        rty = TypeRef::scalar(ScalarType::Time);
+                    }
                     if let Some(init_e) = initial {
                         if let CppExprKind::Ternary {
                             condition,
@@ -3630,7 +3805,8 @@ impl<'a> Lowerer<'a> {
                         format!("`analogWrite` duty code must be integer, found `{vt}`"),
                     );
                 }
-                if let Some(cval) = eval_const_cpp_int(val_arg, &self.enum_variants)
+                if let Some(cval) =
+                    eval_const_cpp_int(val_arg, &self.enum_variants, &self.const_ints)
                     && !(0..=pwm_max).contains(&cval)
                 {
                     self.push_warn(
@@ -3712,7 +3888,8 @@ impl<'a> Lowerer<'a> {
                 let Some(bits_arg) = args.first() else {
                     return Vec::new();
                 };
-                if let Some(b) = eval_const_cpp_int(bits_arg, &self.enum_variants)
+                if let Some(b) =
+                    eval_const_cpp_int(bits_arg, &self.enum_variants, &self.const_ints)
                     && !(1..=29).contains(&b)
                 {
                     self.push_err(
@@ -4171,6 +4348,16 @@ impl<'a> Lowerer<'a> {
                     .unwrap_or_else(|| name.clone());
             }
             name.clone()
+        } else if let CppExprKind::ScopedIdent { member, .. } = &pin_arg.kind {
+            if self.hardware_by_label.contains_key(member) {
+                return member.clone();
+            }
+            if let Some(v) = eval_const_cpp_int(pin_arg, &self.enum_variants, &self.const_ints)
+                && let Some(port) = resolve_pin_from_int(v, self.ctx)
+            {
+                return self.port_to_label.get(&port).cloned().unwrap_or(port);
+            }
+            member.clone()
         } else if let CppExprKind::IntLit { value, .. } = &pin_arg.kind {
             if let Some(port) = resolve_pin_from_int(*value, self.ctx) {
                 return self.port_to_label.get(&port).cloned().unwrap_or(port);
@@ -4404,8 +4591,7 @@ impl<'a> Lowerer<'a> {
                 }
                 let ty = if let Some(exp) = expected
                     && is_int_like_type(exp)
-                    && !*unsigned
-                    && *long_count == 0
+                    && int_literal_fits_target(*value, *unsigned, exp)
                 {
                     exp.clone()
                 } else {
@@ -4469,7 +4655,16 @@ impl<'a> Lowerer<'a> {
             }
             CppExprKind::ScopedIdent { scope, member } => {
                 let key = format!("{scope}::{member}");
-                if let Some((enum_name, _)) = self.enum_variants.get(&key) {
+                let suffix_key = scope
+                    .rsplit("::")
+                    .next()
+                    .filter(|s| *s != scope)
+                    .map(|s| format!("{s}::{member}"));
+                if let Some((enum_name, _)) = self
+                    .enum_variants
+                    .get(&key)
+                    .or_else(|| suffix_key.as_deref().and_then(|sk| self.enum_variants.get(sk)))
+                {
                     return (
                         Expr::new(ExprKind::Ident(member.clone()), expr.span),
                         Some(TypeRef::Named {
@@ -4505,7 +4700,9 @@ impl<'a> Lowerer<'a> {
                         Some(fty),
                     );
                 }
-                if self.namespace_aliases.contains_key(scope)
+                let root_ns = scope.split("::").next().unwrap_or(scope);
+                if self.namespace_aliases.contains_key(root_ns)
+                    || self.known_namespaces.contains(root_ns)
                     || self.known_namespaces.contains(scope)
                 {
                     let ty = self.resolve_ident_type(member, expr.span, scopes);
@@ -5093,14 +5290,59 @@ impl<'a> Lowerer<'a> {
                     let (ra, rt) = self.lower_expr(right, lt.as_ref(), scopes);
                     (la, lt, ra, rt)
                 };
-                if let (Some(lt), Some(rt)) = (&l_ty, &r_ty)
-                    && !types_compatible_cpp(lt, rt)
-                {
-                    self.push_err(
-                        ErrorCode::ErrTypeMismatch,
-                        span,
-                        format!("cannot compare incompatible types `{lt}` and `{rt}`"),
-                    );
+                let (mut l_asl, mut r_asl) = (l_asl, r_asl);
+                if let (Some(lt), Some(rt)) = (&l_ty, &r_ty) {
+                    if !types_compatible_cpp(lt, rt) {
+                        self.push_err(
+                            ErrorCode::ErrTypeMismatch,
+                            span,
+                            format!("cannot compare incompatible types `{lt}` and `{rt}`"),
+                        );
+                    } else if matches!(
+                        (lt, rt),
+                        (
+                            TypeRef::Scalar {
+                                ty: ScalarType::Lint
+                            },
+                            TypeRef::Scalar {
+                                ty: ScalarType::Udint
+                            }
+                        )
+                    ) {
+                        r_asl = Expr::new(
+                            ExprKind::Call {
+                                callee: "UDINT_TO_LINT".to_owned(),
+                                args: vec![CallArg {
+                                    name: None,
+                                    value: r_asl,
+                                    span: right.span,
+                                }],
+                            },
+                            right.span,
+                        );
+                    } else if matches!(
+                        (lt, rt),
+                        (
+                            TypeRef::Scalar {
+                                ty: ScalarType::Udint
+                            },
+                            TypeRef::Scalar {
+                                ty: ScalarType::Lint
+                            }
+                        )
+                    ) {
+                        l_asl = Expr::new(
+                            ExprKind::Call {
+                                callee: "UDINT_TO_LINT".to_owned(),
+                                args: vec![CallArg {
+                                    name: None,
+                                    value: l_asl,
+                                    span: left.span,
+                                }],
+                            },
+                            left.span,
+                        );
+                    }
                 }
                 (
                     Expr::new(
@@ -5127,6 +5369,14 @@ impl<'a> Lowerer<'a> {
                     let numeric_ok = matches!(
                         lt,
                         TypeRef::Scalar { ty } if ty.is_plain_numeric() || matches!(ty, ScalarType::Code { .. })
+                    ) || matches!(
+                        (lt, op),
+                        (
+                            TypeRef::Scalar {
+                                ty: ScalarType::Time
+                            },
+                            BinaryOp::Add | BinaryOp::Sub
+                        )
                     );
                     if !numeric_ok || !types_compatible_cpp(lt, rt) {
                         self.push_err(
@@ -6059,6 +6309,101 @@ impl<'a> Lowerer<'a> {
         map
     }
 
+    fn compute_time_promotions(&mut self, flat_items: &[&CppTopItem]) {
+        let mut ctx_data = TimePromoState::default();
+
+        for item in flat_items {
+            match item {
+                CppTopItem::GlobalVar {
+                    ty,
+                    name,
+                    array_len,
+                    ..
+                } if array_len.is_none() => {
+                    let word_refs: Vec<&str> = ty.words.iter().map(String::as_str).collect();
+                    if word_refs.len() == 1
+                        && word_refs.first().is_some_and(|w| matches!(*w, "TON" | "TOF" | "TP"))
+                    {
+                        ctx_data.timer_fbs_global.insert(name.clone());
+                    } else if is_time_eligible_cpp_type(&word_refs) {
+                        ctx_data.eligible_globals.insert(name.clone());
+                        if is_sfc_time_var_name(name) {
+                            ctx_data.promoted_globals.insert(name.clone());
+                        }
+                    }
+                }
+                CppTopItem::Function {
+                    return_ty,
+                    name,
+                    params,
+                    body,
+                    ..
+                } => {
+                    let key = fn_time_key(name).to_owned();
+                    let ret_refs: Vec<&str> = return_ty.words.iter().map(String::as_str).collect();
+                    if !return_ty.is_pointer && !return_ty.is_ref && is_time_eligible_cpp_type(&ret_refs) {
+                        ctx_data.eligible_returns.insert(name.clone());
+                    }
+                    let mut p_idx_to_name = Vec::with_capacity(params.len());
+                    for (idx, p) in params.iter().enumerate() {
+                        let p_refs: Vec<&str> = p.ty.words.iter().map(String::as_str).collect();
+                        if p.array_len.is_none() && is_time_eligible_cpp_type(&p_refs) {
+                            ctx_data.eligible_params.insert((name.clone(), idx), p.name.clone());
+                            p_idx_to_name.push(Some(p.name.clone()));
+                        } else {
+                            p_idx_to_name.push(None);
+                        }
+                    }
+                    ctx_data.fn_param_names.insert(name.clone(), p_idx_to_name);
+                    collect_local_time_candidates(body, &key, &mut ctx_data);
+                }
+                CppTopItem::Include { .. }
+                | CppTopItem::DefineConst { .. }
+                | CppTopItem::Struct { .. }
+                | CppTopItem::Class { .. }
+                | CppTopItem::Enum { .. }
+                | CppTopItem::GlobalVar { .. }
+                | CppTopItem::FunctionProto { .. }
+                | CppTopItem::NamespaceBlock { .. }
+                | CppTopItem::NamespaceAlias { .. }
+                | CppTopItem::UsingDirective { .. }
+                | CppTopItem::ForeignDecl { .. } => {}
+            }
+        }
+
+        for _ in 0..16 {
+            let mut changed = false;
+            for item in flat_items {
+                if let CppTopItem::Function { name, body, .. } = item {
+                    let key = fn_time_key(name);
+                    if propagate_time_stmts(body, name, key, &mut ctx_data) {
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        self.promoted_time_globals = ctx_data.promoted_globals;
+        self.promoted_time_locals = ctx_data.promoted_locals;
+        self.promoted_time_returns = ctx_data.promoted_returns;
+        for ((fn_name, idx), _) in ctx_data.promoted_params {
+            self.promoted_time_params.insert((fn_name.clone(), idx));
+            if let Some((params, _)) = self.user_fcs.get_mut(&fn_name)
+                && let Some(param) = params.get_mut(idx)
+            {
+                param.ty = TypeRef::scalar(ScalarType::Time);
+            }
+        }
+        for fn_name in &self.promoted_time_returns {
+            if let Some((_, ret_ty)) = self.user_fcs.get_mut(fn_name) {
+                *ret_ty = TypeRef::scalar(ScalarType::Time);
+            }
+        }
+    }
+
     fn lower_cpp_params(&mut self, params: &[CppParam]) -> Vec<ParamDecl> {
         let mut out = Vec::with_capacity(params.len());
         for p in params {
@@ -6966,26 +7311,34 @@ fn lvalue_to_expr(lval: &LValue) -> Expr {
 fn eval_const_cpp_int(
     expr: &CppExpr,
     enum_variants: &BTreeMap<String, (String, i64)>,
+    const_ints: &BTreeMap<String, i128>,
 ) -> Option<i128> {
     match &expr.kind {
         CppExprKind::IntLit { value, .. } => Some(*value),
         CppExprKind::CharLit(c) => Some(i128::from(u32::from(*c))),
-        CppExprKind::Ident(name) => enum_variants.get(name).map(|(_, v)| i128::from(*v)),
+        CppExprKind::Ident(name) => enum_variants
+            .get(name)
+            .map(|(_, v)| i128::from(*v))
+            .or_else(|| const_ints.get(name).copied()),
         CppExprKind::ScopedIdent { scope, member } => {
             let key = format!("{scope}::{member}");
-            enum_variants.get(&key).map(|(_, v)| i128::from(*v))
+            enum_variants
+                .get(&key)
+                .map(|(_, v)| i128::from(*v))
+                .or_else(|| const_ints.get(&key).copied())
+                .or_else(|| const_ints.get(member).copied())
         }
         CppExprKind::Unary {
             op: UnaryOp::Neg,
             operand,
-        } => eval_const_cpp_int(operand, enum_variants)?.checked_neg(),
+        } => eval_const_cpp_int(operand, enum_variants, const_ints)?.checked_neg(),
         CppExprKind::Unary {
             op: UnaryOp::Pos,
             operand,
-        } => eval_const_cpp_int(operand, enum_variants),
+        } => eval_const_cpp_int(operand, enum_variants, const_ints),
         CppExprKind::Binary { op, left, right } => {
-            let l = eval_const_cpp_int(left, enum_variants)?;
-            let r = eval_const_cpp_int(right, enum_variants)?;
+            let l = eval_const_cpp_int(left, enum_variants, const_ints)?;
+            let r = eval_const_cpp_int(right, enum_variants, const_ints)?;
             match op {
                 BinaryOp::Add => l.checked_add(r),
                 BinaryOp::Sub => l.checked_sub(r),
@@ -7027,6 +7380,497 @@ fn eval_const_cpp_int(
         | CppExprKind::Cast { .. }
         | CppExprKind::Foreign { .. } => None,
     }
+}
+
+fn int_literal_fits_target(value: i128, unsigned: bool, target: &TypeRef) -> bool {
+    let TypeRef::Scalar { ty } = target else {
+        return false;
+    };
+    match ty {
+        ScalarType::Usint | ScalarType::Byte => (0..=i128::from(u8::MAX)).contains(&value),
+        ScalarType::Uint | ScalarType::Word => (0..=i128::from(u16::MAX)).contains(&value),
+        ScalarType::Udint | ScalarType::Dword => (0..=i128::from(u32::MAX)).contains(&value),
+        ScalarType::Ulint | ScalarType::Lword => (0..=i128::from(u64::MAX)).contains(&value),
+        ScalarType::Sint => !unsigned && (i128::from(i8::MIN)..=i128::from(i8::MAX)).contains(&value),
+        ScalarType::Int => !unsigned && (i128::from(i16::MIN)..=i128::from(i16::MAX)).contains(&value),
+        ScalarType::Dint => !unsigned && (i128::from(i32::MIN)..=i128::from(i32::MAX)).contains(&value),
+        ScalarType::Lint => !unsigned && (i128::from(i64::MIN)..=i128::from(i64::MAX)).contains(&value),
+        ScalarType::Bool
+        | ScalarType::Real
+        | ScalarType::Lreal
+        | ScalarType::Time
+        | ScalarType::String { .. }
+        | ScalarType::Template
+        | ScalarType::Analog
+        | ScalarType::Duty
+        | ScalarType::Code { .. } => false,
+    }
+}
+
+#[derive(Default)]
+struct TimePromoState {
+    timer_fbs_global: BTreeSet<String>,
+    timer_fbs_local: BTreeMap<String, BTreeSet<String>>,
+    eligible_globals: BTreeSet<String>,
+    eligible_locals: BTreeMap<String, BTreeSet<String>>,
+    eligible_params: BTreeMap<(String, usize), String>,
+    eligible_returns: BTreeSet<String>,
+    fn_param_names: BTreeMap<String, Vec<Option<String>>>,
+    promoted_globals: BTreeSet<String>,
+    promoted_locals: BTreeMap<String, BTreeSet<String>>,
+    promoted_params: BTreeMap<(String, usize), String>,
+    promoted_returns: BTreeSet<String>,
+}
+
+fn fn_time_key(name: &str) -> &str {
+    match name {
+        "setup" => "OB_STARTUP",
+        "loop" => "OB_MAIN",
+        other => other,
+    }
+}
+
+fn is_sfc_time_var_name(name: &str) -> bool {
+    name == "sfc_scan_dt" || (name.starts_with("sfc_step_") && name.ends_with("_t"))
+}
+
+fn is_time_eligible_cpp_type(words: &[&str]) -> bool {
+    matches!(
+        words,
+        ["uint32_t"]
+            | ["unsigned", "long"]
+            | ["unsigned", "long", "int"]
+            | ["int64_t"]
+            | ["long", "long"]
+            | ["long", "long", "int"]
+    )
+}
+
+fn collect_local_time_candidates(stmts: &[CppStmt], fn_key: &str, st: &mut TimePromoState) {
+    for stmt in stmts {
+        match &stmt.kind {
+            CppStmtKind::LocalVar {
+                ty: Some(spec),
+                name,
+                array_len: None,
+                ..
+            } => {
+                let word_refs: Vec<&str> = spec.words.iter().map(String::as_str).collect();
+                if word_refs.len() == 1
+                    && word_refs.first().is_some_and(|w| matches!(*w, "TON" | "TOF" | "TP"))
+                {
+                    st.timer_fbs_local
+                        .entry(fn_key.to_owned())
+                        .or_default()
+                        .insert(name.clone());
+                } else if is_time_eligible_cpp_type(&word_refs) {
+                    st.eligible_locals
+                        .entry(fn_key.to_owned())
+                        .or_default()
+                        .insert(name.clone());
+                    if is_sfc_time_var_name(name) {
+                        st.promoted_locals
+                            .entry(fn_key.to_owned())
+                            .or_default()
+                            .insert(name.clone());
+                    }
+                }
+            }
+            CppStmtKind::Block { stmts: inner }
+            | CppStmtKind::While { body: inner, .. }
+            | CppStmtKind::DoWhile { body: inner, .. } => {
+                collect_local_time_candidates(inner, fn_key, st);
+            }
+            CppStmtKind::For { body, .. } => collect_local_time_candidates(body, fn_key, st),
+            CppStmtKind::If {
+                then_body,
+                elif_arms,
+                else_body,
+                ..
+            } => {
+                collect_local_time_candidates(then_body, fn_key, st);
+                for (_, b) in elif_arms {
+                    collect_local_time_candidates(b, fn_key, st);
+                }
+                collect_local_time_candidates(else_body, fn_key, st);
+            }
+            CppStmtKind::Switch { cases, default, .. } => {
+                for c in cases {
+                    collect_local_time_candidates(&c.body, fn_key, st);
+                }
+                if let Some(d) = default {
+                    collect_local_time_candidates(d, fn_key, st);
+                }
+            }
+            CppStmtKind::LocalVar { .. }
+            | CppStmtKind::Assign { .. }
+            | CppStmtKind::IncDec { .. }
+            | CppStmtKind::ExprStmt { .. }
+            | CppStmtKind::Break
+            | CppStmtKind::Continue
+            | CppStmtKind::Return { .. }
+            | CppStmtKind::Foreign { .. } => {}
+        }
+    }
+}
+
+fn is_timer_fb_name(name: &str, fn_key: &str, st: &TimePromoState) -> bool {
+    st.timer_fbs_local
+        .get(fn_key)
+        .is_some_and(|s| s.contains(name))
+        || st.timer_fbs_global.contains(name)
+}
+
+fn is_promoted_ident(name: &str, fn_name: &str, fn_key: &str, st: &TimePromoState) -> bool {
+    if st
+        .promoted_locals
+        .get(fn_key)
+        .is_some_and(|s| s.contains(name))
+    {
+        return true;
+    }
+    if st
+        .promoted_params
+        .iter()
+        .any(|((f, _), pname)| f == fn_name && pname == name)
+    {
+        return true;
+    }
+    st.promoted_globals.contains(name)
+}
+
+fn expr_is_time(expr: &CppExpr, fn_name: &str, fn_key: &str, st: &TimePromoState) -> bool {
+    match &expr.kind {
+        CppExprKind::Field { base, field } => {
+            field == "ET"
+                && matches!(&base.kind, CppExprKind::Ident(fb) if is_timer_fb_name(fb, fn_key, st))
+        }
+        CppExprKind::Ident(name) => is_promoted_ident(name, fn_name, fn_key, st),
+        CppExprKind::Call { callee, .. } => st.promoted_returns.contains(callee),
+        CppExprKind::Binary {
+            op: BinaryOp::Add | BinaryOp::Sub,
+            left,
+            right,
+        } => expr_is_time(left, fn_name, fn_key, st) || expr_is_time(right, fn_name, fn_key, st),
+        CppExprKind::Unary {
+            op: UnaryOp::Pos | UnaryOp::Neg,
+            operand,
+        } => expr_is_time(operand, fn_name, fn_key, st),
+        CppExprKind::Ternary {
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            expr_is_time(then_expr, fn_name, fn_key, st)
+                || expr_is_time(else_expr, fn_name, fn_key, st)
+        }
+        CppExprKind::BoolLit(_)
+        | CppExprKind::IntLit { .. }
+        | CppExprKind::FloatLit { .. }
+        | CppExprKind::CharLit(_)
+        | CppExprKind::StringLit(_)
+        | CppExprKind::ScopedIdent { .. }
+        | CppExprKind::Index { .. }
+        | CppExprKind::ScopedCall(_)
+        | CppExprKind::MethodCall { .. }
+        | CppExprKind::DesignatedCall { .. }
+        | CppExprKind::Unary { .. }
+        | CppExprKind::Binary { .. }
+        | CppExprKind::Cast { .. }
+        | CppExprKind::Foreign { .. } => false,
+    }
+}
+
+fn promote_ident(name: &str, fn_name: &str, fn_key: &str, st: &mut TimePromoState) -> bool {
+    if st
+        .eligible_locals
+        .get(fn_key)
+        .is_some_and(|s| s.contains(name))
+    {
+        return st
+            .promoted_locals
+            .entry(fn_key.to_owned())
+            .or_default()
+            .insert(name.to_owned());
+    }
+    let matched_param = st
+        .eligible_params
+        .iter()
+        .find(|((f, _), pname)| f == fn_name && pname.as_str() == name)
+        .map(|((f, idx), pname)| (f.clone(), *idx, pname.clone()));
+    if let Some((f, idx, pname)) = matched_param {
+        return st.promoted_params.insert((f, idx), pname).is_none();
+    }
+    if st.eligible_globals.contains(name) {
+        return st.promoted_globals.insert(name.to_owned());
+    }
+    false
+}
+
+fn mark_time_expr(expr: &CppExpr, fn_name: &str, fn_key: &str, st: &mut TimePromoState) -> bool {
+    match &expr.kind {
+        CppExprKind::Ident(name) => promote_ident(name, fn_name, fn_key, st),
+        CppExprKind::Unary {
+            op: UnaryOp::Pos | UnaryOp::Neg,
+            operand,
+        } => mark_time_expr(operand, fn_name, fn_key, st),
+        CppExprKind::Binary {
+            op: BinaryOp::Add | BinaryOp::Sub,
+            left,
+            right,
+        } => {
+            let a = mark_time_expr(left, fn_name, fn_key, st);
+            let b = mark_time_expr(right, fn_name, fn_key, st);
+            a || b
+        }
+        CppExprKind::Ternary {
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            let a = mark_time_expr(then_expr, fn_name, fn_key, st);
+            let b = mark_time_expr(else_expr, fn_name, fn_key, st);
+            a || b
+        }
+        CppExprKind::Call { callee, .. } => {
+            if st.eligible_returns.contains(callee) {
+                st.promoted_returns.insert(callee.clone())
+            } else {
+                false
+            }
+        }
+        CppExprKind::BoolLit(_)
+        | CppExprKind::IntLit { .. }
+        | CppExprKind::FloatLit { .. }
+        | CppExprKind::CharLit(_)
+        | CppExprKind::StringLit(_)
+        | CppExprKind::ScopedIdent { .. }
+        | CppExprKind::Index { .. }
+        | CppExprKind::Field { .. }
+        | CppExprKind::ScopedCall(_)
+        | CppExprKind::MethodCall { .. }
+        | CppExprKind::DesignatedCall { .. }
+        | CppExprKind::Unary { .. }
+        | CppExprKind::Binary { .. }
+        | CppExprKind::Cast { .. }
+        | CppExprKind::Foreign { .. } => false,
+    }
+}
+
+fn propagate_time_expr(
+    expr: &CppExpr,
+    fn_name: &str,
+    fn_key: &str,
+    st: &mut TimePromoState,
+) -> bool {
+    let mut changed = false;
+    match &expr.kind {
+        CppExprKind::DesignatedCall { callee, fields } => {
+            let is_timer = is_timer_fb_name(callee, fn_key, st);
+            for (fname, fexpr) in fields {
+                if propagate_time_expr(fexpr, fn_name, fn_key, st) {
+                    changed = true;
+                }
+                if is_timer && fname == "PT" && mark_time_expr(fexpr, fn_name, fn_key, st) {
+                    changed = true;
+                }
+            }
+        }
+        CppExprKind::Call { callee, args } => {
+            let is_timer = is_timer_fb_name(callee, fn_key, st);
+            for (idx, a) in args.iter().enumerate() {
+                if propagate_time_expr(a, fn_name, fn_key, st) {
+                    changed = true;
+                }
+                if is_timer && idx == 1 && mark_time_expr(a, fn_name, fn_key, st) {
+                    changed = true;
+                }
+                let param_promoted = st.promoted_params.contains_key(&(callee.clone(), idx));
+                if param_promoted {
+                    if mark_time_expr(a, fn_name, fn_key, st) {
+                        changed = true;
+                    }
+                } else if expr_is_time(a, fn_name, fn_key, st)
+                    && let Some(pname) = st.eligible_params.get(&(callee.clone(), idx)).cloned()
+                    && st
+                        .promoted_params
+                        .insert((callee.clone(), idx), pname)
+                        .is_none()
+                {
+                    changed = true;
+                }
+            }
+        }
+        CppExprKind::Binary { op, left, right } => {
+            if propagate_time_expr(left, fn_name, fn_key, st) {
+                changed = true;
+            }
+            if propagate_time_expr(right, fn_name, fn_key, st) {
+                changed = true;
+            }
+            if matches!(
+                op,
+                BinaryOp::Eq
+                    | BinaryOp::Ne
+                    | BinaryOp::Lt
+                    | BinaryOp::Le
+                    | BinaryOp::Gt
+                    | BinaryOp::Ge
+                    | BinaryOp::Add
+                    | BinaryOp::Sub
+            ) {
+                if expr_is_time(left, fn_name, fn_key, st)
+                    && mark_time_expr(right, fn_name, fn_key, st)
+                {
+                    changed = true;
+                }
+                if expr_is_time(right, fn_name, fn_key, st)
+                    && mark_time_expr(left, fn_name, fn_key, st)
+                {
+                    changed = true;
+                }
+            }
+        }
+        CppExprKind::Ternary {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            changed |= propagate_time_expr(condition, fn_name, fn_key, st);
+            changed |= propagate_time_expr(then_expr, fn_name, fn_key, st);
+            changed |= propagate_time_expr(else_expr, fn_name, fn_key, st);
+        }
+        CppExprKind::Unary { operand, .. } | CppExprKind::Cast { operand, .. } => {
+            changed |= propagate_time_expr(operand, fn_name, fn_key, st);
+        }
+        CppExprKind::Index { base, index } => {
+            changed |= propagate_time_expr(base, fn_name, fn_key, st);
+            changed |= propagate_time_expr(index, fn_name, fn_key, st);
+        }
+        CppExprKind::Field { base, .. } => {
+            changed |= propagate_time_expr(base, fn_name, fn_key, st);
+        }
+        CppExprKind::ScopedCall(sc) => {
+            for a in &sc.args {
+                changed |= propagate_time_expr(a, fn_name, fn_key, st);
+            }
+        }
+        CppExprKind::MethodCall { receiver, args, .. } => {
+            changed |= propagate_time_expr(receiver, fn_name, fn_key, st);
+            for a in args {
+                changed |= propagate_time_expr(a, fn_name, fn_key, st);
+            }
+        }
+        CppExprKind::BoolLit(_)
+        | CppExprKind::IntLit { .. }
+        | CppExprKind::FloatLit { .. }
+        | CppExprKind::CharLit(_)
+        | CppExprKind::StringLit(_)
+        | CppExprKind::Ident(_)
+        | CppExprKind::ScopedIdent { .. }
+        | CppExprKind::Foreign { .. } => {}
+    }
+    changed
+}
+
+fn propagate_time_stmts(
+    stmts: &[CppStmt],
+    fn_name: &str,
+    fn_key: &str,
+    st: &mut TimePromoState,
+) -> bool {
+    let mut changed = false;
+    for stmt in stmts {
+        match &stmt.kind {
+            CppStmtKind::LocalVar {
+                name,
+                initial: Some(init),
+                ..
+            } => {
+                changed |= propagate_time_expr(init, fn_name, fn_key, st);
+                if is_promoted_ident(name, fn_name, fn_key, st) {
+                    changed |= mark_time_expr(init, fn_name, fn_key, st);
+                } else if expr_is_time(init, fn_name, fn_key, st) {
+                    changed |= promote_ident(name, fn_name, fn_key, st);
+                }
+            }
+            CppStmtKind::Assign { target, value, .. } => {
+                changed |= propagate_time_expr(target, fn_name, fn_key, st);
+                changed |= propagate_time_expr(value, fn_name, fn_key, st);
+                if expr_is_time(target, fn_name, fn_key, st) {
+                    changed |= mark_time_expr(value, fn_name, fn_key, st);
+                }
+                if expr_is_time(value, fn_name, fn_key, st) {
+                    changed |= mark_time_expr(target, fn_name, fn_key, st);
+                }
+            }
+            CppStmtKind::Return { value: Some(val) } => {
+                changed |= propagate_time_expr(val, fn_name, fn_key, st);
+                if st.promoted_returns.contains(fn_name) {
+                    changed |= mark_time_expr(val, fn_name, fn_key, st);
+                } else if expr_is_time(val, fn_name, fn_key, st)
+                    && st.eligible_returns.contains(fn_name)
+                {
+                    changed |= st.promoted_returns.insert(fn_name.to_owned());
+                }
+            }
+            CppStmtKind::ExprStmt { expr } => {
+                changed |= propagate_time_expr(expr, fn_name, fn_key, st);
+            }
+            CppStmtKind::Block { stmts: inner }
+            | CppStmtKind::While { body: inner, .. }
+            | CppStmtKind::DoWhile { body: inner, .. } => {
+                if let CppStmtKind::While { condition, .. }
+                | CppStmtKind::DoWhile { condition, .. } = &stmt.kind
+                {
+                    changed |= propagate_time_expr(condition, fn_name, fn_key, st);
+                }
+                changed |= propagate_time_stmts(inner, fn_name, fn_key, st);
+            }
+            CppStmtKind::If {
+                condition,
+                then_body,
+                elif_arms,
+                else_body,
+            } => {
+                changed |= propagate_time_expr(condition, fn_name, fn_key, st);
+                changed |= propagate_time_stmts(then_body, fn_name, fn_key, st);
+                for (c, b) in elif_arms {
+                    changed |= propagate_time_expr(c, fn_name, fn_key, st);
+                    changed |= propagate_time_stmts(b, fn_name, fn_key, st);
+                }
+                changed |= propagate_time_stmts(else_body, fn_name, fn_key, st);
+            }
+            CppStmtKind::For {
+                condition, body, ..
+            } => {
+                if let Some(c) = condition {
+                    changed |= propagate_time_expr(c, fn_name, fn_key, st);
+                }
+                changed |= propagate_time_stmts(body, fn_name, fn_key, st);
+            }
+            CppStmtKind::Switch {
+                scrutinee,
+                cases,
+                default,
+            } => {
+                changed |= propagate_time_expr(scrutinee, fn_name, fn_key, st);
+                for c in cases {
+                    changed |= propagate_time_stmts(&c.body, fn_name, fn_key, st);
+                }
+                if let Some(d) = default {
+                    changed |= propagate_time_stmts(d, fn_name, fn_key, st);
+                }
+            }
+            CppStmtKind::LocalVar { .. }
+            | CppStmtKind::IncDec { .. }
+            | CppStmtKind::Break
+            | CppStmtKind::Continue
+            | CppStmtKind::Return { value: None }
+            | CppStmtKind::Foreign { .. } => {}
+        }
+    }
+    changed
 }
 
 fn eval_const_asl_int(expr: &Expr) -> Option<i128> {

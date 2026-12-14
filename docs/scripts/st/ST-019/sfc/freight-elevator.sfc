@@ -1,0 +1,261 @@
+(* Six-floor freight lift logical I/O, circular FIFO buffer, and SFC_CHART OB_MAIN. *)
+VAR_GLOBAL
+    NowMs : DINT := 0;
+    CallRequest : BOOL := FALSE;
+    CallFloor : DINT := 0;
+    CallFromCabin : BOOL := FALSE;
+    CabinKey1 : BOOL := FALSE;
+    CabinKey2 : BOOL := FALSE;
+    CurrentFloor : DINT := 5;
+    FloorAligned : BOOL := TRUE;
+    DoorClosed : BOOL := TRUE;
+    DoorLocked : BOOL := TRUE;
+    DoorOpen : BOOL := FALSE;
+    DoorObstruction : BOOL := FALSE;
+    MainsPowerOK : BOOL := TRUE;
+    EmergencyStop : BOOL := TRUE;
+    ResetPB : BOOL := FALSE;
+
+    State : DINT := 0;
+    TargetFloor : DINT := -1;
+    Queue : ARRAY[0..7] OF DINT;
+    QueueHead : DINT := 0;
+    QueueTail : DINT := 0;
+    QueueCount : DINT := 0;
+    LastCallResult : DINT := 0;
+    DwellStartedMs : DINT := 0;
+    PrevCall : BOOL := FALSE;
+    PrevReset : BOOL := FALSE;
+    FaultLatched : BOOL := FALSE;
+    PowerFailLight : BOOL := FALSE;
+    ForcedDoorAlarm : BOOL := FALSE;
+    FaultLight : BOOL := FALSE;
+    MotorUp : BOOL := FALSE;
+    MotorDown : BOOL := FALSE;
+    SafetyBrake : BOOL := TRUE;
+    DoorOpenCmd : BOOL := FALSE;
+    DoorCloseCmd : BOOL := FALSE;
+    DoorLockCmd : BOOL := FALSE;
+END_VAR
+
+(* Insert a floor ID into the fixed eight-slot circular FIFO. *)
+FUNCTION QueueInsert : DINT
+    VAR_INPUT FloorId : DINT; AuthorizedZero : BOOL; END_VAR
+    VAR_TEMP Index : DINT; Slot : DINT; END_VAR
+    IF (FloorId < 0) OR (FloorId > 5) THEN
+        RETURN 2;
+    END_IF;
+    IF (FloorId = 0) AND (NOT AuthorizedZero) THEN
+        RETURN 3;
+    END_IF;
+    IF (FloorId = TargetFloor) OR (FloorId = CurrentFloor) THEN
+        RETURN 1;
+    END_IF;
+    FOR Index := 0 TO QueueCount - 1 DO
+        Slot := (QueueHead + Index) MOD 8;
+        IF Queue[Slot] = FloorId THEN
+            RETURN 1;
+        END_IF;
+    END_FOR;
+    IF QueueCount >= 8 THEN
+        RETURN 4;
+    END_IF;
+    Queue[QueueTail] := FloorId;
+    QueueTail := (QueueTail + 1) MOD 8;
+    QueueCount := QueueCount + 1;
+    RETURN 0;
+END_FUNCTION
+
+(* Remove the oldest queued floor ID. *)
+FUNCTION QueueTake : DINT
+    VAR_TEMP Oldest : DINT; END_VAR
+    IF QueueCount = 0 THEN
+        RETURN -1;
+    END_IF;
+    Oldest := Queue[QueueHead];
+    QueueHead := (QueueHead + 1) MOD 8;
+    QueueCount := QueueCount - 1;
+    RETURN Oldest;
+END_FUNCTION
+
+(* Remove every pending restricted-floor call when either key is revoked. *)
+FUNCTION QueueCancelZero : BOOL
+    VAR_TEMP
+        Index : DINT;
+        ReadSlot : DINT;
+        WriteSlot : DINT;
+        Kept : DINT;
+    END_VAR
+    Kept := 0;
+    FOR Index := 0 TO QueueCount - 1 DO
+        ReadSlot := (QueueHead + Index) MOD 8;
+        IF Queue[ReadSlot] <> 0 THEN
+            WriteSlot := (QueueHead + Kept) MOD 8;
+            Queue[WriteSlot] := Queue[ReadSlot];
+            Kept := Kept + 1;
+        END_IF;
+    END_FOR;
+    QueueCount := Kept;
+    QueueTail := (QueueHead + Kept) MOD 8;
+    RETURN TRUE;
+END_FUNCTION
+
+(* Empty the buffer after a safety fault. *)
+FUNCTION QueueClear : BOOL
+    VAR_TEMP Index : DINT; END_VAR
+    FOR Index := 0 TO 7 DO
+        Queue[Index] := -1;
+    END_FOR;
+    QueueHead := 0;
+    QueueTail := 0;
+    QueueCount := 0;
+    RETURN TRUE;
+END_FUNCTION
+
+(* Run one deterministic freight elevator scan and return State. *)
+FUNCTION StepFreightElevator : DINT
+    VAR_TEMP
+        CallEdge : BOOL;
+        ResetEdge : BOOL;
+        BufferDone : BOOL;
+        SafetyReady : BOOL;
+    END_VAR
+    CallEdge := CallRequest AND (NOT PrevCall);
+    ResetEdge := ResetPB AND (NOT PrevReset);
+    PrevCall := CallRequest;
+    PrevReset := ResetPB;
+    SafetyReady := MainsPowerOK AND EmergencyStop AND FloorAligned AND
+                   DoorClosed AND DoorLocked AND (NOT DoorObstruction);
+
+    IF NOT MainsPowerOK THEN
+        PowerFailLight := TRUE;
+        FaultLatched := TRUE;
+    END_IF;
+    IF NOT EmergencyStop THEN
+        FaultLatched := TRUE;
+    END_IF;
+    IF ((State = 0) OR (State = 1)) AND ((NOT DoorClosed) OR (NOT DoorLocked) OR DoorOpen) THEN
+        ForcedDoorAlarm := TRUE;
+        FaultLatched := TRUE;
+    END_IF;
+
+    IF FaultLatched THEN
+        State := 5;
+        TargetFloor := -1;
+        BufferDone := QueueClear();
+        IF ResetEdge AND SafetyReady THEN
+            FaultLatched := FALSE;
+            ForcedDoorAlarm := FALSE;
+            PowerFailLight := FALSE;
+            State := 0;
+        END_IF;
+    ELSE
+        IF (NOT CabinKey1) OR (NOT CabinKey2) THEN
+            BufferDone := QueueCancelZero();
+            IF (State = 0) AND (TargetFloor = 0) THEN
+                TargetFloor := -1;
+            END_IF;
+        END_IF;
+        IF CallEdge THEN
+            LastCallResult := QueueInsert(CallFloor, CallFromCabin AND CabinKey1 AND CabinKey2);
+            IF LastCallResult = 2 THEN
+                FaultLight := TRUE;
+            END_IF;
+        END_IF;
+        IF State = 0 THEN
+            IF TargetFloor = -1 THEN
+                TargetFloor := QueueTake();
+            END_IF;
+            IF (TargetFloor = 0) AND ((NOT CabinKey1) OR (NOT CabinKey2)) THEN
+                TargetFloor := -1;
+            END_IF;
+            IF TargetFloor >= 0 THEN
+                IF TargetFloor = CurrentFloor THEN
+                    State := 2;
+                ELSIF SafetyReady THEN
+                    State := 1;
+                END_IF;
+            END_IF;
+        ELSIF State = 1 THEN
+            IF FloorAligned AND (CurrentFloor = TargetFloor) THEN
+                State := 2;
+                TargetFloor := -1;
+            END_IF;
+        ELSIF State = 2 THEN
+            IF DoorOpen THEN
+                State := 3;
+                DwellStartedMs := NowMs;
+            END_IF;
+        ELSIF State = 3 THEN
+            IF (NowMs - DwellStartedMs) >= 1000 THEN
+                State := 4;
+            END_IF;
+        ELSIF State = 4 THEN
+            IF DoorObstruction THEN
+                State := 2;
+            ELSIF DoorClosed AND DoorLocked THEN
+                State := 0;
+            END_IF;
+        END_IF;
+    END_IF;
+
+    SafetyBrake := (State <> 1) OR (NOT MainsPowerOK) OR (NOT EmergencyStop) OR
+                   (NOT DoorClosed) OR (NOT DoorLocked) OR DoorObstruction;
+    MotorUp := (State = 1) AND (CurrentFloor < TargetFloor) AND (NOT SafetyBrake) AND
+               DoorClosed AND DoorLocked AND (NOT DoorObstruction) AND MainsPowerOK AND EmergencyStop;
+    MotorDown := (State = 1) AND (CurrentFloor > TargetFloor) AND (NOT SafetyBrake) AND
+                 DoorClosed AND DoorLocked AND (NOT DoorObstruction) AND MainsPowerOK AND EmergencyStop AND (NOT MotorUp);
+    DoorOpenCmd := (State = 2) AND MainsPowerOK AND EmergencyStop;
+    DoorCloseCmd := (State = 4) AND (NOT DoorObstruction) AND MainsPowerOK AND EmergencyStop;
+    DoorLockCmd := DoorCloseCmd;
+    FaultLight := FaultLatched OR (LastCallResult = 2);
+    RETURN State;
+END_FUNCTION
+
+SFC_CHART OB_MAIN (STABILITY := FALSE)
+    INITIAL_STEP Idle:
+        N: { State := StepFreightElevator(); }
+    END_STEP
+    STEP Moving:
+        N: { State := StepFreightElevator(); }
+    END_STEP
+    STEP Opening:
+        N: { State := StepFreightElevator(); }
+    END_STEP
+    STEP Dwell:
+        N: { State := StepFreightElevator(); }
+    END_STEP
+    STEP Closing:
+        N: { State := StepFreightElevator(); }
+    END_STEP
+    STEP Fault:
+        N: { State := StepFreightElevator(); }
+    END_STEP
+
+    TRANSITION StartTravel FROM Idle TO Moving := State = 1;
+    END_TRANSITION
+    TRANSITION AlreadyAtFloor FROM Idle TO Opening := State = 2;
+    END_TRANSITION
+    TRANSITION Arrived FROM Moving TO Opening := State = 2;
+    END_TRANSITION
+    TRANSITION FullyOpen FROM Opening TO Dwell := State = 3;
+    END_TRANSITION
+    TRANSITION DwellElapsed FROM Dwell TO Closing := State = 4;
+    END_TRANSITION
+    TRANSITION Obstructed FROM Closing TO Opening := State = 2;
+    END_TRANSITION
+    TRANSITION Closed FROM Closing TO Idle := State = 0;
+    END_TRANSITION
+    TRANSITION FaultIdle FROM Idle TO Fault := State = 5;
+    END_TRANSITION
+    TRANSITION FaultMoving FROM Moving TO Fault := State = 5;
+    END_TRANSITION
+    TRANSITION FaultOpening FROM Opening TO Fault := State = 5;
+    END_TRANSITION
+    TRANSITION FaultDwell FROM Dwell TO Fault := State = 5;
+    END_TRANSITION
+    TRANSITION FaultClosing FROM Closing TO Fault := State = 5;
+    END_TRANSITION
+    TRANSITION ResetFault FROM Fault TO Idle := State = 0;
+    END_TRANSITION
+END_SFC_CHART

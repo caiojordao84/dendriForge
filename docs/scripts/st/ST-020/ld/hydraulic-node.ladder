@@ -1,0 +1,222 @@
+(* Logical I/O, circular sliding-window buffers, and diagnostics for ST-020 hydraulic sensor node. *)
+VAR_GLOBAL
+    NowMs (st_0001) : DINT := 0;
+    ResetCmd (st_0002) : BOOL := false;
+    RawTemp (st_0003) : DINT := 450;
+    RawPress (st_0004) : DINT := 1200;
+    RawCurr (st_0005) : DINT := 800;
+
+    LastSampleMs (st_0006) : DINT := -20;
+    SampledThisScan (st_0007) : BOOL := false;
+
+    TempAvg (st_0008) : DINT := 0;
+    TempC (st_0009) : DINT := 0;
+    TempCount (st_0010) : DINT := 0;
+    TempLowAlarm (st_0011) : BOOL := false;
+    TempHighAlarm (st_0012) : BOOL := false;
+    TempFault (st_0013) : BOOL := false;
+
+    PressAvg (st_0014) : DINT := 0;
+    PressBar (st_0015) : DINT := 0;
+    PressCount (st_0016) : DINT := 0;
+    PressLowAlarm (st_0017) : BOOL := false;
+    PressHighAlarm (st_0018) : BOOL := false;
+    PressFault (st_0019) : BOOL := false;
+
+    CurrAvg (st_0020) : DINT := 0;
+    CurrA (st_0021) : DINT := 0;
+    CurrCount (st_0022) : DINT := 0;
+    CurrLowAlarm (st_0023) : BOOL := false;
+    CurrHighAlarm (st_0024) : BOOL := false;
+    CurrFault (st_0025) : BOOL := false;
+
+    AnyProcessAlarm (st_0026) : BOOL := false;
+    AnySensorFault (st_0027) : BOOL := false;
+
+    WinBuf (st_0028) : ARRAY[12] OF DINT;
+    WinHead (st_0029) : ARRAY[3] OF DINT;
+    WinCount (st_0030) : ARRAY[3] OF DINT;
+    WinSum (st_0031) : ARRAY[3] OF DINT;
+END_VAR
+
+(* Compute elapsed milliseconds since last sample. *)
+STRUCTURED_POU CalcElapsedMs (st_0032) KIND FC : DINT
+    VAR_INPUT
+        CurMs : DINT;
+        PrevMs : DINT;
+    END_VAR
+    BEGIN
+        #st_0033: RETURN CurMs - PrevMs;
+END_STRUCTURED_POU
+
+(* Copy a typed DINT value for Ladder transitions. *)
+STRUCTURED_POU CopyDint (st_0034) KIND FC : DINT
+    VAR_INPUT
+        Val : DINT;
+    END_VAR
+    BEGIN
+        #st_0035: RETURN Val;
+END_STRUCTURED_POU
+
+(* Compute integer rational engineering scale: (avg * num) / den. *)
+STRUCTURED_POU ScaleRational (st_0036) KIND FC : DINT
+    VAR_INPUT
+        RawAvg : DINT;
+        Num : DINT;
+        Den : DINT;
+    END_VAR
+    BEGIN
+        #st_0038: IF Den == 0 THEN
+            #st_0037: RETURN 0;
+        END_IF;
+        #st_0039: RETURN (RawAvg * Num) / Den;
+END_STRUCTURED_POU
+
+(* Push one valid sample into circular buffer ChIdx (0..2) and return integer sliding average. *)
+STRUCTURED_POU PushChannelSample (st_0040) KIND FC : DINT
+    VAR_INPUT
+        ChIdx : DINT;
+        RawVal : DINT;
+    END_VAR
+    VAR_TEMP
+        Slot (st_0041) : DINT;
+        OldVal (st_0042) : DINT;
+        HeadVal (st_0043) : DINT;
+        CntVal (st_0044) : DINT;
+        SumVal (st_0045) : DINT;
+    END_VAR
+    BEGIN
+        #st_0046: HeadVal := WinHead[ChIdx];
+        #st_0047: CntVal := WinCount[ChIdx];
+        #st_0048: SumVal := WinSum[ChIdx];
+        #st_0049: Slot := ChIdx * 4 + HeadVal;
+        #st_0050: OldVal := WinBuf[Slot];
+        #st_0051: WinBuf[Slot] := RawVal;
+        #st_0054: IF CntVal < 4 THEN
+            #st_0052: SumVal := SumVal + RawVal;
+            #st_0053: CntVal := CntVal + 1;
+        ELSE
+            #st_0055: SumVal := SumVal - OldVal + RawVal;
+        END_IF;
+        #st_0056: HeadVal := (HeadVal + 1) MOD 4;
+        #st_0057: WinHead[ChIdx] := HeadVal;
+        #st_0058: WinCount[ChIdx] := CntVal;
+        #st_0059: WinSum[ChIdx] := SumVal;
+        #st_0060: RETURN SumVal / CntVal;
+END_STRUCTURED_POU
+
+(* Read active sample count for channel ChIdx (0..2). *)
+STRUCTURED_POU GetChannelCount (st_0061) KIND FC : DINT
+    VAR_INPUT
+        ChIdx : DINT;
+    END_VAR
+    BEGIN
+        #st_0062: RETURN WinCount[ChIdx];
+END_STRUCTURED_POU
+
+(* Clear all circular window buffers and restart sampling clock from CurMs. *)
+STRUCTURED_POU ClearWindowBuffers (st_0063) KIND FC : DINT
+    VAR_INPUT
+        CurMs : DINT;
+    END_VAR
+    VAR_TEMP
+        Ch (st_0064) : DINT;
+        Slot (st_0065) : DINT;
+    END_VAR
+    BEGIN
+        #st_0066: FOR Ch := 0 TO 2 BY 1 DO
+            #st_0067: WinHead[Ch] := 0;
+            #st_0068: WinCount[Ch] := 0;
+            #st_0069: WinSum[Ch] := 0;
+        END_FOR;
+        #st_0070: FOR Slot := 0 TO 11 BY 1 DO
+            #st_0071: WinBuf[Slot] := 0;
+        END_FOR;
+        #st_0072: LastSampleMs := CurMs;
+        #st_0073: RETURN 0;
+END_STRUCTURED_POU
+
+NETWORK OB_MAIN
+    VAR
+        ElapsedMs : DINT := 0;
+        SampleDue : BOOL := false;
+        TempRawBad : BOOL := false;
+        PressRawBad : BOOL := false;
+        CurrRawBad : BOOL := false;
+        DummyVal : DINT := 0;
+    END_VAR
+
+    RUNG 1 (reset_buffers): | | ResetCmd @(0,0) -- CALL ClearWindowBuffers (NowMs) => DummyVal @(0,1);
+    RUNG 2 (reset_temp_outputs):
+        | | ResetCmd @(0,0) -- CALL CopyDint (0) => TempAvg @(0,1) -- CALL CopyDint (0) => TempC @(0,2) --
+        CALL CopyDint (0) => TempCount @(0,3) -- (R) TempFault @(0,4);
+    RUNG 3 (reset_press_outputs):
+        | | ResetCmd @(0,0) -- CALL CopyDint (0) => PressAvg @(0,1) -- CALL CopyDint (0) => PressBar @(0,2) --
+        CALL CopyDint (0) => PressCount @(0,3) -- (R) PressFault @(0,4);
+    RUNG 4 (reset_curr_outputs):
+        | | ResetCmd @(0,0) -- CALL CopyDint (0) => CurrAvg @(0,1) -- CALL CopyDint (0) => CurrA @(0,2) --
+        CALL CopyDint (0) => CurrCount @(0,3) -- (R) CurrFault @(0,4);
+    RUNG 5 (elapsed_time): |/| ResetCmd @(0,0) -- CALL CalcElapsedMs (NowMs, LastSampleMs) => ElapsedMs @(0,1);
+    RUNG 6 (sample_gate): |/| ResetCmd @(0,0) -- CMP GE(ElapsedMs, 20) @(0,1) -- ( ) SampleDue @(0,2);
+
+    RUNG 7 (temp_range_fault):
+        | | SampleDue @(0,0) --
+        BRANCH @(0,1) { CMP LT(RawTemp, 0) @(0,1) || CMP GT(RawTemp, 1200) @(1,1) } --
+        ( ) TempRawBad @(0,2);
+    RUNG 8 (temp_fault_set): | | SampleDue @(0,0) -- | | TempRawBad @(0,1) -- (S) TempFault @(0,2);
+    RUNG 9 (temp_fault_clear): | | SampleDue @(0,0) -- |/| TempRawBad @(0,1) -- (R) TempFault @(0,2);
+    RUNG 10 (temp_sample_push):
+        | | SampleDue @(0,0) -- |/| TempRawBad @(0,1) --
+        CALL PushChannelSample (0, RawTemp) => TempAvg @(0,2) --
+        CALL GetChannelCount (0) => TempCount @(0,3) --
+        CALL ScaleRational (TempAvg, 1, 10) => TempC @(0,4);
+
+    RUNG 11 (press_range_fault):
+        | | SampleDue @(0,0) --
+        BRANCH @(0,1) { CMP LT(RawPress, 0) @(0,1) || CMP GT(RawPress, 2500) @(1,1) } --
+        ( ) PressRawBad @(0,2);
+    RUNG 12 (press_fault_set): | | SampleDue @(0,0) -- | | PressRawBad @(0,1) -- (S) PressFault @(0,2);
+    RUNG 13 (press_fault_clear): | | SampleDue @(0,0) -- |/| PressRawBad @(0,1) -- (R) PressFault @(0,2);
+    RUNG 14 (press_sample_push):
+        | | SampleDue @(0,0) -- |/| PressRawBad @(0,1) --
+        CALL PushChannelSample (1, RawPress) => PressAvg @(0,2) --
+        CALL GetChannelCount (1) => PressCount @(0,3) --
+        CALL ScaleRational (PressAvg, 1, 10) => PressBar @(0,4);
+
+    RUNG 15 (curr_range_fault):
+        | | SampleDue @(0,0) --
+        BRANCH @(0,1) { CMP LT(RawCurr, 0) @(0,1) || CMP GT(RawCurr, 2500) @(1,1) } --
+        ( ) CurrRawBad @(0,2);
+    RUNG 16 (curr_fault_set): | | SampleDue @(0,0) -- | | CurrRawBad @(0,1) -- (S) CurrFault @(0,2);
+    RUNG 17 (curr_fault_clear): | | SampleDue @(0,0) -- |/| CurrRawBad @(0,1) -- (R) CurrFault @(0,2);
+    RUNG 18 (curr_sample_push):
+        | | SampleDue @(0,0) -- |/| CurrRawBad @(0,1) --
+        CALL PushChannelSample (2, RawCurr) => CurrAvg @(0,2) --
+        CALL GetChannelCount (2) => CurrCount @(0,3) --
+        CALL ScaleRational (CurrAvg, 1, 100) => CurrA @(0,4);
+
+    RUNG 19 (temp_low_alarm): CMP GT(TempCount, 0) @(0,0) -- CMP LE(TempAvg, 150) @(0,1) -- ( ) TempLowAlarm @(0,2);
+    RUNG 20 (temp_high_alarm): CMP GT(TempCount, 0) @(0,0) -- CMP GE(TempAvg, 750) @(0,1) -- ( ) TempHighAlarm @(0,2);
+    RUNG 21 (press_low_alarm): CMP GT(PressCount, 0) @(0,0) -- CMP LE(PressAvg, 500) @(0,1) -- ( ) PressLowAlarm @(0,2);
+    RUNG 22 (press_high_alarm): CMP GT(PressCount, 0) @(0,0) -- CMP GE(PressAvg, 2000) @(0,1) -- ( ) PressHighAlarm @(0,2);
+    RUNG 23 (curr_low_alarm): CMP GT(CurrCount, 0) @(0,0) -- CMP LE(CurrAvg, 100) @(0,1) -- ( ) CurrLowAlarm @(0,2);
+    RUNG 24 (curr_high_alarm): CMP GT(CurrCount, 0) @(0,0) -- CMP GE(CurrAvg, 1500) @(0,1) -- ( ) CurrHighAlarm @(0,2);
+
+    RUNG 25 (any_process_alarm):
+        BRANCH @(0,0) {
+            | | TempLowAlarm @(0,0) ||
+            | | TempHighAlarm @(1,0) ||
+            | | PressLowAlarm @(2,0) ||
+            | | PressHighAlarm @(3,0) ||
+            | | CurrLowAlarm @(4,0) ||
+            | | CurrHighAlarm @(5,0)
+        } -- ( ) AnyProcessAlarm @(0,1);
+    RUNG 26 (any_sensor_fault):
+        BRANCH @(0,0) {
+            | | TempFault @(0,0) ||
+            | | PressFault @(1,0) ||
+            | | CurrFault @(2,0)
+        } -- ( ) AnySensorFault @(0,1);
+    RUNG 27 (commit_sample_time): | | SampleDue @(0,0) -- CALL CopyDint (NowMs) => LastSampleMs @(0,1);
+    RUNG 28 (sample_flag_coil): | | SampleDue @(0,0) -- ( ) SampledThisScan @(0,1);
+END_NETWORK

@@ -1,0 +1,223 @@
+(* Portable multi-profile ramp, channel capacity guard, and safe reversal in Ladder for ST-027. *)
+VAR_GLOBAL
+    ProfileId (st_0001) : DINT := 0;
+    NowMs (st_0002) : DINT := 0;
+    EnableCmd (st_0003) : BOOL := false;
+    DirReq (st_0004) : BOOL := false;
+    RawAdc (st_0005) : DINT := 0;
+    PwmChannel (st_0006) : DINT := 0;
+    FaultIn (st_0007) : BOOL := false;
+    ResetCmd (st_0008) : BOOL := false;
+
+    AdcMax (st_0009) : DINT := 1023;
+    PwmMax (st_0010) : DINT := 255;
+    PwmFreqHz (st_0011) : DINT := 490;
+    MaxChannels (st_0012) : DINT := 6;
+
+    LastTickMs (st_0013) : DINT := -10;
+    TargetPermille (st_0014) : DINT := 0;
+    CurrentPermille (st_0015) : DINT := 0;
+    ActiveDir (st_0016) : BOOL := false;
+    RawPwm (st_0017) : DINT := 0;
+    DriveEnabled (st_0018) : BOOL := false;
+    ChannelFault (st_0019) : BOOL := false;
+    AdcFault (st_0020) : BOOL := false;
+    FaultLatched (st_0021) : BOOL := false;
+    FaultLight (st_0022) : BOOL := false;
+    ReversingWait (st_0023) : BOOL := false;
+    PrevReset (st_0024) : BOOL := false;
+END_VAR
+
+STRUCTURED_POU CopyDint (st_0025) KIND FC : DINT
+    VAR_INPUT Val : DINT; END_VAR
+    BEGIN
+        #st_0026: RETURN Val;
+END_STRUCTURED_POU
+
+STRUCTURED_POU CopyBool (st_0027) KIND FC : BOOL
+    VAR_INPUT Val : BOOL; END_VAR
+    BEGIN
+        #st_0028: RETURN Val;
+END_STRUCTURED_POU
+
+STRUCTURED_POU CalcElapsedMs (st_0029) KIND FC : DINT
+    VAR_INPUT CurMs : DINT; RefMs : DINT; END_VAR
+    BEGIN
+        #st_0030: RETURN CurMs - RefMs;
+END_STRUCTURED_POU
+
+STRUCTURED_POU ProfileAdcMax (st_0031) KIND FC : DINT
+    VAR_INPUT Prof : DINT; END_VAR
+    BEGIN
+        #st_0033: IF Prof == 0 THEN
+            #st_0032: RETURN 1023;
+        END_IF;
+        #st_0034: RETURN 4095;
+END_STRUCTURED_POU
+
+STRUCTURED_POU ProfilePwmMax (st_0035) KIND FC : DINT
+    VAR_INPUT Prof : DINT; END_VAR
+    BEGIN
+        #st_0037: IF Prof == 0 THEN
+            #st_0036: RETURN 255;
+        ELSIF Prof == 1 THEN
+            #st_0038: RETURN 1023;
+        END_IF;
+        #st_0039: RETURN 4095;
+END_STRUCTURED_POU
+
+STRUCTURED_POU ProfilePwmFreq (st_0040) KIND FC : DINT
+    VAR_INPUT Prof : DINT; END_VAR
+    BEGIN
+        #st_0042: IF Prof == 0 THEN
+            #st_0041: RETURN 490;
+        ELSIF Prof == 1 THEN
+            #st_0043: RETURN 5000;
+        END_IF;
+        #st_0044: RETURN 20000;
+END_STRUCTURED_POU
+
+STRUCTURED_POU ProfileMaxChannels (st_0045) KIND FC : DINT
+    VAR_INPUT Prof : DINT; END_VAR
+    BEGIN
+        #st_0047: IF Prof == 0 THEN
+            #st_0046: RETURN 6;
+        END_IF;
+        #st_0048: RETURN 16;
+END_STRUCTURED_POU
+
+STRUCTURED_POU AdcToPermille (st_0049) KIND FC : DINT
+    VAR_INPUT RawVal : DINT; MaxAdc : DINT; END_VAR
+    VAR_TEMP Pm (st_0050) : DINT; END_VAR
+    BEGIN
+        #st_0052: IF MaxAdc <= 0 THEN
+            #st_0051: RETURN 0;
+        END_IF;
+        #st_0053: Pm := ((RawVal * 1000) + (MaxAdc / 2)) / MaxAdc;
+        #st_0057: IF Pm < 50 THEN
+            #st_0054: Pm := 0;
+        ELSIF Pm > 1000 THEN
+            #st_0056: Pm := 1000;
+        END_IF;
+        #st_0058: RETURN Pm;
+END_STRUCTURED_POU
+
+STRUCTURED_POU PermilleToPwm (st_0059) KIND FC : DINT
+    VAR_INPUT Pm : DINT; MaxPwm : DINT; END_VAR
+    BEGIN
+        #st_0061: IF Pm <= 0 THEN
+            #st_0060: RETURN 0;
+        END_IF;
+        #st_0063: IF Pm >= 1000 THEN
+            #st_0062: RETURN MaxPwm;
+        END_IF;
+        #st_0064: RETURN ((Pm * MaxPwm) + 500) / 1000;
+END_STRUCTURED_POU
+
+STRUCTURED_POU RampPermilleStep (st_0065) KIND FC : DINT
+    VAR_INPUT CurPm : DINT; GoalPm : DINT; END_VAR
+    BEGIN
+        #st_0071: IF CurPm < GoalPm THEN
+            #st_0067: IF (GoalPm - CurPm) > 100 THEN
+                #st_0066: RETURN CurPm + 100;
+            ELSE
+                #st_0068: RETURN GoalPm;
+            END_IF;
+        ELSIF CurPm > GoalPm THEN
+            #st_0070: IF (CurPm - GoalPm) > 100 THEN
+                #st_0069: RETURN CurPm - 100;
+            ELSE
+                #st_0072: RETURN GoalPm;
+            END_IF;
+        END_IF;
+        #st_0073: RETURN CurPm;
+END_STRUCTURED_POU
+
+NETWORK OB_MAIN
+    VAR
+        ResetEdge : BOOL := false;
+        ProfBad : BOOL := false;
+        AnyFaultNow : BOOL := false;
+        TickElapsed : DINT := 0;
+        TickDue : BOOL := false;
+        DirMismatch : BOOL := false;
+        GoalPm : DINT := 0;
+    END_VAR
+
+    RUNG 1 (reset_edge): | | ResetCmd @(0,0) -- |/| PrevReset @(0,1) -- ( ) ResetEdge @(0,2);
+    RUNG 2 (profile_range_fault):
+        BRANCH @(0,0) { CMP LT(ProfileId, 0) @(0,0) || CMP GT(ProfileId, 2) @(1,0) } --
+        ( ) ProfBad @(0,1);
+    RUNG 3 (profile_valid_caps):
+        |/| ProfBad @(0,0) --
+        CALL ProfileAdcMax (ProfileId) => AdcMax @(0,1) --
+        CALL ProfilePwmMax (ProfileId) => PwmMax @(0,2) --
+        CALL ProfilePwmFreq (ProfileId) => PwmFreqHz @(0,3) --
+        CALL ProfileMaxChannels (ProfileId) => MaxChannels @(0,4);
+    RUNG 4 (profile_bad_defaults):
+        | | ProfBad @(0,0) --
+        CALL CopyDint (1023) => AdcMax @(0,1) --
+        CALL CopyDint (255) => PwmMax @(0,2) --
+        CALL CopyDint (490) => PwmFreqHz @(0,3) --
+        CALL CopyDint (6) => MaxChannels @(0,4);
+
+    RUNG 5 (channel_capacity_fault):
+        BRANCH @(0,0) { | | ProfBad @(0,0) || CMP LT(PwmChannel, 0) @(1,0) || CMP GE(PwmChannel, MaxChannels) @(2,0) } --
+        ( ) ChannelFault @(0,1);
+    RUNG 6 (adc_range_fault):
+        BRANCH @(0,0) { CMP LT(RawAdc, 0) @(0,0) || CMP GT(RawAdc, AdcMax) @(1,0) } --
+        ( ) AdcFault @(0,1);
+    RUNG 7 (any_fault_gate):
+        BRANCH @(0,0) { | | FaultIn @(0,0) || | | ChannelFault @(1,0) || | | AdcFault @(2,0) } --
+        ( ) AnyFaultNow @(0,1);
+    RUNG 8 (fault_latch_set): | | AnyFaultNow @(0,0) -- (S) FaultLatched @(0,1);
+    RUNG 9 (fault_latch_reset): |/| AnyFaultNow @(0,0) -- | | ResetEdge @(0,1) -- (R) FaultLatched @(0,2);
+
+    RUNG 10 (fault_safe_stop):
+        | | FaultLatched @(0,0) --
+        CALL CopyDint (0) => TargetPermille @(0,1) --
+        CALL CopyDint (0) => CurrentPermille @(0,2) --
+        CALL CopyDint (0) => RawPwm @(0,3) --
+        (R) DriveEnabled @(0,4) --
+        (R) ReversingWait @(0,5) --
+        (S) FaultLight @(0,6) --
+        CALL CalcElapsedMs (NowMs, 10) => LastTickMs @(0,7);
+
+    RUNG 11 (target_enabled): |/| FaultLatched @(0,0) -- | | EnableCmd @(0,1) -- CALL AdcToPermille (RawAdc, AdcMax) => TargetPermille @(0,2);
+    RUNG 12 (target_disabled): |/| FaultLatched @(0,0) -- |/| EnableCmd @(0,1) -- CALL CopyDint (0) => TargetPermille @(0,2);
+
+    RUNG 13 (tick_elapsed): |/| FaultLatched @(0,0) -- CALL CalcElapsedMs (NowMs, LastTickMs) => TickElapsed @(0,1);
+    RUNG 14 (tick_gate): |/| FaultLatched @(0,0) -- CMP GE(TickElapsed, 10) @(0,1) -- ( ) TickDue @(0,2);
+    RUNG 15 (tick_stamp): | | TickDue @(0,0) -- CALL CopyDint (NowMs) => LastTickMs @(0,1);
+
+    RUNG 16 (dir_mismatch_check):
+        BRANCH @(0,0) {
+            | | DirReq @(0,0) -- |/| ActiveDir @(0,1) ||
+            |/| DirReq @(1,0) -- | | ActiveDir @(1,1)
+        } -- ( ) DirMismatch @(0,2);
+    RUNG 17 (dir_flip_at_zero): | | TickDue @(0,0) -- CMP EQ(CurrentPermille, 0) @(0,1) -- CALL CopyBool (DirReq) => ActiveDir @(0,2);
+    RUNG 18 (dir_mismatch_refresh):
+        BRANCH @(0,0) {
+            | | DirReq @(0,0) -- |/| ActiveDir @(0,1) ||
+            |/| DirReq @(1,0) -- | | ActiveDir @(1,1)
+        } -- ( ) DirMismatch @(0,2);
+    RUNG 19 (goal_normal): | | TickDue @(0,0) -- |/| DirMismatch @(0,1) -- CALL CopyDint (TargetPermille) => GoalPm @(0,2);
+    RUNG 20 (goal_reverse_zero): | | TickDue @(0,0) -- | | DirMismatch @(0,1) -- CALL CopyDint (0) => GoalPm @(0,2);
+    RUNG 21 (ramp_step): | | TickDue @(0,0) -- CALL RampPermilleStep (CurrentPermille, GoalPm) => CurrentPermille @(0,1);
+    RUNG 22 (dir_flip_after_ramp): | | TickDue @(0,0) -- CMP EQ(CurrentPermille, 0) @(0,1) -- CALL CopyBool (DirReq) => ActiveDir @(0,2);
+
+    RUNG 23 (reversing_wait_coil):
+        CMP GT(CurrentPermille, 0) @(0,0) --
+        BRANCH @(0,1) {
+            | | DirReq @(0,1) -- |/| ActiveDir @(0,2) ||
+            |/| DirReq @(1,1) -- | | ActiveDir @(1,2)
+        } -- ( ) ReversingWait @(0,3);
+
+    RUNG 24 (pwm_scale): |/| FaultLatched @(0,0) -- CALL PermilleToPwm (CurrentPermille, PwmMax) => RawPwm @(0,1);
+    RUNG 25 (drive_enabled_coil):
+        |/| FaultLatched @(0,0) --
+        BRANCH @(0,1) { | | EnableCmd @(0,1) || CMP GT(CurrentPermille, 0) @(1,1) } --
+        ( ) DriveEnabled @(0,2);
+    RUNG 26 (fault_light_clear): |/| FaultLatched @(0,0) -- (R) FaultLight @(0,1);
+    RUNG 27 (save_reset_prev): | | ResetCmd @(0,0) -- ( ) PrevReset @(0,1);
+END_NETWORK

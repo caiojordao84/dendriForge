@@ -846,10 +846,6 @@ impl<'a> Emitter<'a> {
     ) -> Result<(), Vec<Diagnostic>> {
         self.emit_leading_comments(&decl.id, indent);
         self.push_indent(indent);
-        if chart_state {
-            self.out.push_str("[[maybe_unused]] ");
-        }
-
         // Local `StorageScope::Var` emits as `static` so scope round-trips losslessly!
         if !is_global && decl.scope == StorageScope::Var {
             self.out.push_str("static ");
@@ -2398,7 +2394,7 @@ impl<'a> Emitter<'a> {
                         .push_str(&format!("{rail_var} = {rail_var} && ({l} {sym} {r});\n"));
                 }
                 LadderBoxKind::Fb {
-                    instance, inputs, ..
+                    kind, instance, inputs,
                 } => {
                     let inst = self.format_lvalue(instance)?;
                     let mut parts = Vec::with_capacity(inputs.len());
@@ -2406,11 +2402,35 @@ impl<'a> Emitter<'a> {
                         parts.push(format!(".{k} = {}", self.format_expr(v)?));
                     }
                     self.push_indent(indent);
-                    self.out
-                        .push_str(&format!("{inst}({{{}}});\n", parts.join(", ")));
-                    self.push_indent(indent);
-                    self.out
-                        .push_str(&format!("{rail_var} = {rail_var} && {inst}.Q;\n"));
+                    if parts.is_empty() {
+                        self.out.push_str(&format!("{inst}();\n"));
+                    } else {
+                        self.out
+                            .push_str(&format!("{inst}({{{}}});\n", parts.join(", ")));
+                    }
+                    let output = match kind {
+                        dendri_ast::FbKind::Ton
+                        | dendri_ast::FbKind::Tof
+                        | dendri_ast::FbKind::Tp
+                        | dendri_ast::FbKind::Ctu
+                        | dendri_ast::FbKind::Ctd
+                        | dendri_ast::FbKind::RTrig
+                        | dendri_ast::FbKind::FTrig => Some("Q"),
+                        dendri_ast::FbKind::Ctud => Some("QU"),
+                        dendri_ast::FbKind::Sr | dendri_ast::FbKind::Rs => Some("Q1"),
+                        dendri_ast::FbKind::UartSend
+                        | dendri_ast::FbKind::I2cXfer
+                        | dendri_ast::FbKind::SpiXfer
+                        | dendri_ast::FbKind::MbClient => Some("DONE"),
+                        dendri_ast::FbKind::UartRecv | dendri_ast::FbKind::MbServer => Some("NDR"),
+                        dendri_ast::FbKind::User { .. } => None,
+                    };
+                    if let Some(output) = output {
+                        self.push_indent(indent);
+                        self.out.push_str(&format!(
+                            "{rail_var} = {rail_var} && {inst}.{output};\n"
+                        ));
+                    }
                 }
                 LadderBoxKind::Call {
                     callee,

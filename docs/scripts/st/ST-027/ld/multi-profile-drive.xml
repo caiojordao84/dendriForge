@@ -1,0 +1,2803 @@
+<?xml version='1.0' encoding='utf-8'?>
+<project xmlns="http://www.plcopen.org/xml/tc6_0201" xmlns:xhtml="http://www.w3.org/1999/xhtml">
+  <fileHeader companyName="dendriForge" productName="ST-027 multi-profile-drive" productVersion="1" creationDateTime="2026-12-14T00:00:00Z" />
+  <contentHeader name="ST-027 multi-profile-drive" language="en">
+    <coordinateInfo>
+      <fbd>
+        <scaling x="10" y="10" />
+      </fbd>
+      <ld>
+        <scaling x="10" y="10" />
+      </ld>
+      <sfc>
+        <scaling x="10" y="10" />
+      </sfc>
+    </coordinateInfo>
+  </contentHeader>
+  <types>
+    <dataTypes />
+    <pous>
+      <pou name="CopyDint" pouType="function">
+        <interface>
+          <returnType>
+            <DINT />
+          </returnType>
+          <inputVars>
+            <variable name="Val">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </inputVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>RETURN Val;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="CopyBool" pouType="function">
+        <interface>
+          <returnType>
+            <BOOL />
+          </returnType>
+          <inputVars>
+            <variable name="Val">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+          </inputVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>RETURN Val;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="CalcElapsedMs" pouType="function">
+        <interface>
+          <returnType>
+            <DINT />
+          </returnType>
+          <inputVars>
+            <variable name="CurMs">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="RefMs">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </inputVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>RETURN CurMs - RefMs;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="ProfileAdcMax" pouType="function">
+        <interface>
+          <returnType>
+            <DINT />
+          </returnType>
+          <inputVars>
+            <variable name="Prof">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </inputVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>IF Prof == 0 THEN
+RETURN 1023;
+        END_IF;
+RETURN 4095;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="ProfilePwmMax" pouType="function">
+        <interface>
+          <returnType>
+            <DINT />
+          </returnType>
+          <inputVars>
+            <variable name="Prof">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </inputVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>IF Prof == 0 THEN
+RETURN 255;
+        ELSIF Prof == 1 THEN
+RETURN 1023;
+        END_IF;
+RETURN 4095;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="ProfilePwmFreq" pouType="function">
+        <interface>
+          <returnType>
+            <DINT />
+          </returnType>
+          <inputVars>
+            <variable name="Prof">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </inputVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>IF Prof == 0 THEN
+RETURN 490;
+        ELSIF Prof == 1 THEN
+RETURN 5000;
+        END_IF;
+RETURN 20000;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="ProfileMaxChannels" pouType="function">
+        <interface>
+          <returnType>
+            <DINT />
+          </returnType>
+          <inputVars>
+            <variable name="Prof">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </inputVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>IF Prof == 0 THEN
+RETURN 6;
+        END_IF;
+RETURN 16;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="AdcToPermille" pouType="function">
+        <interface>
+          <returnType>
+            <DINT />
+          </returnType>
+          <inputVars>
+            <variable name="RawVal">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="MaxAdc">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </inputVars>
+          <tempVars>
+            <variable name="Pm">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </tempVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>IF MaxAdc &lt;= 0 THEN
+RETURN 0;
+        END_IF;
+Pm := ((RawVal * 1000) + (MaxAdc / 2)) / MaxAdc;
+IF Pm &lt; 50 THEN
+Pm := 0;
+        ELSIF Pm &gt; 1000 THEN
+Pm := 1000;
+        END_IF;
+RETURN Pm;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="PermilleToPwm" pouType="function">
+        <interface>
+          <returnType>
+            <DINT />
+          </returnType>
+          <inputVars>
+            <variable name="Pm">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="MaxPwm">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </inputVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>IF Pm &lt;= 0 THEN
+RETURN 0;
+        END_IF;
+IF Pm &gt;= 1000 THEN
+RETURN MaxPwm;
+        END_IF;
+RETURN ((Pm * MaxPwm) + 500) / 1000;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="RampPermilleStep" pouType="function">
+        <interface>
+          <returnType>
+            <DINT />
+          </returnType>
+          <inputVars>
+            <variable name="CurPm">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="GoalPm">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </inputVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>IF CurPm &lt; GoalPm THEN
+IF (GoalPm - CurPm) &gt; 100 THEN
+RETURN CurPm + 100;
+            ELSE
+RETURN GoalPm;
+            END_IF;
+        ELSIF CurPm &gt; GoalPm THEN
+IF (CurPm - GoalPm) &gt; 100 THEN
+RETURN CurPm - 100;
+            ELSE
+RETURN GoalPm;
+            END_IF;
+        END_IF;
+RETURN CurPm;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="OB_MAIN" pouType="program">
+        <interface>
+          <localVars>
+            <variable name="ProfileId">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+            <variable name="NowMs">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+            <variable name="EnableCmd">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="DirReq">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="RawAdc">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+            <variable name="PwmChannel">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+            <variable name="FaultIn">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="ResetCmd">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="AdcMax">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="1023" />
+              </initialValue>
+            </variable>
+            <variable name="PwmMax">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="255" />
+              </initialValue>
+            </variable>
+            <variable name="PwmFreqHz">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="490" />
+              </initialValue>
+            </variable>
+            <variable name="MaxChannels">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="6" />
+              </initialValue>
+            </variable>
+            <variable name="LastTickMs">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="-10" />
+              </initialValue>
+            </variable>
+            <variable name="TargetPermille">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+            <variable name="CurrentPermille">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+            <variable name="ActiveDir">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="RawPwm">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+            <variable name="DriveEnabled">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="ChannelFault">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="AdcFault">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="FaultLatched">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="FaultLight">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="ReversingWait">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="PrevReset">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="ResetEdge">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="ProfBad">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="AnyFaultNow">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="TickElapsed">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+            <variable name="TickDue">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="DirMismatch">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="GoalPm">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+          </localVars>
+        </interface>
+        <body>
+          <LD>
+            <leftPowerRail localId="1" executionOrderId="1" width="10" height="3030">
+              <position x="20" y="30" />
+              <connectionPointOut formalParameter="out">
+                <relPosition x="10" y="20" />
+              </connectionPointOut>
+            </leftPowerRail>
+            <contact localId="2" executionOrderId="2" width="40" height="24" negated="false">
+              <position x="90" y="50" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="1" formalParameter="out" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>ResetCmd</variable>
+            </contact>
+            <contact localId="3" executionOrderId="3" width="40" height="24" negated="true">
+              <position x="180" y="50" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="2" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>PrevReset</variable>
+            </contact>
+            <coil localId="4" executionOrderId="4" width="40" height="24" negated="false">
+              <position x="270" y="50" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="3" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>ResetEdge</variable>
+            </coil>
+            <inVariable localId="5" executionOrderId="5" width="120" height="24">
+              <position x="90" y="192" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>ProfileId</expression>
+            </inVariable>
+            <inVariable localId="6" executionOrderId="6" width="120" height="24">
+              <position x="90" y="220" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>0</expression>
+            </inVariable>
+            <block localId="7" executionOrderId="7" typeName="LT" width="110" height="80">
+              <position x="230" y="160" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="1" formalParameter="out" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN1">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="5" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN2">
+                  <connectionPointIn>
+                    <relPosition x="0" y="58" />
+                    <connection refLocalId="6" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="110" y="18" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <inVariable localId="8" executionOrderId="8" width="120" height="24">
+              <position x="90" y="237" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>ProfileId</expression>
+            </inVariable>
+            <inVariable localId="9" executionOrderId="9" width="120" height="24">
+              <position x="90" y="265" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>2</expression>
+            </inVariable>
+            <block localId="10" executionOrderId="10" typeName="GT" width="110" height="80">
+              <position x="230" y="205" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="1" formalParameter="out" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN1">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="8" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN2">
+                  <connectionPointIn>
+                    <relPosition x="0" y="58" />
+                    <connection refLocalId="9" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="110" y="18" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <coil localId="11" executionOrderId="11" width="40" height="24" negated="false">
+              <position x="390" y="160" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="7" formalParameter="OUT" />
+                <connection refLocalId="10" formalParameter="OUT" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>ProfBad</variable>
+            </coil>
+            <contact localId="12" executionOrderId="12" width="40" height="24" negated="true">
+              <position x="90" y="270" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="1" formalParameter="out" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>ProfBad</variable>
+            </contact>
+            <inVariable localId="13" executionOrderId="13" width="120" height="24">
+              <position x="180" y="298" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>ProfileId</expression>
+            </inVariable>
+            <block localId="14" executionOrderId="14" typeName="ProfileAdcMax" width="140" height="78">
+              <position x="320" y="270" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="12" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Prof">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="13" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="ENO">
+                  <connectionPointOut>
+                    <relPosition x="140" y="18" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="38" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="15" executionOrderId="15" width="120" height="24">
+              <position x="480" y="302" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="14" formalParameter="OUT" />
+              </connectionPointIn>
+              <expression>AdcMax</expression>
+            </outVariable>
+            <inVariable localId="16" executionOrderId="16" width="120" height="24">
+              <position x="620" y="298" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>ProfileId</expression>
+            </inVariable>
+            <block localId="17" executionOrderId="17" typeName="ProfilePwmMax" width="140" height="78">
+              <position x="760" y="270" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="14" formalParameter="ENO" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Prof">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="16" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="ENO">
+                  <connectionPointOut>
+                    <relPosition x="140" y="18" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="38" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="18" executionOrderId="18" width="120" height="24">
+              <position x="920" y="302" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="17" formalParameter="OUT" />
+              </connectionPointIn>
+              <expression>PwmMax</expression>
+            </outVariable>
+            <inVariable localId="19" executionOrderId="19" width="120" height="24">
+              <position x="1060" y="298" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>ProfileId</expression>
+            </inVariable>
+            <block localId="20" executionOrderId="20" typeName="ProfilePwmFreq" width="140" height="78">
+              <position x="1200" y="270" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="17" formalParameter="ENO" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Prof">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="19" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="ENO">
+                  <connectionPointOut>
+                    <relPosition x="140" y="18" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="38" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="21" executionOrderId="21" width="120" height="24">
+              <position x="1360" y="302" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="20" formalParameter="OUT" />
+              </connectionPointIn>
+              <expression>PwmFreqHz</expression>
+            </outVariable>
+            <inVariable localId="22" executionOrderId="22" width="120" height="24">
+              <position x="1500" y="298" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>ProfileId</expression>
+            </inVariable>
+            <block localId="23" executionOrderId="23" typeName="ProfileMaxChannels" width="140" height="78">
+              <position x="1640" y="270" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="20" formalParameter="ENO" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Prof">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="22" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="ENO">
+                  <connectionPointOut>
+                    <relPosition x="140" y="18" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="38" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="24" executionOrderId="24" width="120" height="24">
+              <position x="1800" y="302" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="23" formalParameter="OUT" />
+              </connectionPointIn>
+              <expression>MaxChannels</expression>
+            </outVariable>
+            <contact localId="25" executionOrderId="25" width="40" height="24" negated="false">
+              <position x="90" y="380" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="1" formalParameter="out" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>ProfBad</variable>
+            </contact>
+            <inVariable localId="26" executionOrderId="26" width="120" height="24">
+              <position x="180" y="408" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>1023</expression>
+            </inVariable>
+            <block localId="27" executionOrderId="27" typeName="CopyDint" width="140" height="78">
+              <position x="320" y="380" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="25" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Val">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="26" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="ENO">
+                  <connectionPointOut>
+                    <relPosition x="140" y="18" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="38" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="28" executionOrderId="28" width="120" height="24">
+              <position x="480" y="412" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="27" formalParameter="OUT" />
+              </connectionPointIn>
+              <expression>AdcMax</expression>
+            </outVariable>
+            <inVariable localId="29" executionOrderId="29" width="120" height="24">
+              <position x="620" y="408" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>255</expression>
+            </inVariable>
+            <block localId="30" executionOrderId="30" typeName="CopyDint" width="140" height="78">
+              <position x="760" y="380" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="27" formalParameter="ENO" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Val">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="29" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="ENO">
+                  <connectionPointOut>
+                    <relPosition x="140" y="18" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="38" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="31" executionOrderId="31" width="120" height="24">
+              <position x="920" y="412" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="30" formalParameter="OUT" />
+              </connectionPointIn>
+              <expression>PwmMax</expression>
+            </outVariable>
+            <inVariable localId="32" executionOrderId="32" width="120" height="24">
+              <position x="1060" y="408" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>490</expression>
+            </inVariable>
+            <block localId="33" executionOrderId="33" typeName="CopyDint" width="140" height="78">
+              <position x="1200" y="380" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="30" formalParameter="ENO" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Val">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="32" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="ENO">
+                  <connectionPointOut>
+                    <relPosition x="140" y="18" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="38" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="34" executionOrderId="34" width="120" height="24">
+              <position x="1360" y="412" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="33" formalParameter="OUT" />
+              </connectionPointIn>
+              <expression>PwmFreqHz</expression>
+            </outVariable>
+            <inVariable localId="35" executionOrderId="35" width="120" height="24">
+              <position x="1500" y="408" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>6</expression>
+            </inVariable>
+            <block localId="36" executionOrderId="36" typeName="CopyDint" width="140" height="78">
+              <position x="1640" y="380" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="33" formalParameter="ENO" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Val">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="35" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="ENO">
+                  <connectionPointOut>
+                    <relPosition x="140" y="18" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="38" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="37" executionOrderId="37" width="120" height="24">
+              <position x="1800" y="412" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="36" formalParameter="OUT" />
+              </connectionPointIn>
+              <expression>MaxChannels</expression>
+            </outVariable>
+            <contact localId="38" executionOrderId="38" width="40" height="24" negated="false">
+              <position x="90" y="490" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="1" formalParameter="out" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>ProfBad</variable>
+            </contact>
+            <inVariable localId="39" executionOrderId="39" width="120" height="24">
+              <position x="90" y="567" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>PwmChannel</expression>
+            </inVariable>
+            <inVariable localId="40" executionOrderId="40" width="120" height="24">
+              <position x="90" y="595" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>0</expression>
+            </inVariable>
+            <block localId="41" executionOrderId="41" typeName="LT" width="110" height="80">
+              <position x="230" y="535" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="1" formalParameter="out" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN1">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="39" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN2">
+                  <connectionPointIn>
+                    <relPosition x="0" y="58" />
+                    <connection refLocalId="40" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="110" y="18" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <inVariable localId="42" executionOrderId="42" width="120" height="24">
+              <position x="90" y="612" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>PwmChannel</expression>
+            </inVariable>
+            <inVariable localId="43" executionOrderId="43" width="120" height="24">
+              <position x="90" y="640" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>MaxChannels</expression>
+            </inVariable>
+            <block localId="44" executionOrderId="44" typeName="GE" width="110" height="80">
+              <position x="230" y="580" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="1" formalParameter="out" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN1">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="42" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN2">
+                  <connectionPointIn>
+                    <relPosition x="0" y="58" />
+                    <connection refLocalId="43" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="110" y="18" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <coil localId="45" executionOrderId="45" width="40" height="24" negated="false">
+              <position x="390" y="490" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="38" />
+                <connection refLocalId="41" formalParameter="OUT" />
+                <connection refLocalId="44" formalParameter="OUT" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>ChannelFault</variable>
+            </coil>
+            <inVariable localId="46" executionOrderId="46" width="120" height="24">
+              <position x="90" y="632" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>RawAdc</expression>
+            </inVariable>
+            <inVariable localId="47" executionOrderId="47" width="120" height="24">
+              <position x="90" y="660" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>0</expression>
+            </inVariable>
+            <block localId="48" executionOrderId="48" typeName="LT" width="110" height="80">
+              <position x="230" y="600" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="1" formalParameter="out" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN1">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="46" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN2">
+                  <connectionPointIn>
+                    <relPosition x="0" y="58" />
+                    <connection refLocalId="47" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="110" y="18" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <inVariable localId="49" executionOrderId="49" width="120" height="24">
+              <position x="90" y="677" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>RawAdc</expression>
+            </inVariable>
+            <inVariable localId="50" executionOrderId="50" width="120" height="24">
+              <position x="90" y="705" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>AdcMax</expression>
+            </inVariable>
+            <block localId="51" executionOrderId="51" typeName="GT" width="110" height="80">
+              <position x="230" y="645" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="1" formalParameter="out" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN1">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="49" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN2">
+                  <connectionPointIn>
+                    <relPosition x="0" y="58" />
+                    <connection refLocalId="50" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="110" y="18" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <coil localId="52" executionOrderId="52" width="40" height="24" negated="false">
+              <position x="390" y="600" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="48" formalParameter="OUT" />
+                <connection refLocalId="51" formalParameter="OUT" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>AdcFault</variable>
+            </coil>
+            <contact localId="53" executionOrderId="53" width="40" height="24" negated="false">
+              <position x="90" y="710" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="1" formalParameter="out" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>FaultIn</variable>
+            </contact>
+            <contact localId="54" executionOrderId="54" width="40" height="24" negated="false">
+              <position x="90" y="755" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="1" formalParameter="out" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>ChannelFault</variable>
+            </contact>
+            <contact localId="55" executionOrderId="55" width="40" height="24" negated="false">
+              <position x="90" y="800" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="1" formalParameter="out" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>AdcFault</variable>
+            </contact>
+            <coil localId="56" executionOrderId="56" width="40" height="24" negated="false">
+              <position x="200" y="710" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="53" />
+                <connection refLocalId="54" />
+                <connection refLocalId="55" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>AnyFaultNow</variable>
+            </coil>
+            <contact localId="57" executionOrderId="57" width="40" height="24" negated="false">
+              <position x="90" y="820" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="1" formalParameter="out" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>AnyFaultNow</variable>
+            </contact>
+            <coil localId="58" executionOrderId="58" width="40" height="24" negated="false" storage="set">
+              <position x="180" y="820" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="57" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>FaultLatched</variable>
+            </coil>
+            <contact localId="59" executionOrderId="59" width="40" height="24" negated="true">
+              <position x="90" y="930" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="1" formalParameter="out" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>AnyFaultNow</variable>
+            </contact>
+            <contact localId="60" executionOrderId="60" width="40" height="24" negated="false">
+              <position x="180" y="930" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="59" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>ResetEdge</variable>
+            </contact>
+            <coil localId="61" executionOrderId="61" width="40" height="24" negated="false" storage="reset">
+              <position x="270" y="930" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="60" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>FaultLatched</variable>
+            </coil>
+            <contact localId="62" executionOrderId="62" width="40" height="24" negated="false">
+              <position x="90" y="1040" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="1" formalParameter="out" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>FaultLatched</variable>
+            </contact>
+            <inVariable localId="63" executionOrderId="63" width="120" height="24">
+              <position x="180" y="1068" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>0</expression>
+            </inVariable>
+            <block localId="64" executionOrderId="64" typeName="CopyDint" width="140" height="78">
+              <position x="320" y="1040" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="62" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Val">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="63" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="ENO">
+                  <connectionPointOut>
+                    <relPosition x="140" y="18" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="38" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="65" executionOrderId="65" width="120" height="24">
+              <position x="480" y="1072" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="64" formalParameter="OUT" />
+              </connectionPointIn>
+              <expression>TargetPermille</expression>
+            </outVariable>
+            <inVariable localId="66" executionOrderId="66" width="120" height="24">
+              <position x="620" y="1068" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>0</expression>
+            </inVariable>
+            <block localId="67" executionOrderId="67" typeName="CopyDint" width="140" height="78">
+              <position x="760" y="1040" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="64" formalParameter="ENO" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Val">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="66" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="ENO">
+                  <connectionPointOut>
+                    <relPosition x="140" y="18" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="38" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="68" executionOrderId="68" width="120" height="24">
+              <position x="920" y="1072" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="67" formalParameter="OUT" />
+              </connectionPointIn>
+              <expression>CurrentPermille</expression>
+            </outVariable>
+            <inVariable localId="69" executionOrderId="69" width="120" height="24">
+              <position x="1060" y="1068" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>0</expression>
+            </inVariable>
+            <block localId="70" executionOrderId="70" typeName="CopyDint" width="140" height="78">
+              <position x="1200" y="1040" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="67" formalParameter="ENO" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Val">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="69" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="ENO">
+                  <connectionPointOut>
+                    <relPosition x="140" y="18" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="38" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="71" executionOrderId="71" width="120" height="24">
+              <position x="1360" y="1072" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="70" formalParameter="OUT" />
+              </connectionPointIn>
+              <expression>RawPwm</expression>
+            </outVariable>
+            <coil localId="72" executionOrderId="72" width="40" height="24" negated="false" storage="reset">
+              <position x="1500" y="1040" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="70" formalParameter="ENO" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>DriveEnabled</variable>
+            </coil>
+            <coil localId="73" executionOrderId="73" width="40" height="24" negated="false" storage="reset">
+              <position x="1590" y="1040" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="72" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>ReversingWait</variable>
+            </coil>
+            <coil localId="74" executionOrderId="74" width="40" height="24" negated="false" storage="set">
+              <position x="1680" y="1040" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="73" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>FaultLight</variable>
+            </coil>
+            <inVariable localId="75" executionOrderId="75" width="120" height="24">
+              <position x="1770" y="1068" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>NowMs</expression>
+            </inVariable>
+            <inVariable localId="76" executionOrderId="76" width="120" height="24">
+              <position x="1770" y="1096" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>10</expression>
+            </inVariable>
+            <block localId="77" executionOrderId="77" typeName="CalcElapsedMs" width="140" height="104">
+              <position x="1910" y="1040" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="74" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="CurMs">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="75" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="RefMs">
+                  <connectionPointIn>
+                    <relPosition x="0" y="58" />
+                    <connection refLocalId="76" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="ENO">
+                  <connectionPointOut>
+                    <relPosition x="140" y="18" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="38" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="78" executionOrderId="78" width="120" height="24">
+              <position x="2070" y="1072" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="77" formalParameter="OUT" />
+              </connectionPointIn>
+              <expression>LastTickMs</expression>
+            </outVariable>
+            <contact localId="79" executionOrderId="79" width="40" height="24" negated="true">
+              <position x="90" y="1150" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="1" formalParameter="out" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>FaultLatched</variable>
+            </contact>
+            <contact localId="80" executionOrderId="80" width="40" height="24" negated="false">
+              <position x="180" y="1150" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="79" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>EnableCmd</variable>
+            </contact>
+            <inVariable localId="81" executionOrderId="81" width="120" height="24">
+              <position x="270" y="1178" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>RawAdc</expression>
+            </inVariable>
+            <inVariable localId="82" executionOrderId="82" width="120" height="24">
+              <position x="270" y="1206" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>AdcMax</expression>
+            </inVariable>
+            <block localId="83" executionOrderId="83" typeName="AdcToPermille" width="140" height="104">
+              <position x="410" y="1150" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="80" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="RawVal">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="81" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="MaxAdc">
+                  <connectionPointIn>
+                    <relPosition x="0" y="58" />
+                    <connection refLocalId="82" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="ENO">
+                  <connectionPointOut>
+                    <relPosition x="140" y="18" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="38" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="84" executionOrderId="84" width="120" height="24">
+              <position x="570" y="1182" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="83" formalParameter="OUT" />
+              </connectionPointIn>
+              <expression>TargetPermille</expression>
+            </outVariable>
+            <contact localId="85" executionOrderId="85" width="40" height="24" negated="true">
+              <position x="90" y="1260" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="1" formalParameter="out" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>FaultLatched</variable>
+            </contact>
+            <contact localId="86" executionOrderId="86" width="40" height="24" negated="true">
+              <position x="180" y="1260" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="85" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>EnableCmd</variable>
+            </contact>
+            <inVariable localId="87" executionOrderId="87" width="120" height="24">
+              <position x="270" y="1288" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>0</expression>
+            </inVariable>
+            <block localId="88" executionOrderId="88" typeName="CopyDint" width="140" height="78">
+              <position x="410" y="1260" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="86" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Val">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="87" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="ENO">
+                  <connectionPointOut>
+                    <relPosition x="140" y="18" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="38" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="89" executionOrderId="89" width="120" height="24">
+              <position x="570" y="1292" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="88" formalParameter="OUT" />
+              </connectionPointIn>
+              <expression>TargetPermille</expression>
+            </outVariable>
+            <contact localId="90" executionOrderId="90" width="40" height="24" negated="true">
+              <position x="90" y="1370" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="1" formalParameter="out" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>FaultLatched</variable>
+            </contact>
+            <inVariable localId="91" executionOrderId="91" width="120" height="24">
+              <position x="180" y="1398" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>NowMs</expression>
+            </inVariable>
+            <inVariable localId="92" executionOrderId="92" width="120" height="24">
+              <position x="180" y="1426" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>LastTickMs</expression>
+            </inVariable>
+            <block localId="93" executionOrderId="93" typeName="CalcElapsedMs" width="140" height="104">
+              <position x="320" y="1370" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="90" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="CurMs">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="91" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="RefMs">
+                  <connectionPointIn>
+                    <relPosition x="0" y="58" />
+                    <connection refLocalId="92" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="ENO">
+                  <connectionPointOut>
+                    <relPosition x="140" y="18" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="38" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="94" executionOrderId="94" width="120" height="24">
+              <position x="480" y="1402" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="93" formalParameter="OUT" />
+              </connectionPointIn>
+              <expression>TickElapsed</expression>
+            </outVariable>
+            <contact localId="95" executionOrderId="95" width="40" height="24" negated="true">
+              <position x="90" y="1480" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="1" formalParameter="out" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>FaultLatched</variable>
+            </contact>
+            <inVariable localId="96" executionOrderId="96" width="120" height="24">
+              <position x="180" y="1512" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>TickElapsed</expression>
+            </inVariable>
+            <inVariable localId="97" executionOrderId="97" width="120" height="24">
+              <position x="180" y="1540" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>10</expression>
+            </inVariable>
+            <block localId="98" executionOrderId="98" typeName="GE" width="110" height="80">
+              <position x="320" y="1480" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="95" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN1">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="96" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN2">
+                  <connectionPointIn>
+                    <relPosition x="0" y="58" />
+                    <connection refLocalId="97" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="110" y="18" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <coil localId="99" executionOrderId="99" width="40" height="24" negated="false">
+              <position x="460" y="1480" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="98" formalParameter="OUT" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>TickDue</variable>
+            </coil>
+            <contact localId="100" executionOrderId="100" width="40" height="24" negated="false">
+              <position x="90" y="1590" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="1" formalParameter="out" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>TickDue</variable>
+            </contact>
+            <inVariable localId="101" executionOrderId="101" width="120" height="24">
+              <position x="180" y="1618" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>NowMs</expression>
+            </inVariable>
+            <block localId="102" executionOrderId="102" typeName="CopyDint" width="140" height="78">
+              <position x="320" y="1590" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="100" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Val">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="101" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="ENO">
+                  <connectionPointOut>
+                    <relPosition x="140" y="18" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="38" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="103" executionOrderId="103" width="120" height="24">
+              <position x="480" y="1622" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="102" formalParameter="OUT" />
+              </connectionPointIn>
+              <expression>LastTickMs</expression>
+            </outVariable>
+            <contact localId="104" executionOrderId="104" width="40" height="24" negated="false">
+              <position x="90" y="1700" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="1" formalParameter="out" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>DirReq</variable>
+            </contact>
+            <contact localId="105" executionOrderId="105" width="40" height="24" negated="true">
+              <position x="180" y="1700" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="104" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>ActiveDir</variable>
+            </contact>
+            <contact localId="106" executionOrderId="106" width="40" height="24" negated="true">
+              <position x="90" y="1745" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="1" formalParameter="out" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>DirReq</variable>
+            </contact>
+            <contact localId="107" executionOrderId="107" width="40" height="24" negated="false">
+              <position x="180" y="1745" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="106" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>ActiveDir</variable>
+            </contact>
+            <coil localId="108" executionOrderId="108" width="40" height="24" negated="false">
+              <position x="290" y="1700" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="105" />
+                <connection refLocalId="107" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>DirMismatch</variable>
+            </coil>
+            <contact localId="109" executionOrderId="109" width="40" height="24" negated="false">
+              <position x="90" y="1810" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="1" formalParameter="out" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>TickDue</variable>
+            </contact>
+            <inVariable localId="110" executionOrderId="110" width="120" height="24">
+              <position x="180" y="1842" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>CurrentPermille</expression>
+            </inVariable>
+            <inVariable localId="111" executionOrderId="111" width="120" height="24">
+              <position x="180" y="1870" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>0</expression>
+            </inVariable>
+            <block localId="112" executionOrderId="112" typeName="EQ" width="110" height="80">
+              <position x="320" y="1810" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="109" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN1">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="110" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN2">
+                  <connectionPointIn>
+                    <relPosition x="0" y="58" />
+                    <connection refLocalId="111" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="110" y="18" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <inVariable localId="113" executionOrderId="113" width="120" height="24">
+              <position x="460" y="1838" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>DirReq</expression>
+            </inVariable>
+            <block localId="114" executionOrderId="114" typeName="CopyBool" width="140" height="78">
+              <position x="600" y="1810" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="112" formalParameter="OUT" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Val">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="113" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="ENO">
+                  <connectionPointOut>
+                    <relPosition x="140" y="18" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="38" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="115" executionOrderId="115" width="120" height="24">
+              <position x="760" y="1842" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="114" formalParameter="OUT" />
+              </connectionPointIn>
+              <expression>ActiveDir</expression>
+            </outVariable>
+            <contact localId="116" executionOrderId="116" width="40" height="24" negated="false">
+              <position x="90" y="1920" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="1" formalParameter="out" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>DirReq</variable>
+            </contact>
+            <contact localId="117" executionOrderId="117" width="40" height="24" negated="true">
+              <position x="180" y="1920" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="116" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>ActiveDir</variable>
+            </contact>
+            <contact localId="118" executionOrderId="118" width="40" height="24" negated="true">
+              <position x="90" y="1965" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="1" formalParameter="out" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>DirReq</variable>
+            </contact>
+            <contact localId="119" executionOrderId="119" width="40" height="24" negated="false">
+              <position x="180" y="1965" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="118" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>ActiveDir</variable>
+            </contact>
+            <coil localId="120" executionOrderId="120" width="40" height="24" negated="false">
+              <position x="290" y="1920" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="117" />
+                <connection refLocalId="119" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>DirMismatch</variable>
+            </coil>
+            <contact localId="121" executionOrderId="121" width="40" height="24" negated="false">
+              <position x="90" y="2030" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="1" formalParameter="out" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>TickDue</variable>
+            </contact>
+            <contact localId="122" executionOrderId="122" width="40" height="24" negated="true">
+              <position x="180" y="2030" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="121" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>DirMismatch</variable>
+            </contact>
+            <inVariable localId="123" executionOrderId="123" width="120" height="24">
+              <position x="270" y="2058" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>TargetPermille</expression>
+            </inVariable>
+            <block localId="124" executionOrderId="124" typeName="CopyDint" width="140" height="78">
+              <position x="410" y="2030" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="122" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Val">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="123" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="ENO">
+                  <connectionPointOut>
+                    <relPosition x="140" y="18" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="38" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="125" executionOrderId="125" width="120" height="24">
+              <position x="570" y="2062" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="124" formalParameter="OUT" />
+              </connectionPointIn>
+              <expression>GoalPm</expression>
+            </outVariable>
+            <contact localId="126" executionOrderId="126" width="40" height="24" negated="false">
+              <position x="90" y="2140" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="1" formalParameter="out" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>TickDue</variable>
+            </contact>
+            <contact localId="127" executionOrderId="127" width="40" height="24" negated="false">
+              <position x="180" y="2140" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="126" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>DirMismatch</variable>
+            </contact>
+            <inVariable localId="128" executionOrderId="128" width="120" height="24">
+              <position x="270" y="2168" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>0</expression>
+            </inVariable>
+            <block localId="129" executionOrderId="129" typeName="CopyDint" width="140" height="78">
+              <position x="410" y="2140" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="127" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Val">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="128" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="ENO">
+                  <connectionPointOut>
+                    <relPosition x="140" y="18" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="38" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="130" executionOrderId="130" width="120" height="24">
+              <position x="570" y="2172" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="129" formalParameter="OUT" />
+              </connectionPointIn>
+              <expression>GoalPm</expression>
+            </outVariable>
+            <contact localId="131" executionOrderId="131" width="40" height="24" negated="false">
+              <position x="90" y="2250" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="1" formalParameter="out" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>TickDue</variable>
+            </contact>
+            <inVariable localId="132" executionOrderId="132" width="120" height="24">
+              <position x="180" y="2278" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>CurrentPermille</expression>
+            </inVariable>
+            <inVariable localId="133" executionOrderId="133" width="120" height="24">
+              <position x="180" y="2306" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>GoalPm</expression>
+            </inVariable>
+            <block localId="134" executionOrderId="134" typeName="RampPermilleStep" width="140" height="104">
+              <position x="320" y="2250" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="131" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="CurPm">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="132" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="GoalPm">
+                  <connectionPointIn>
+                    <relPosition x="0" y="58" />
+                    <connection refLocalId="133" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="ENO">
+                  <connectionPointOut>
+                    <relPosition x="140" y="18" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="38" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="135" executionOrderId="135" width="120" height="24">
+              <position x="480" y="2282" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="134" formalParameter="OUT" />
+              </connectionPointIn>
+              <expression>CurrentPermille</expression>
+            </outVariable>
+            <contact localId="136" executionOrderId="136" width="40" height="24" negated="false">
+              <position x="90" y="2360" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="1" formalParameter="out" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>TickDue</variable>
+            </contact>
+            <inVariable localId="137" executionOrderId="137" width="120" height="24">
+              <position x="180" y="2392" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>CurrentPermille</expression>
+            </inVariable>
+            <inVariable localId="138" executionOrderId="138" width="120" height="24">
+              <position x="180" y="2420" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>0</expression>
+            </inVariable>
+            <block localId="139" executionOrderId="139" typeName="EQ" width="110" height="80">
+              <position x="320" y="2360" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="136" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN1">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="137" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN2">
+                  <connectionPointIn>
+                    <relPosition x="0" y="58" />
+                    <connection refLocalId="138" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="110" y="18" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <inVariable localId="140" executionOrderId="140" width="120" height="24">
+              <position x="460" y="2388" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>DirReq</expression>
+            </inVariable>
+            <block localId="141" executionOrderId="141" typeName="CopyBool" width="140" height="78">
+              <position x="600" y="2360" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="139" formalParameter="OUT" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Val">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="140" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="ENO">
+                  <connectionPointOut>
+                    <relPosition x="140" y="18" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="38" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="142" executionOrderId="142" width="120" height="24">
+              <position x="760" y="2392" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="141" formalParameter="OUT" />
+              </connectionPointIn>
+              <expression>ActiveDir</expression>
+            </outVariable>
+            <inVariable localId="143" executionOrderId="143" width="120" height="24">
+              <position x="90" y="2502" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>CurrentPermille</expression>
+            </inVariable>
+            <inVariable localId="144" executionOrderId="144" width="120" height="24">
+              <position x="90" y="2530" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>0</expression>
+            </inVariable>
+            <block localId="145" executionOrderId="145" typeName="GT" width="110" height="80">
+              <position x="230" y="2470" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="1" formalParameter="out" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN1">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="143" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN2">
+                  <connectionPointIn>
+                    <relPosition x="0" y="58" />
+                    <connection refLocalId="144" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="110" y="18" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <contact localId="146" executionOrderId="146" width="40" height="24" negated="false">
+              <position x="370" y="2470" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="145" formalParameter="OUT" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>DirReq</variable>
+            </contact>
+            <contact localId="147" executionOrderId="147" width="40" height="24" negated="true">
+              <position x="460" y="2470" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="146" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>ActiveDir</variable>
+            </contact>
+            <contact localId="148" executionOrderId="148" width="40" height="24" negated="true">
+              <position x="370" y="2515" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="145" formalParameter="OUT" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>DirReq</variable>
+            </contact>
+            <contact localId="149" executionOrderId="149" width="40" height="24" negated="false">
+              <position x="460" y="2515" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="148" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>ActiveDir</variable>
+            </contact>
+            <coil localId="150" executionOrderId="150" width="40" height="24" negated="false">
+              <position x="570" y="2470" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="147" />
+                <connection refLocalId="149" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>ReversingWait</variable>
+            </coil>
+            <contact localId="151" executionOrderId="151" width="40" height="24" negated="true">
+              <position x="90" y="2580" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="1" formalParameter="out" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>FaultLatched</variable>
+            </contact>
+            <inVariable localId="152" executionOrderId="152" width="120" height="24">
+              <position x="180" y="2608" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>CurrentPermille</expression>
+            </inVariable>
+            <inVariable localId="153" executionOrderId="153" width="120" height="24">
+              <position x="180" y="2636" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>PwmMax</expression>
+            </inVariable>
+            <block localId="154" executionOrderId="154" typeName="PermilleToPwm" width="140" height="104">
+              <position x="320" y="2580" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="151" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Pm">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="152" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="MaxPwm">
+                  <connectionPointIn>
+                    <relPosition x="0" y="58" />
+                    <connection refLocalId="153" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="ENO">
+                  <connectionPointOut>
+                    <relPosition x="140" y="18" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="38" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="155" executionOrderId="155" width="120" height="24">
+              <position x="480" y="2612" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="154" formalParameter="OUT" />
+              </connectionPointIn>
+              <expression>RawPwm</expression>
+            </outVariable>
+            <contact localId="156" executionOrderId="156" width="40" height="24" negated="true">
+              <position x="90" y="2690" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="1" formalParameter="out" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>FaultLatched</variable>
+            </contact>
+            <contact localId="157" executionOrderId="157" width="40" height="24" negated="false">
+              <position x="180" y="2690" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="156" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>EnableCmd</variable>
+            </contact>
+            <inVariable localId="158" executionOrderId="158" width="120" height="24">
+              <position x="180" y="2767" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>CurrentPermille</expression>
+            </inVariable>
+            <inVariable localId="159" executionOrderId="159" width="120" height="24">
+              <position x="180" y="2795" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>0</expression>
+            </inVariable>
+            <block localId="160" executionOrderId="160" typeName="GT" width="110" height="80">
+              <position x="320" y="2735" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="156" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN1">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="158" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN2">
+                  <connectionPointIn>
+                    <relPosition x="0" y="58" />
+                    <connection refLocalId="159" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="110" y="18" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <coil localId="161" executionOrderId="161" width="40" height="24" negated="false">
+              <position x="480" y="2690" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="157" />
+                <connection refLocalId="160" formalParameter="OUT" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>DriveEnabled</variable>
+            </coil>
+            <contact localId="162" executionOrderId="162" width="40" height="24" negated="true">
+              <position x="90" y="2800" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="1" formalParameter="out" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>FaultLatched</variable>
+            </contact>
+            <coil localId="163" executionOrderId="163" width="40" height="24" negated="false" storage="reset">
+              <position x="180" y="2800" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="162" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>FaultLight</variable>
+            </coil>
+            <contact localId="164" executionOrderId="164" width="40" height="24" negated="false">
+              <position x="90" y="2910" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="1" formalParameter="out" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>ResetCmd</variable>
+            </contact>
+            <coil localId="165" executionOrderId="165" width="40" height="24" negated="false">
+              <position x="180" y="2910" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="164" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>PrevReset</variable>
+            </coil>
+            <rightPowerRail localId="166" executionOrderId="166" width="10" height="3030">
+              <position x="2250" y="30" />
+              <connectionPointIn>
+                <relPosition x="0" y="20" />
+                <connection refLocalId="4" />
+                <connection refLocalId="11" />
+                <connection refLocalId="23" formalParameter="ENO" />
+                <connection refLocalId="36" formalParameter="ENO" />
+                <connection refLocalId="45" />
+                <connection refLocalId="52" />
+                <connection refLocalId="56" />
+                <connection refLocalId="58" />
+                <connection refLocalId="61" />
+                <connection refLocalId="77" formalParameter="ENO" />
+                <connection refLocalId="83" formalParameter="ENO" />
+                <connection refLocalId="88" formalParameter="ENO" />
+                <connection refLocalId="93" formalParameter="ENO" />
+                <connection refLocalId="99" />
+                <connection refLocalId="102" formalParameter="ENO" />
+                <connection refLocalId="108" />
+                <connection refLocalId="114" formalParameter="ENO" />
+                <connection refLocalId="120" />
+                <connection refLocalId="124" formalParameter="ENO" />
+                <connection refLocalId="129" formalParameter="ENO" />
+                <connection refLocalId="134" formalParameter="ENO" />
+                <connection refLocalId="141" formalParameter="ENO" />
+                <connection refLocalId="150" />
+                <connection refLocalId="154" formalParameter="ENO" />
+                <connection refLocalId="161" />
+                <connection refLocalId="163" />
+                <connection refLocalId="165" />
+              </connectionPointIn>
+            </rightPowerRail>
+          </LD>
+        </body>
+      </pou>
+    </pous>
+  </types>
+  <instances>
+    <configurations />
+  </instances>
+</project>

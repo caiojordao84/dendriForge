@@ -1,0 +1,359 @@
+<?xml version='1.0' encoding='utf-8'?>
+<project xmlns="http://www.plcopen.org/xml/tc6_0201">
+  <fileHeader companyName="dendriForge" productName="ST-023 rs232-console" productVersion="1" creationDateTime="2026-12-14T00:00:00Z" />
+  <contentHeader name="ST-023 rs232-console" language="en">
+    <coordinateInfo>
+      <fbd>
+        <scaling x="10" y="10" />
+      </fbd>
+      <ld>
+        <scaling x="10" y="10" />
+      </ld>
+      <sfc>
+        <scaling x="10" y="10" />
+      </sfc>
+    </coordinateInfo>
+  </contentHeader>
+  <types>
+    <dataTypes />
+    <pous>
+      <pou name="OB_MAIN" pouType="program">
+        <interface>
+          <localVars>
+            <variable name="RxByteValid">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="RxByte">
+              <type>
+                <BYTE />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+            <variable name="LineBuf">
+              <type>
+                <array>
+                  <dimension lower="0" upper="31" />
+                  <baseType>
+                    <BYTE />
+                  </baseType>
+                </array>
+              </type>
+            </variable>
+            <variable name="LineLen">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+            <variable name="Overflowed">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="LastWasCr">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="TxBuf">
+              <type>
+                <array>
+                  <dimension lower="0" upper="63" />
+                  <baseType>
+                    <BYTE />
+                  </baseType>
+                </array>
+              </type>
+            </variable>
+            <variable name="TxLen">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+            <variable name="VoltageMv">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="3300" />
+              </initialValue>
+            </variable>
+            <variable name="ErrCode">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+            <variable name="Mode">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="1" />
+              </initialValue>
+            </variable>
+            <variable name="Offset">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="12" />
+              </initialValue>
+            </variable>
+            <variable name="StatusLed">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="TRUE" />
+              </initialValue>
+            </variable>
+            <variable name="ErrLed">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+          </localVars>
+        </interface>
+        <body>
+          <LD>
+            <leftPowerRail localId="1" executionOrderId="1" width="10" height="500">
+              <position x="20" y="30" />
+              <connectionPointOut formalParameter="out">
+                <relPosition x="10" y="20" />
+              </connectionPointOut>
+            </leftPowerRail>
+            <contact localId="2" executionOrderId="2" width="40" height="24" negated="false">
+              <position x="90" y="50" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="1" formalParameter="out" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>RxByteValid</variable>
+            </contact>
+            <inVariable localId="3" executionOrderId="3" width="120" height="24">
+              <position x="180" y="78" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>RxByte</expression>
+            </inVariable>
+            <inVariable localId="4" executionOrderId="4" width="120" height="24">
+              <position x="180" y="106" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>RxByteValid</expression>
+            </inVariable>
+            <block localId="5" executionOrderId="5" typeName="FeedByte" width="140" height="104">
+              <position x="320" y="50" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="2" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN1">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="3" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN2">
+                  <connectionPointIn>
+                    <relPosition x="0" y="58" />
+                    <connection refLocalId="4" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="ENO">
+                  <connectionPointOut>
+                    <relPosition x="140" y="18" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="38" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="6" executionOrderId="6" width="120" height="24">
+              <position x="480" y="82" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="5" formalParameter="OUT" />
+              </connectionPointIn>
+              <expression>TxLen</expression>
+            </outVariable>
+            <contact localId="7" executionOrderId="7" width="40" height="24" negated="true">
+              <position x="90" y="160" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="1" formalParameter="out" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>RxByteValid</variable>
+            </contact>
+            <inVariable localId="8" executionOrderId="8" width="120" height="24">
+              <position x="180" y="188" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>0</expression>
+            </inVariable>
+            <block localId="9" executionOrderId="9" typeName="CopyDint" width="140" height="78">
+              <position x="320" y="160" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="7" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN1">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="8" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="ENO">
+                  <connectionPointOut>
+                    <relPosition x="140" y="18" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="38" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="10" executionOrderId="10" width="120" height="24">
+              <position x="480" y="192" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="9" formalParameter="OUT" />
+              </connectionPointIn>
+              <expression>TxLen</expression>
+            </outVariable>
+            <coil localId="11" executionOrderId="11" width="40" height="24" negated="false" storage="set">
+              <position x="90" y="270" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="1" formalParameter="out" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>StatusLed</variable>
+            </coil>
+            <inVariable localId="12" executionOrderId="12" width="120" height="24">
+              <position x="90" y="412" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>ErrCode</expression>
+            </inVariable>
+            <inVariable localId="13" executionOrderId="13" width="120" height="24">
+              <position x="90" y="440" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>0</expression>
+            </inVariable>
+            <block localId="14" executionOrderId="14" typeName="NE" width="110" height="80">
+              <position x="230" y="380" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="1" formalParameter="out" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN1">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="12" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN2">
+                  <connectionPointIn>
+                    <relPosition x="0" y="58" />
+                    <connection refLocalId="13" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="110" y="18" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <coil localId="15" executionOrderId="15" width="40" height="24" negated="false">
+              <position x="370" y="380" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="14" formalParameter="OUT" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>ErrLed</variable>
+            </coil>
+            <rightPowerRail localId="16" executionOrderId="16" width="10" height="500">
+              <position x="660" y="30" />
+              <connectionPointIn>
+                <relPosition x="0" y="20" />
+                <connection refLocalId="5" formalParameter="ENO" />
+                <connection refLocalId="9" formalParameter="ENO" />
+                <connection refLocalId="11" />
+                <connection refLocalId="15" />
+              </connectionPointIn>
+            </rightPowerRail>
+          </LD>
+        </body>
+      </pou>
+    </pous>
+  </types>
+  <instances>
+    <configurations />
+  </instances>
+</project>

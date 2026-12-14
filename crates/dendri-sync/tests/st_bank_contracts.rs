@@ -2015,3 +2015,1231 @@ fn st_014_bottling_line_native_views_match_trace_after_toml_reopen() {
         }
     });
 }
+
+fn assert_st_020_hydraulic_node_trace(
+    bundle: &BoardProgramBundle,
+    lang: AuthoringLanguage,
+    label: &str,
+    trace: &str,
+) {
+    let reopened = reopen_and_validate_board("hydraulic_node", bundle, lang, label);
+    let board = &reopened.boards[0];
+    let mut io = MemoryBoardIo::default();
+    let mut vm = BoardVm::new(board, VmConfig::default()).unwrap();
+    let mut previous_case = "";
+    for (scan_idx, line) in trace.lines().skip(1).enumerate() {
+        let columns: Vec<_> = line.split(',').collect();
+        let [
+            scenario,
+            _scan,
+            now_ms,
+            reset_cmd,
+            raw_temp,
+            raw_press,
+            raw_curr,
+            sampled,
+            temp_avg,
+            temp_c,
+            temp_count,
+            temp_low,
+            temp_high,
+            temp_fault,
+            press_avg,
+            press_bar,
+            press_count,
+            press_low,
+            press_high,
+            press_fault,
+            curr_avg,
+            curr_a,
+            curr_count,
+            curr_low,
+            curr_high,
+            curr_fault,
+            any_proc,
+            any_fault,
+        ] = columns.as_slice()
+        else {
+            panic!("Invalid ST-020 trace row: {line}");
+        };
+        if *scenario != previous_case {
+            io = MemoryBoardIo::default();
+            vm = BoardVm::new(board, VmConfig::default()).unwrap();
+            vm.boot(&mut io).unwrap();
+            previous_case = scenario;
+        }
+        for (name, value) in [
+            ("NowMs", Value::Dint(now_ms.parse().unwrap())),
+            ("ResetCmd", Value::Bool(*reset_cmd == "1")),
+            ("RawTemp", Value::Dint(raw_temp.parse().unwrap())),
+            ("RawPress", Value::Dint(raw_press.parse().unwrap())),
+            ("RawCurr", Value::Dint(raw_curr.parse().unwrap())),
+        ] {
+            assert!(vm.set_global(name, value), "{label}: missing {name}");
+        }
+        vm.run_plc_scan(10_000, &mut io).unwrap();
+        for (name, expected) in [
+            ("TempAvg", temp_avg),
+            ("TempC", temp_c),
+            ("TempCount", temp_count),
+            ("PressAvg", press_avg),
+            ("PressBar", press_bar),
+            ("PressCount", press_count),
+            ("CurrAvg", curr_avg),
+            ("CurrA", curr_a),
+            ("CurrCount", curr_count),
+        ] {
+            assert_eq!(
+                vm.get_global(name),
+                Some(&Value::Dint(expected.parse().unwrap())),
+                "{label}: {name} at {scenario}/{scan_idx}",
+            );
+        }
+        for (name, expected) in [
+            ("SampledThisScan", *sampled == "1"),
+            ("TempLowAlarm", *temp_low == "1"),
+            ("TempHighAlarm", *temp_high == "1"),
+            ("TempFault", *temp_fault == "1"),
+            ("PressLowAlarm", *press_low == "1"),
+            ("PressHighAlarm", *press_high == "1"),
+            ("PressFault", *press_fault == "1"),
+            ("CurrLowAlarm", *curr_low == "1"),
+            ("CurrHighAlarm", *curr_high == "1"),
+            ("CurrFault", *curr_fault == "1"),
+            ("AnyProcessAlarm", *any_proc == "1"),
+            ("AnySensorFault", *any_fault == "1"),
+        ] {
+            assert_eq!(
+                vm.get_global(name),
+                Some(&Value::Bool(expected)),
+                "{label}: {name} at {scenario}/{scan_idx}",
+            );
+        }
+    }
+}
+
+#[test]
+fn st_020_hydraulic_node_native_views_match_trace_after_toml_reopen() {
+    let case = repo_root().join("docs/scripts/st/ST-020");
+    let trace = std::fs::read_to_string(case.join("trace.csv")).unwrap();
+    let ctx = BoardContext::plc_1200_open_1214("hydraulic_node");
+    let st = StFrontend::new();
+    verify_st_case_views(&case, "hydraulic_node", "hydraulic-node", |bundle, lang, path| {
+        assert_st_020_hydraulic_node_trace(bundle, lang, path, &trace);
+        if lang == AuthoringLanguage::Ladder {
+            let generated = st.emit(bundle, &ctx).unwrap().value;
+            let parsed = st.parse(&generated, &ctx).unwrap().value;
+            assert_st_020_hydraulic_node_trace(&parsed, AuthoringLanguage::St, "LD -> ST", &trace);
+        }
+    });
+}
+
+fn decode_hex_or_dash(hex: &str) -> String {
+    if hex == "-" {
+        return String::new();
+    }
+    let bytes: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect();
+    String::from_utf8(bytes).unwrap()
+}
+
+fn assert_st_021_http_telemetry_trace(
+    bundle: &BoardProgramBundle,
+    lang: AuthoringLanguage,
+    label: &str,
+    trace: &str,
+) {
+    let reopened = reopen_and_validate_board("http_telemetry", bundle, lang, label);
+    let board = &reopened.boards[0];
+    let mut io = MemoryBoardIo::default();
+    let mut vm = BoardVm::new(board, VmConfig::default()).unwrap();
+    let mut previous_case = "";
+    for line in trace.lines().skip(1) {
+        let columns: Vec<_> = line.split(',').collect();
+        let [
+            scenario,
+            scan,
+            now_ms,
+            temp_tenths,
+            press_tenths,
+            ext_fault,
+            rx_valid,
+            rx_chunk_hex,
+            pump_enabled,
+            pump_output,
+            setpoint_tenths,
+            safety_lockout,
+            request_count,
+            response_ready,
+            http_status,
+            body_len,
+            http_error_light,
+            head_hex,
+            body_hex,
+        ] = columns.as_slice()
+        else {
+            panic!("Invalid ST-021 trace row: {line}");
+        };
+        if *scenario != previous_case {
+            io = MemoryBoardIo::default();
+            vm = BoardVm::new(board, VmConfig::default()).unwrap();
+            vm.boot(&mut io).unwrap();
+            previous_case = scenario;
+        }
+        for (name, value) in [
+            ("NowMs", Value::Dint(now_ms.parse().unwrap())),
+            ("TempTenths", Value::Dint(temp_tenths.parse().unwrap())),
+            ("PressTenths", Value::Dint(press_tenths.parse().unwrap())),
+            ("ExtFault", Value::Bool(*ext_fault == "1")),
+            ("RxChunkValid", Value::Bool(*rx_valid == "1")),
+            (
+                "RxChunk",
+                Value::String {
+                    text: decode_hex_or_dash(rx_chunk_hex),
+                    max_len: 128,
+                },
+            ),
+        ] {
+            assert!(vm.set_global(name, value), "{label}: missing {name}");
+        }
+        vm.run_plc_scan(10_000, &mut io).unwrap();
+        for (name, expected) in [
+            ("PumpEnabled", *pump_enabled == "1"),
+            ("PumpOutput", *pump_output == "1"),
+            ("SafetyLockout", *safety_lockout == "1"),
+            ("ResponseReady", *response_ready == "1"),
+            ("HttpErrorLight", *http_error_light == "1"),
+        ] {
+            assert_eq!(
+                vm.get_global(name),
+                Some(&Value::Bool(expected)),
+                "{label}: {name} at {scenario}/{scan}",
+            );
+        }
+        for (name, expected) in [
+            ("SetpointTenths", setpoint_tenths),
+            ("RequestCount", request_count),
+            ("HttpStatus", http_status),
+            ("BodyLen", body_len),
+        ] {
+            assert_eq!(
+                vm.get_global(name),
+                Some(&Value::Dint(expected.parse().unwrap())),
+                "{label}: {name} at {scenario}/{scan}",
+            );
+        }
+        for (name, want_hex) in [("ResponseHead", head_hex), ("ResponseBody", body_hex)] {
+            let Some(Value::String { text, .. }) = vm.get_global(name) else {
+                panic!("{label}: missing String {name} at {scenario}/{scan}");
+            };
+            let actual_hex = if text.is_empty() {
+                "-".to_owned()
+            } else {
+                text.as_bytes()
+                    .iter()
+                    .map(|byte| format!("{byte:02X}"))
+                    .collect()
+            };
+            assert_eq!(
+                actual_hex, *want_hex,
+                "{label}: {name} at {scenario}/{scan}",
+            );
+        }
+    }
+}
+
+#[test]
+fn st_021_http_telemetry_native_views_match_trace_after_toml_reopen() {
+    let case = repo_root().join("docs/scripts/st/ST-021");
+    let trace = std::fs::read_to_string(case.join("trace.csv")).unwrap();
+    let ctx = BoardContext::plc_1200_open_1214("http_telemetry");
+    let st = StFrontend::new();
+    verify_st_case_views(&case, "http_telemetry", "http-telemetry", |bundle, lang, path| {
+        assert_st_021_http_telemetry_trace(bundle, lang, path, &trace);
+        if lang == AuthoringLanguage::Ladder {
+            let generated = st.emit(bundle, &ctx).unwrap().value;
+            let parsed = st.parse(&generated, &ctx).unwrap().value;
+            assert_st_021_http_telemetry_trace(&parsed, AuthoringLanguage::St, "LD -> ST", &trace);
+        }
+    });
+}
+
+fn assert_st_018_modbus_tcp_cell_trace(
+    bundle: &BoardProgramBundle,
+    lang: AuthoringLanguage,
+    label: &str,
+    trace: &str,
+) {
+    let reopened = reopen_and_validate_board("modbus_tcp_cell", bundle, lang, label);
+    let board = &reopened.boards[0];
+    let mut io = MemoryBoardIo::default();
+    let mut vm = BoardVm::new(board, VmConfig::default()).unwrap();
+    let mut previous_case = "";
+    for line in trace.lines().skip(1) {
+        let columns: Vec<_> = line.split(',').collect();
+        let [
+            scenario,
+            scan,
+            seed_tx_id,
+            link_carrier,
+            run_switch,
+            reset_pb,
+            now_ms,
+            dose_setpoint,
+            batch_target,
+            resp_ready,
+            resp_tx_id,
+            resp_proto_id,
+            resp_unit_id,
+            resp_fn,
+            resp_byte_count,
+            resp_len,
+            resp_start_addr,
+            resp_qty,
+            resp_status,
+            resp_actual_dose,
+            resp_bottle_count,
+            resp_heartbeat,
+            link_state,
+            tx_id,
+            expected_tx_id,
+            pending_fn,
+            consec_failures,
+            stale_frames,
+            tx_ready,
+            tx_frame_len,
+            cmd_word,
+            sync_complete,
+            link_loss_alarm,
+            sync_ok_light,
+            cell_run_light,
+            plc_fault_light,
+            plc_status,
+            actual_dose,
+            bottle_count,
+            plc_heartbeat,
+            emergency_active,
+            plc_running,
+            plc_fault,
+            frame_hex,
+        ] = columns.as_slice()
+        else {
+            panic!("Invalid ST-018 trace row: {line}");
+        };
+        if *scenario != previous_case {
+            io = MemoryBoardIo::default();
+            vm = BoardVm::new(board, VmConfig::default()).unwrap();
+            vm.boot(&mut io).unwrap();
+            let seed_tx: i32 = seed_tx_id.parse().unwrap();
+            if seed_tx != 0 {
+                assert!(vm.set_global("TxID", Value::Dint(seed_tx)), "{label}: missing TxID");
+            }
+            previous_case = scenario;
+        }
+        for (name, value) in [
+            ("LinkCarrier", Value::Bool(*link_carrier == "1")),
+            ("RunSwitch", Value::Bool(*run_switch == "1")),
+            ("ResetPB", Value::Bool(*reset_pb == "1")),
+            ("NowMs", Value::Dint(now_ms.parse().unwrap())),
+            ("DoseSetpoint", Value::Dint(dose_setpoint.parse().unwrap())),
+            ("BatchTarget", Value::Dint(batch_target.parse().unwrap())),
+            ("ResponseReady", Value::Bool(*resp_ready == "1")),
+            ("ResponseTxID", Value::Dint(resp_tx_id.parse().unwrap())),
+            ("ResponseProtocolID", Value::Dint(resp_proto_id.parse().unwrap())),
+            ("ResponseUnitID", Value::Dint(resp_unit_id.parse().unwrap())),
+            ("ResponseFunction", Value::Dint(resp_fn.parse().unwrap())),
+            ("ResponseByteCount", Value::Dint(resp_byte_count.parse().unwrap())),
+            ("ResponseLength", Value::Dint(resp_len.parse().unwrap())),
+            ("ResponseStartAddress", Value::Dint(resp_start_addr.parse().unwrap())),
+            ("ResponseQuantity", Value::Dint(resp_qty.parse().unwrap())),
+            ("ResponseStatus", Value::Dint(resp_status.parse().unwrap())),
+            ("ResponseActualDose", Value::Dint(resp_actual_dose.parse().unwrap())),
+            ("ResponseBottleCount", Value::Dint(resp_bottle_count.parse().unwrap())),
+            ("ResponseHeartbeat", Value::Dint(resp_heartbeat.parse().unwrap())),
+        ] {
+            assert!(vm.set_global(name, value), "{label}: missing {name}");
+        }
+        vm.run_plc_scan(10_000, &mut io).unwrap();
+        for (name, expected) in [
+            ("LinkState", link_state),
+            ("TxID", tx_id),
+            ("ExpectedTxID", expected_tx_id),
+            ("PendingFunction", pending_fn),
+            ("ConsecutiveFailures", consec_failures),
+            ("StaleFrames", stale_frames),
+            ("TxFrameLength", tx_frame_len),
+            ("CmdWord", cmd_word),
+            ("PLCStatus", plc_status),
+            ("ActualDose", actual_dose),
+            ("BottleCount", bottle_count),
+            ("PLCHeartbeat", plc_heartbeat),
+        ] {
+            assert_eq!(
+                vm.get_global(name),
+                Some(&Value::Dint(expected.parse().unwrap())),
+                "{label}: {name} at {scenario}/{scan}",
+            );
+        }
+        for (name, expected) in [
+            ("TxReady", *tx_ready == "1"),
+            ("SyncComplete", *sync_complete == "1"),
+            ("LinkLossAlarm", *link_loss_alarm == "1"),
+            ("SyncOKLight", *sync_ok_light == "1"),
+            ("CellRunLight", *cell_run_light == "1"),
+            ("PLCFaultLight", *plc_fault_light == "1"),
+            ("EmergencyActive", *emergency_active == "1"),
+            ("PLCRunning", *plc_running == "1"),
+            ("PLCFault", *plc_fault == "1"),
+        ] {
+            assert_eq!(
+                vm.get_global(name),
+                Some(&Value::Bool(expected)),
+                "{label}: {name} at {scenario}/{scan}",
+            );
+        }
+        let expected_len: usize = tx_frame_len.parse().unwrap();
+        let Some(Value::Array(items)) = vm.get_global("TxFrame") else {
+            panic!("{label}: missing Array TxFrame at {scenario}/{scan}");
+        };
+        let actual_hex: String = items
+            .iter()
+            .take(expected_len)
+            .map(|item| match item {
+                Value::Byte(b) => format!("{b:02X}"),
+                other => panic!("{label}: non-Byte TxFrame element {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            actual_hex, *frame_hex,
+            "{label}: TxFrame at {scenario}/{scan}",
+        );
+    }
+}
+
+#[test]
+fn st_018_modbus_tcp_cell_native_views_match_trace_after_toml_reopen() {
+    let case = repo_root().join("docs/scripts/st/ST-018");
+    let trace = std::fs::read_to_string(case.join("trace.csv")).unwrap();
+    let ctx = BoardContext::plc_1200_open_1214("modbus_tcp_cell");
+    let st = StFrontend::new();
+    verify_st_case_views(&case, "modbus_tcp_cell", "modbus-tcp-cell", |bundle, lang, path| {
+        assert_st_018_modbus_tcp_cell_trace(bundle, lang, path, &trace);
+        if lang == AuthoringLanguage::Ladder {
+            let generated = st.emit(bundle, &ctx).unwrap().value;
+            let parsed = st.parse(&generated, &ctx).unwrap().value;
+            assert_st_018_modbus_tcp_cell_trace(&parsed, AuthoringLanguage::St, "LD -> ST", &trace);
+        }
+    });
+}
+
+fn assert_st_019_freight_elevator_trace(
+    bundle: &BoardProgramBundle,
+    lang: AuthoringLanguage,
+    label: &str,
+    trace: &str,
+) {
+    let reopened = reopen_and_validate_board("freight_elevator", bundle, lang, label);
+    let board = &reopened.boards[0];
+    let mut io = MemoryBoardIo::default();
+    let mut vm = BoardVm::new(board, VmConfig::default()).unwrap();
+    let mut previous_case = "";
+    for line in trace.lines().skip(1) {
+        let columns: Vec<_> = line.split(',').collect();
+        let [
+            scenario,
+            scan,
+            now_ms,
+            call_request,
+            call_floor,
+            call_from_cabin,
+            cabin_key_1,
+            cabin_key_2,
+            current_floor,
+            floor_aligned,
+            door_closed,
+            door_locked,
+            door_open,
+            door_obstruction,
+            mains_power_ok,
+            emergency_stop,
+            reset_pb,
+            state,
+            target_floor,
+            queue_head,
+            queue_tail,
+            queue_count,
+            last_call_result,
+            dwell_started_ms,
+            fault_latched,
+            power_fail_light,
+            forced_door_alarm,
+            fault_light,
+            motor_up,
+            motor_down,
+            safety_brake,
+            door_open_cmd,
+            door_close_cmd,
+            door_lock_cmd,
+            queue_slots,
+        ] = columns.as_slice()
+        else {
+            panic!("Invalid ST-019 trace row: {line}");
+        };
+        if *scenario != previous_case {
+            io = MemoryBoardIo::default();
+            vm = BoardVm::new(board, VmConfig::default()).unwrap();
+            vm.boot(&mut io).unwrap();
+            previous_case = scenario;
+        }
+        for (name, value) in [
+            ("NowMs", Value::Dint(now_ms.parse().unwrap())),
+            ("CallRequest", Value::Bool(*call_request == "1")),
+            ("CallFloor", Value::Dint(call_floor.parse().unwrap())),
+            ("CallFromCabin", Value::Bool(*call_from_cabin == "1")),
+            ("CabinKey1", Value::Bool(*cabin_key_1 == "1")),
+            ("CabinKey2", Value::Bool(*cabin_key_2 == "1")),
+            ("CurrentFloor", Value::Dint(current_floor.parse().unwrap())),
+            ("FloorAligned", Value::Bool(*floor_aligned == "1")),
+            ("DoorClosed", Value::Bool(*door_closed == "1")),
+            ("DoorLocked", Value::Bool(*door_locked == "1")),
+            ("DoorOpen", Value::Bool(*door_open == "1")),
+            ("DoorObstruction", Value::Bool(*door_obstruction == "1")),
+            ("MainsPowerOK", Value::Bool(*mains_power_ok == "1")),
+            ("EmergencyStop", Value::Bool(*emergency_stop == "1")),
+            ("ResetPB", Value::Bool(*reset_pb == "1")),
+        ] {
+            assert!(vm.set_global(name, value), "{label}: missing {name}");
+        }
+        vm.run_plc_scan(10_000, &mut io).unwrap();
+        for (name, expected) in [
+            ("State", state),
+            ("TargetFloor", target_floor),
+            ("QueueHead", queue_head),
+            ("QueueTail", queue_tail),
+            ("QueueCount", queue_count),
+            ("LastCallResult", last_call_result),
+            ("DwellStartedMs", dwell_started_ms),
+        ] {
+            assert_eq!(
+                vm.get_global(name),
+                Some(&Value::Dint(expected.parse().unwrap())),
+                "{label}: {name} at {scenario}/{scan}",
+            );
+        }
+        for (name, expected) in [
+            ("FaultLatched", *fault_latched == "1"),
+            ("PowerFailLight", *power_fail_light == "1"),
+            ("ForcedDoorAlarm", *forced_door_alarm == "1"),
+            ("FaultLight", *fault_light == "1"),
+            ("MotorUp", *motor_up == "1"),
+            ("MotorDown", *motor_down == "1"),
+            ("SafetyBrake", *safety_brake == "1"),
+            ("DoorOpenCmd", *door_open_cmd == "1"),
+            ("DoorCloseCmd", *door_close_cmd == "1"),
+            ("DoorLockCmd", *door_lock_cmd == "1"),
+        ] {
+            assert_eq!(
+                vm.get_global(name),
+                Some(&Value::Bool(expected)),
+                "{label}: {name} at {scenario}/{scan}",
+            );
+        }
+        let Some(Value::Array(items)) = vm.get_global("Queue") else {
+            panic!("{label}: missing Array Queue at {scenario}/{scan}");
+        };
+        let actual_slots: String = items
+            .iter()
+            .map(|item| match item {
+                Value::Dint(slot) => slot.to_string(),
+                other => panic!("{label}: non-Dint Queue element {other:?}"),
+            })
+            .collect::<Vec<_>>()
+            .join(":");
+        assert_eq!(
+            actual_slots, *queue_slots,
+            "{label}: QueueSlots at {scenario}/{scan}",
+        );
+    }
+}
+
+#[test]
+fn st_019_freight_elevator_native_views_match_trace_after_toml_reopen() {
+    let case = repo_root().join("docs/scripts/st/ST-019");
+    let trace = std::fs::read_to_string(case.join("trace.csv")).unwrap();
+    let ctx = BoardContext::plc_1200_open_1214("freight_elevator");
+    let st = StFrontend::new();
+    verify_st_case_views(&case, "freight_elevator", "freight-elevator", |bundle, lang, path| {
+        assert_st_019_freight_elevator_trace(bundle, lang, path, &trace);
+        if lang == AuthoringLanguage::Ladder {
+            let generated = st.emit(bundle, &ctx).unwrap().value;
+            let parsed = st.parse(&generated, &ctx).unwrap().value;
+            assert_st_019_freight_elevator_trace(&parsed, AuthoringLanguage::St, "LD -> ST", &trace);
+        }
+    });
+}
+
+fn assert_st_024_ultrasonic_anticollision_trace(
+    bundle: &BoardProgramBundle,
+    lang: AuthoringLanguage,
+    label: &str,
+    trace: &str,
+) {
+    let reopened = reopen_and_validate_board("ultrasonic_anticollision", bundle, lang, label);
+    let board = &reopened.boards[0];
+    let mut io = MemoryBoardIo::default();
+    let mut vm = BoardVm::new(board, VmConfig::default()).unwrap();
+    let mut previous_case = "";
+    for line in trace.lines().skip(1) {
+        let columns: Vec<_> = line.split(',').collect();
+        let [
+            scenario,
+            scan,
+            variant,
+            now_ms,
+            emergency_ok,
+            reset_cmd,
+            echo_us,
+            ping_fired,
+            dist_cm,
+            missed_reads,
+            mode_state,
+            servo_deg,
+            servo_pulse_us,
+            left_pwm,
+            right_pwm,
+            left_fwd,
+            left_rev,
+            right_fwd,
+            right_rev,
+            fault_latched,
+            alarm_light,
+        ] = columns.as_slice()
+        else {
+            panic!("Invalid ST-024 trace row: {line}");
+        };
+        if *scenario != previous_case {
+            io = MemoryBoardIo::default();
+            vm = BoardVm::new(board, VmConfig::default()).unwrap();
+            vm.boot(&mut io).unwrap();
+            previous_case = scenario;
+        }
+        for (name, value) in [
+            ("Variant", Value::Dint(variant.parse().unwrap())),
+            ("NowMs", Value::Dint(now_ms.parse().unwrap())),
+            ("EmergencyOk", Value::Bool(*emergency_ok == "1")),
+            ("ResetCmd", Value::Bool(*reset_cmd == "1")),
+            ("EchoUs", Value::Dint(echo_us.parse().unwrap())),
+        ] {
+            assert!(vm.set_global(name, value), "{label}: missing {name}");
+        }
+        vm.run_plc_scan(10_000, &mut io).unwrap();
+        for (name, expected) in [
+            ("DistCm", dist_cm),
+            ("MissedReads", missed_reads),
+            ("ModeState", mode_state),
+            ("ServoDeg", servo_deg),
+            ("ServoPulseUs", servo_pulse_us),
+            ("LeftPwmPct", left_pwm),
+            ("RightPwmPct", right_pwm),
+        ] {
+            assert_eq!(
+                vm.get_global(name),
+                Some(&Value::Dint(expected.parse().unwrap())),
+                "{label}: {name} at {scenario}/{scan}",
+            );
+        }
+        for (name, expected) in [
+            ("PingFired", *ping_fired == "1"),
+            ("LeftFwd", *left_fwd == "1"),
+            ("LeftRev", *left_rev == "1"),
+            ("RightFwd", *right_fwd == "1"),
+            ("RightRev", *right_rev == "1"),
+            ("FaultLatched", *fault_latched == "1"),
+            ("AlarmLight", *alarm_light == "1"),
+        ] {
+            assert_eq!(
+                vm.get_global(name),
+                Some(&Value::Bool(expected)),
+                "{label}: {name} at {scenario}/{scan}",
+            );
+        }
+    }
+}
+
+#[test]
+fn st_024_ultrasonic_anticollision_native_views_match_trace_after_toml_reopen() {
+    let case = repo_root().join("docs/scripts/st/ST-024");
+    let trace = std::fs::read_to_string(case.join("trace.csv")).unwrap();
+    let ctx = BoardContext::plc_1200_open_1214("ultrasonic_anticollision");
+    let st = StFrontend::new();
+    verify_st_case_views(
+        &case,
+        "ultrasonic_anticollision",
+        "ultrasonic-anticollision",
+        |bundle, lang, path| {
+            assert_st_024_ultrasonic_anticollision_trace(bundle, lang, path, &trace);
+            if lang == AuthoringLanguage::Ladder {
+                let generated = st.emit(bundle, &ctx).unwrap().value;
+                let parsed = st.parse(&generated, &ctx).unwrap().value;
+                assert_st_024_ultrasonic_anticollision_trace(
+                    &parsed,
+                    AuthoringLanguage::St,
+                    "LD -> ST",
+                    &trace,
+                );
+            }
+        },
+    );
+}
+
+fn assert_st_025_vision_inspection_trace(
+    bundle: &BoardProgramBundle,
+    lang: AuthoringLanguage,
+    label: &str,
+    trace: &str,
+) {
+    let reopened = reopen_and_validate_board("vision_inspection", bundle, lang, label);
+    let board = &reopened.boards[0];
+    let mut io = MemoryBoardIo::default();
+    let mut vm = BoardVm::new(board, VmConfig::default()).unwrap();
+    let mut previous_case = "";
+    for line in trace.lines().skip(1) {
+        let columns: Vec<_> = line.split(',').collect();
+        let [
+            scenario,
+            scan,
+            now_ms,
+            rx_byte_valid,
+            rx_byte,
+            range_valid,
+            range_mm,
+            camera_linked,
+            last_seq,
+            valid_frames,
+            obs_valid,
+            obs_offset,
+            crc_errors,
+            stale_seq,
+            raw_dist_mm,
+            filt_dist_mm,
+            motion_active,
+            link_lost_light,
+            base_pwm,
+            left_pwm,
+            right_pwm,
+        ] = columns.as_slice()
+        else {
+            panic!("Invalid ST-025 trace row: {line}");
+        };
+        if *scenario != previous_case {
+            io = MemoryBoardIo::default();
+            vm = BoardVm::new(board, VmConfig::default()).unwrap();
+            vm.boot(&mut io).unwrap();
+            previous_case = scenario;
+        }
+        for (name, value) in [
+            ("NowMs", Value::Dint(now_ms.parse().unwrap())),
+            ("RxByteValid", Value::Bool(*rx_byte_valid == "1")),
+            ("RxByte", Value::Byte(rx_byte.parse().unwrap())),
+            ("RangeSampleValid", Value::Bool(*range_valid == "1")),
+            ("RangeSampleMm", Value::Dint(range_mm.parse().unwrap())),
+        ] {
+            assert!(vm.set_global(name, value), "{label}: missing {name}");
+        }
+        vm.run_plc_scan(10_000, &mut io).unwrap();
+        for (name, expected) in [
+            ("LastSeq", last_seq),
+            ("ValidFrames", valid_frames),
+            ("ObsOffset", obs_offset),
+            ("CrcErrors", crc_errors),
+            ("StaleSeqCount", stale_seq),
+            ("RawDistMm", raw_dist_mm),
+            ("FilteredDistMm", filt_dist_mm),
+            ("BasePwm", base_pwm),
+            ("LeftPwm", left_pwm),
+            ("RightPwm", right_pwm),
+        ] {
+            assert_eq!(
+                vm.get_global(name),
+                Some(&Value::Dint(expected.parse().unwrap())),
+                "{label}: {name} at {scenario}/{scan}",
+            );
+        }
+        for (name, expected) in [
+            ("CameraLinked", *camera_linked == "1"),
+            ("ObsValid", *obs_valid == "1"),
+            ("MotionActive", *motion_active == "1"),
+            ("LinkLostLight", *link_lost_light == "1"),
+        ] {
+            assert_eq!(
+                vm.get_global(name),
+                Some(&Value::Bool(expected)),
+                "{label}: {name} at {scenario}/{scan}",
+            );
+        }
+    }
+}
+
+#[test]
+fn st_025_vision_inspection_native_views_match_trace_after_toml_reopen() {
+    let case = repo_root().join("docs/scripts/st/ST-025");
+    let trace = std::fs::read_to_string(case.join("trace.csv")).unwrap();
+    let ctx = BoardContext::plc_1200_open_1214("vision_inspection");
+    let st = StFrontend::new();
+    verify_st_case_views(&case, "vision_inspection", "vision-inspection", |bundle, lang, path| {
+        assert_st_025_vision_inspection_trace(bundle, lang, path, &trace);
+        if lang == AuthoringLanguage::Ladder {
+            let generated = st.emit(bundle, &ctx).unwrap().value;
+            let parsed = st.parse(&generated, &ctx).unwrap().value;
+            assert_st_025_vision_inspection_trace(&parsed, AuthoringLanguage::St, "LD -> ST", &trace);
+        }
+    });
+}
+
+fn assert_st_026_chemical_dosing_trace(
+    bundle: &BoardProgramBundle,
+    lang: AuthoringLanguage,
+    label: &str,
+    trace: &str,
+) {
+    let reopened = reopen_and_validate_board("chemical_dosing", bundle, lang, label);
+    let board = &reopened.boards[0];
+    let mut io = MemoryBoardIo::default();
+    let mut vm = BoardVm::new(board, VmConfig::default()).unwrap();
+    let mut previous_case = "";
+    for line in trace.lines().skip(1) {
+        let columns: Vec<_> = line.split(',').collect();
+        let [
+            scenario,
+            scan,
+            now_ms,
+            manual_cmd,
+            reset_cmd,
+            tank_low,
+            raw_adc,
+            i2c_ack,
+            b0,
+            b1,
+            crct,
+            b3,
+            b4,
+            crch,
+            await_conv,
+            temp_tenths,
+            soil_pct,
+            consec_errors,
+            sensor_fault,
+            frost_lock,
+            valve_timeout,
+            stall_fault,
+            manual_rejected,
+            valve_cmd,
+            alarm_led,
+            wdt_feed,
+        ] = columns.as_slice()
+        else {
+            panic!("Invalid ST-026 trace row: {line}");
+        };
+        if *scenario != previous_case {
+            io = MemoryBoardIo::default();
+            vm = BoardVm::new(board, VmConfig::default()).unwrap();
+            vm.boot(&mut io).unwrap();
+            previous_case = scenario;
+        }
+        for (name, value) in [
+            ("NowMs", Value::Dint(now_ms.parse().unwrap())),
+            ("ManualCmd", Value::Bool(*manual_cmd == "1")),
+            ("ResetCmd", Value::Bool(*reset_cmd == "1")),
+            ("TankLow", Value::Bool(*tank_low == "1")),
+            ("RawAdc", Value::Dint(raw_adc.parse().unwrap())),
+            ("I2cAck", Value::Bool(*i2c_ack == "1")),
+            ("ShtB0", Value::Byte(b0.parse().unwrap())),
+            ("ShtB1", Value::Byte(b1.parse().unwrap())),
+            ("ShtCrcT", Value::Byte(crct.parse().unwrap())),
+            ("ShtB3", Value::Byte(b3.parse().unwrap())),
+            ("ShtB4", Value::Byte(b4.parse().unwrap())),
+            ("ShtCrcH", Value::Byte(crch.parse().unwrap())),
+        ] {
+            assert!(vm.set_global(name, value), "{label}: missing {name}");
+        }
+        vm.run_plc_scan(10_000, &mut io).unwrap();
+        for (name, expected) in [
+            ("TempTenths", temp_tenths),
+            ("SoilPct", soil_pct),
+            ("ConsecErrors", consec_errors),
+        ] {
+            assert_eq!(
+                vm.get_global(name),
+                Some(&Value::Dint(expected.parse().unwrap())),
+                "{label}: {name} at {scenario}/{scan}",
+            );
+        }
+        for (name, expected) in [
+            ("AwaitConv", *await_conv == "1"),
+            ("SensorFault", *sensor_fault == "1"),
+            ("FrostLock", *frost_lock == "1"),
+            ("ValveTimeoutAlarm", *valve_timeout == "1"),
+            ("StallFault", *stall_fault == "1"),
+            ("ManualRejected", *manual_rejected == "1"),
+            ("ValveCmd", *valve_cmd == "1"),
+            ("AlarmLed", *alarm_led == "1"),
+            ("WdtFeed", *wdt_feed == "1"),
+        ] {
+            assert_eq!(
+                vm.get_global(name),
+                Some(&Value::Bool(expected)),
+                "{label}: {name} at {scenario}/{scan}",
+            );
+        }
+    }
+}
+
+#[test]
+fn st_026_chemical_dosing_native_views_match_trace_after_toml_reopen() {
+    let case = repo_root().join("docs/scripts/st/ST-026");
+    let trace = std::fs::read_to_string(case.join("trace.csv")).unwrap();
+    let ctx = BoardContext::plc_1200_open_1214("chemical_dosing");
+    let st = StFrontend::new();
+    verify_st_case_views(&case, "chemical_dosing", "chemical-dosing", |bundle, lang, path| {
+        assert_st_026_chemical_dosing_trace(bundle, lang, path, &trace);
+        if lang == AuthoringLanguage::Ladder {
+            let generated = st.emit(bundle, &ctx).unwrap().value;
+            let parsed = st.parse(&generated, &ctx).unwrap().value;
+            assert_st_026_chemical_dosing_trace(&parsed, AuthoringLanguage::St, "LD -> ST", &trace);
+        }
+    });
+}
+
+fn assert_st_027_multi_profile_drive_trace(
+    bundle: &BoardProgramBundle,
+    lang: AuthoringLanguage,
+    label: &str,
+    trace: &str,
+) {
+    let reopened = reopen_and_validate_board("multi_profile_drive", bundle, lang, label);
+    let board = &reopened.boards[0];
+    let mut io = MemoryBoardIo::default();
+    let mut vm = BoardVm::new(board, VmConfig::default()).unwrap();
+    let mut previous_case = "";
+    for line in trace.lines().skip(1) {
+        let columns: Vec<_> = line.split(',').collect();
+        let [
+            scenario,
+            scan,
+            profile_id,
+            now_ms,
+            enable_cmd,
+            dir_req,
+            raw_adc,
+            pwm_channel,
+            fault_in,
+            reset_cmd,
+            adc_max,
+            pwm_max,
+            pwm_freq_hz,
+            max_channels,
+            target_pm,
+            current_pm,
+            active_dir,
+            raw_pwm,
+            drive_enabled,
+            channel_fault,
+            adc_fault,
+            fault_latched,
+            fault_light,
+            rev_wait,
+        ] = columns.as_slice()
+        else {
+            panic!("Invalid ST-027 trace row: {line}");
+        };
+        if *scenario != previous_case {
+            io = MemoryBoardIo::default();
+            vm = BoardVm::new(board, VmConfig::default()).unwrap();
+            vm.boot(&mut io).unwrap();
+            previous_case = scenario;
+        }
+        for (name, value) in [
+            ("ProfileId", Value::Dint(profile_id.parse().unwrap())),
+            ("NowMs", Value::Dint(now_ms.parse().unwrap())),
+            ("EnableCmd", Value::Bool(*enable_cmd == "1")),
+            ("DirReq", Value::Bool(*dir_req == "1")),
+            ("RawAdc", Value::Dint(raw_adc.parse().unwrap())),
+            ("PwmChannel", Value::Dint(pwm_channel.parse().unwrap())),
+            ("FaultIn", Value::Bool(*fault_in == "1")),
+            ("ResetCmd", Value::Bool(*reset_cmd == "1")),
+        ] {
+            assert!(vm.set_global(name, value), "{label}: missing {name}");
+        }
+        vm.run_plc_scan(10_000, &mut io).unwrap();
+        for (name, expected) in [
+            ("AdcMax", adc_max),
+            ("PwmMax", pwm_max),
+            ("PwmFreqHz", pwm_freq_hz),
+            ("MaxChannels", max_channels),
+            ("TargetPermille", target_pm),
+            ("CurrentPermille", current_pm),
+            ("RawPwm", raw_pwm),
+        ] {
+            assert_eq!(
+                vm.get_global(name),
+                Some(&Value::Dint(expected.parse().unwrap())),
+                "{label}: {name} at {scenario}/{scan}",
+            );
+        }
+        for (name, expected) in [
+            ("ActiveDir", *active_dir == "1"),
+            ("DriveEnabled", *drive_enabled == "1"),
+            ("ChannelFault", *channel_fault == "1"),
+            ("AdcFault", *adc_fault == "1"),
+            ("FaultLatched", *fault_latched == "1"),
+            ("FaultLight", *fault_light == "1"),
+            ("ReversingWait", *rev_wait == "1"),
+        ] {
+            assert_eq!(
+                vm.get_global(name),
+                Some(&Value::Bool(expected)),
+                "{label}: {name} at {scenario}/{scan}",
+            );
+        }
+    }
+}
+
+#[test]
+fn st_027_multi_profile_drive_native_views_match_trace_after_toml_reopen() {
+    let case = repo_root().join("docs/scripts/st/ST-027");
+    let trace = std::fs::read_to_string(case.join("trace.csv")).unwrap();
+    let ctx = BoardContext::plc_1200_open_1214("multi_profile_drive");
+    let st = StFrontend::new();
+    verify_st_case_views(&case, "multi_profile_drive", "multi-profile-drive", |bundle, lang, path| {
+        assert_st_027_multi_profile_drive_trace(bundle, lang, path, &trace);
+        if lang == AuthoringLanguage::Ladder {
+            let generated = st.emit(bundle, &ctx).unwrap().value;
+            let parsed = st.parse(&generated, &ctx).unwrap().value;
+            assert_st_027_multi_profile_drive_trace(&parsed, AuthoringLanguage::St, "LD -> ST", &trace);
+        }
+    });
+}
+
+fn assert_st_022_tinyml_inference_trace(
+    bundle: &BoardProgramBundle,
+    lang: AuthoringLanguage,
+    label: &str,
+    trace: &str,
+) {
+    let reopened = reopen_and_validate_board("tinyml_inference", bundle, lang, label);
+    let board = &reopened.boards[0];
+    let mut io = MemoryBoardIo::default();
+    let mut vm = BoardVm::new(board, VmConfig::default()).unwrap();
+    let mut previous_case = "";
+    for line in trace.lines().skip(1) {
+        let columns: Vec<_> = line.split(',').collect();
+        let [
+            scenario,
+            scan,
+            f0,
+            f1,
+            f2,
+            f3,
+            f4,
+            f5,
+            f6,
+            f7,
+            inf_en,
+            round_in,
+            p_l0,
+            p_l1,
+            p_l2,
+            p_l3,
+            l0,
+            l1,
+            l2,
+            l3,
+            pred_class,
+            bit0,
+            bit1,
+            alert_led,
+            inf_count,
+            round_res,
+            probe_class,
+        ] = columns.as_slice()
+        else {
+            panic!("Invalid ST-022 trace row: {line}");
+        };
+        if *scenario != previous_case {
+            io = MemoryBoardIo::default();
+            vm = BoardVm::new(board, VmConfig::default()).unwrap();
+            vm.boot(&mut io).unwrap();
+            previous_case = scenario;
+        }
+        for (name, value) in [
+            ("Feature0", Value::Dint(f0.parse().unwrap())),
+            ("Feature1", Value::Dint(f1.parse().unwrap())),
+            ("Feature2", Value::Dint(f2.parse().unwrap())),
+            ("Feature3", Value::Dint(f3.parse().unwrap())),
+            ("Feature4", Value::Dint(f4.parse().unwrap())),
+            ("Feature5", Value::Dint(f5.parse().unwrap())),
+            ("Feature6", Value::Dint(f6.parse().unwrap())),
+            ("Feature7", Value::Dint(f7.parse().unwrap())),
+            ("InferenceEnable", Value::Bool(*inf_en == "1")),
+            ("RoundProbeInput", Value::Dint(round_in.parse().unwrap())),
+            ("ProbeLogit0", Value::Dint(p_l0.parse().unwrap())),
+            ("ProbeLogit1", Value::Dint(p_l1.parse().unwrap())),
+            ("ProbeLogit2", Value::Dint(p_l2.parse().unwrap())),
+            ("ProbeLogit3", Value::Dint(p_l3.parse().unwrap())),
+        ] {
+            assert!(vm.set_global(name, value), "{label}: missing {name}");
+        }
+        vm.run_plc_scan(10_000, &mut io).unwrap();
+        for (name, expected) in [
+            ("Logit0", l0),
+            ("Logit1", l1),
+            ("Logit2", l2),
+            ("Logit3", l3),
+            ("PredClass", pred_class),
+            ("InferenceCount", inf_count),
+            ("RoundProbeResult", round_res),
+            ("ProbeClass", probe_class),
+        ] {
+            assert_eq!(
+                vm.get_global(name),
+                Some(&Value::Dint(expected.parse().unwrap())),
+                "{label}: {name} at {scenario}/{scan}",
+            );
+        }
+        for (name, expected) in [
+            ("ClassBit0", *bit0 == "1"),
+            ("ClassBit1", *bit1 == "1"),
+            ("AlertLed", *alert_led == "1"),
+        ] {
+            assert_eq!(
+                vm.get_global(name),
+                Some(&Value::Bool(expected)),
+                "{label}: {name} at {scenario}/{scan}",
+            );
+        }
+    }
+}
+
+#[test]
+fn st_022_tinyml_inference_native_views_match_trace_after_toml_reopen() {
+    let case = repo_root().join("docs/scripts/st/ST-022");
+    let trace = std::fs::read_to_string(case.join("trace.csv")).unwrap();
+    let ctx = BoardContext::plc_1200_open_1214("tinyml_inference");
+    let st = StFrontend::new();
+    verify_st_case_views(&case, "tinyml_inference", "tinyml-inference", |bundle, lang, path| {
+        assert_st_022_tinyml_inference_trace(bundle, lang, path, &trace);
+        if lang == AuthoringLanguage::Ladder {
+            let generated = st.emit(bundle, &ctx).unwrap().value;
+            let parsed = st.parse(&generated, &ctx).unwrap().value;
+            assert_st_022_tinyml_inference_trace(&parsed, AuthoringLanguage::St, "LD -> ST", &trace);
+        }
+    });
+}
+
+fn assert_st_023_rs232_console_trace(
+    bundle: &BoardProgramBundle,
+    lang: AuthoringLanguage,
+    label: &str,
+    trace: &str,
+) {
+    let reopened = reopen_and_validate_board("rs232_console", bundle, lang, label);
+    let board = &reopened.boards[0];
+    let mut io = MemoryBoardIo::default();
+    let mut vm = BoardVm::new(board, VmConfig::default()).unwrap();
+    let mut previous_case = "";
+    for line in trace.lines().skip(1) {
+        let columns: Vec<_> = line.split(',').collect();
+        let [
+            scenario,
+            scan,
+            rx_valid,
+            rx_byte,
+            tx_len,
+            tx_hex,
+            voltage_mv,
+            err_code,
+            status_led,
+            err_led,
+            line_len,
+            overflowed,
+        ] = columns.as_slice()
+        else {
+            panic!("Invalid ST-023 trace row: {line}");
+        };
+        if *scenario != previous_case {
+            io = MemoryBoardIo::default();
+            vm = BoardVm::new(board, VmConfig::default()).unwrap();
+            vm.boot(&mut io).unwrap();
+            previous_case = scenario;
+        }
+        let rx_u8: u8 = rx_byte.parse().unwrap();
+        for (name, value) in [
+            ("RxByteValid", Value::Bool(*rx_valid == "1")),
+            ("RxByte", Value::Byte(rx_u8)),
+        ] {
+            assert!(vm.set_global(name, value), "{label}: missing {name}");
+        }
+        vm.run_plc_scan(10_000, &mut io).unwrap();
+        for (name, expected) in [
+            ("TxLen", tx_len),
+            ("VoltageMv", voltage_mv),
+            ("ErrCode", err_code),
+            ("LineLen", line_len),
+        ] {
+            assert_eq!(
+                vm.get_global(name),
+                Some(&Value::Dint(expected.parse().unwrap())),
+                "{label}: {name} at {scenario}/{scan}",
+            );
+        }
+        for (name, expected) in [
+            ("StatusLed", *status_led == "1"),
+            ("ErrLed", *err_led == "1"),
+            ("Overflowed", *overflowed == "1"),
+        ] {
+            assert_eq!(
+                vm.get_global(name),
+                Some(&Value::Bool(expected)),
+                "{label}: {name} at {scenario}/{scan}",
+            );
+        }
+        let expected_len: usize = tx_len.parse().unwrap();
+        let Some(Value::Array(items)) = vm.get_global("TxBuf") else {
+            panic!("{label}: missing Array TxBuf at {scenario}/{scan}");
+        };
+        let actual_hex = if expected_len == 0 {
+            "-".to_string()
+        } else {
+            items
+                .iter()
+                .take(expected_len)
+                .map(|item| match item {
+                    Value::Byte(b) => format!("{b:02X}"),
+                    other => panic!("{label}: non-Byte TxBuf element {other:?}"),
+                })
+                .collect()
+        };
+        assert_eq!(
+            actual_hex, *tx_hex,
+            "{label}: TxBuf at {scenario}/{scan}",
+        );
+    }
+}
+
+#[test]
+fn st_023_rs232_console_native_views_match_trace_after_toml_reopen() {
+    let case = repo_root().join("docs/scripts/st/ST-023");
+    let trace = std::fs::read_to_string(case.join("trace.csv")).unwrap();
+    let ctx = BoardContext::plc_1200_open_1214("rs232_console");
+    let st = StFrontend::new();
+    verify_st_case_views(&case, "rs232_console", "rs232-console", |bundle, lang, path| {
+        assert_st_023_rs232_console_trace(bundle, lang, path, &trace);
+        if lang == AuthoringLanguage::Ladder {
+            let generated = st.emit(bundle, &ctx).unwrap().value;
+            let parsed = st.parse(&generated, &ctx).unwrap().value;
+            assert_st_023_rs232_console_trace(&parsed, AuthoringLanguage::St, "LD -> ST", &trace);
+        }
+    });
+}

@@ -1,0 +1,457 @@
+(* Byte-oriented UART state and binary transmit storage. *)
+VAR_GLOBAL
+    RxByteValid : BOOL := FALSE;
+    RxByte : BYTE := 0;
+    LineBuf : ARRAY[0..31] OF BYTE;
+    LineLen : DINT := 0;
+    Overflowed : BOOL := FALSE;
+    LastWasCr : BOOL := FALSE;
+    TxBuf : ARRAY[0..63] OF BYTE;
+    TxLen : DINT := 0;
+    VoltageMv : DINT := 3300;
+    ErrCode : DINT := 0;
+    Mode : DINT := 1;
+    Offset : DINT := 12;
+    StatusLed : BOOL := TRUE;
+    ErrLed : BOOL := FALSE;
+END_VAR
+
+FUNCTION CopyDint : DINT
+    VAR_INPUT
+        Val : DINT;
+    END_VAR
+    RETURN Val;
+END_FUNCTION
+
+FUNCTION AppendTx : DINT
+    VAR_INPUT
+        Val : DINT;
+    END_VAR
+    IF TxLen < 64 THEN
+        TxBuf[TxLen] := DINT_TO_BYTE(Val);
+        TxLen := TxLen + 1;
+    END_IF;
+    RETURN TxLen;
+END_FUNCTION
+
+FUNCTION AppendDecimal : DINT
+    VAR_INPUT
+        Value : DINT;
+    END_VAR
+    VAR_TEMP
+        Divisor : DINT;
+        Digit : DINT;
+        Dummy : DINT;
+        Started : BOOL;
+    END_VAR
+    Divisor := 10000;
+    Started := FALSE;
+    WHILE Divisor >= 1 DO
+        Digit := (Value / Divisor) MOD 10;
+        IF (Digit > 0) OR Started OR (Divisor = 1) THEN
+            Dummy := AppendTx(48 + Digit);
+            Started := TRUE;
+        END_IF;
+        Divisor := Divisor / 10;
+    END_WHILE;
+    RETURN TxLen;
+END_FUNCTION
+
+FUNCTION EmitReply : DINT
+    VAR_INPUT
+        Code : DINT;
+    END_VAR
+    IF Code = 1 THEN
+        TxBuf[0] := DINT_TO_BYTE(62);
+        TxBuf[1] := DINT_TO_BYTE(32);
+        TxLen := 2;
+        RETURN TxLen;
+    END_IF;
+    IF Code = 2 THEN
+        TxBuf[0] := DINT_TO_BYTE(68);
+        TxBuf[1] := DINT_TO_BYTE(73);
+        TxBuf[2] := DINT_TO_BYTE(65);
+        TxBuf[3] := DINT_TO_BYTE(71);
+        TxBuf[4] := DINT_TO_BYTE(32);
+        TxBuf[5] := DINT_TO_BYTE(118);
+        TxBuf[6] := DINT_TO_BYTE(49);
+        TxBuf[7] := DINT_TO_BYTE(46);
+        TxBuf[8] := DINT_TO_BYTE(48);
+        TxBuf[9] := DINT_TO_BYTE(13);
+        TxBuf[10] := DINT_TO_BYTE(10);
+        TxBuf[11] := DINT_TO_BYTE(67);
+        TxBuf[12] := DINT_TO_BYTE(77);
+        TxBuf[13] := DINT_TO_BYTE(68);
+        TxBuf[14] := DINT_TO_BYTE(83);
+        TxBuf[15] := DINT_TO_BYTE(58);
+        TxBuf[16] := DINT_TO_BYTE(32);
+        TxBuf[17] := DINT_TO_BYTE(72);
+        TxBuf[18] := DINT_TO_BYTE(69);
+        TxBuf[19] := DINT_TO_BYTE(76);
+        TxBuf[20] := DINT_TO_BYTE(80);
+        TxBuf[21] := DINT_TO_BYTE(32);
+        TxBuf[22] := DINT_TO_BYTE(73);
+        TxBuf[23] := DINT_TO_BYTE(78);
+        TxBuf[24] := DINT_TO_BYTE(70);
+        TxBuf[25] := DINT_TO_BYTE(79);
+        TxBuf[26] := DINT_TO_BYTE(32);
+        TxBuf[27] := DINT_TO_BYTE(82);
+        TxBuf[28] := DINT_TO_BYTE(65);
+        TxBuf[29] := DINT_TO_BYTE(87);
+        TxBuf[30] := DINT_TO_BYTE(32);
+        TxBuf[31] := DINT_TO_BYTE(85);
+        TxBuf[32] := DINT_TO_BYTE(84);
+        TxBuf[33] := DINT_TO_BYTE(70);
+        TxBuf[34] := DINT_TO_BYTE(56);
+        TxBuf[35] := DINT_TO_BYTE(32);
+        TxBuf[36] := DINT_TO_BYTE(69);
+        TxBuf[37] := DINT_TO_BYTE(83);
+        TxBuf[38] := DINT_TO_BYTE(67);
+        TxBuf[39] := DINT_TO_BYTE(32);
+        TxBuf[40] := DINT_TO_BYTE(69);
+        TxBuf[41] := DINT_TO_BYTE(78);
+        TxBuf[42] := DINT_TO_BYTE(67);
+        TxBuf[43] := DINT_TO_BYTE(32);
+        TxBuf[44] := DINT_TO_BYTE(66);
+        TxBuf[45] := DINT_TO_BYTE(73);
+        TxBuf[46] := DINT_TO_BYTE(78);
+        TxBuf[47] := DINT_TO_BYTE(32);
+        TxBuf[48] := DINT_TO_BYTE(83);
+        TxBuf[49] := DINT_TO_BYTE(69);
+        TxBuf[50] := DINT_TO_BYTE(84);
+        TxBuf[51] := DINT_TO_BYTE(32);
+        TxBuf[52] := DINT_TO_BYTE(67);
+        TxBuf[53] := DINT_TO_BYTE(76);
+        TxBuf[54] := DINT_TO_BYTE(82);
+        TxBuf[55] := DINT_TO_BYTE(13);
+        TxBuf[56] := DINT_TO_BYTE(10);
+        TxLen := 57;
+        RETURN TxLen;
+    END_IF;
+    IF Code = 3 THEN
+        TxBuf[0] := DINT_TO_BYTE(65);
+        TxBuf[1] := DINT_TO_BYTE(92);
+        TxBuf[2] := DINT_TO_BYTE(110);
+        TxBuf[3] := DINT_TO_BYTE(66);
+        TxBuf[4] := DINT_TO_BYTE(124);
+        TxBuf[5] := DINT_TO_BYTE(67);
+        TxBuf[6] := DINT_TO_BYTE(92);
+        TxBuf[7] := DINT_TO_BYTE(116);
+        TxBuf[8] := DINT_TO_BYTE(68);
+        TxBuf[9] := DINT_TO_BYTE(124);
+        TxBuf[10] := DINT_TO_BYTE(69);
+        TxBuf[11] := DINT_TO_BYTE(92);
+        TxBuf[12] := DINT_TO_BYTE(34);
+        TxBuf[13] := DINT_TO_BYTE(70);
+        TxBuf[14] := DINT_TO_BYTE(13);
+        TxBuf[15] := DINT_TO_BYTE(10);
+        TxLen := 16;
+        RETURN TxLen;
+    END_IF;
+    IF Code = 4 THEN
+        TxBuf[0] := DINT_TO_BYTE(99);
+        TxBuf[1] := DINT_TO_BYTE(97);
+        TxBuf[2] := DINT_TO_BYTE(102);
+        TxBuf[3] := DINT_TO_BYTE(195);
+        TxBuf[4] := DINT_TO_BYTE(169);
+        TxBuf[5] := DINT_TO_BYTE(32);
+        TxBuf[6] := DINT_TO_BYTE(50);
+        TxBuf[7] := DINT_TO_BYTE(53);
+        TxBuf[8] := DINT_TO_BYTE(194);
+        TxBuf[9] := DINT_TO_BYTE(176);
+        TxBuf[10] := DINT_TO_BYTE(67);
+        TxBuf[11] := DINT_TO_BYTE(32);
+        TxBuf[12] := DINT_TO_BYTE(49);
+        TxBuf[13] := DINT_TO_BYTE(48);
+        TxBuf[14] := DINT_TO_BYTE(206);
+        TxBuf[15] := DINT_TO_BYTE(169);
+        TxBuf[16] := DINT_TO_BYTE(13);
+        TxBuf[17] := DINT_TO_BYTE(10);
+        TxLen := 18;
+        RETURN TxLen;
+    END_IF;
+    IF Code = 5 THEN
+        TxBuf[0] := DINT_TO_BYTE(27);
+        TxBuf[1] := DINT_TO_BYTE(91);
+        TxBuf[2] := DINT_TO_BYTE(48);
+        TxBuf[3] := DINT_TO_BYTE(109);
+        TxBuf[4] := DINT_TO_BYTE(7);
+        TxBuf[5] := DINT_TO_BYTE(8);
+        TxBuf[6] := DINT_TO_BYTE(12);
+        TxBuf[7] := DINT_TO_BYTE(11);
+        TxBuf[8] := DINT_TO_BYTE(9);
+        TxBuf[9] := DINT_TO_BYTE(63);
+        TxBuf[10] := DINT_TO_BYTE(92);
+        TxBuf[11] := DINT_TO_BYTE(34);
+        TxBuf[12] := DINT_TO_BYTE(39);
+        TxBuf[13] := DINT_TO_BYTE(27);
+        TxBuf[14] := DINT_TO_BYTE(13);
+        TxBuf[15] := DINT_TO_BYTE(10);
+        TxLen := 16;
+        RETURN TxLen;
+    END_IF;
+    IF Code = 6 THEN
+        TxBuf[0] := DINT_TO_BYTE(69);
+        TxBuf[1] := DINT_TO_BYTE(78);
+        TxBuf[2] := DINT_TO_BYTE(67);
+        TxBuf[3] := DINT_TO_BYTE(58);
+        TxBuf[4] := DINT_TO_BYTE(52);
+        TxBuf[5] := DINT_TO_BYTE(49);
+        TxBuf[6] := DINT_TO_BYTE(44);
+        TxBuf[7] := DINT_TO_BYTE(48);
+        TxBuf[8] := DINT_TO_BYTE(48);
+        TxBuf[9] := DINT_TO_BYTE(66);
+        TxBuf[10] := DINT_TO_BYTE(48);
+        TxBuf[11] := DINT_TO_BYTE(44);
+        TxBuf[12] := DINT_TO_BYTE(48);
+        TxBuf[13] := DINT_TO_BYTE(48);
+        TxBuf[14] := DINT_TO_BYTE(48);
+        TxBuf[15] := DINT_TO_BYTE(48);
+        TxBuf[16] := DINT_TO_BYTE(48);
+        TxBuf[17] := DINT_TO_BYTE(51);
+        TxBuf[18] := DINT_TO_BYTE(65);
+        TxBuf[19] := DINT_TO_BYTE(57);
+        TxBuf[20] := DINT_TO_BYTE(44);
+        TxBuf[21] := DINT_TO_BYTE(48);
+        TxBuf[22] := DINT_TO_BYTE(48);
+        TxBuf[23] := DINT_TO_BYTE(53);
+        TxBuf[24] := DINT_TO_BYTE(65);
+        TxBuf[25] := DINT_TO_BYTE(13);
+        TxBuf[26] := DINT_TO_BYTE(10);
+        TxLen := 27;
+        RETURN TxLen;
+    END_IF;
+    IF Code = 7 THEN
+        TxBuf[0] := DINT_TO_BYTE(170);
+        TxBuf[1] := 0;
+        TxBuf[2] := DINT_TO_BYTE(255);
+        TxBuf[3] := DINT_TO_BYTE(128);
+        TxBuf[4] := 0;
+        TxBuf[5] := DINT_TO_BYTE(85);
+        TxLen := 6;
+        RETURN TxLen;
+    END_IF;
+    IF Code = 8 THEN
+        TxBuf[0] := DINT_TO_BYTE(79);
+        TxBuf[1] := DINT_TO_BYTE(75);
+        TxBuf[2] := DINT_TO_BYTE(58);
+        TxBuf[3] := DINT_TO_BYTE(67);
+        TxBuf[4] := DINT_TO_BYTE(76);
+        TxBuf[5] := DINT_TO_BYTE(82);
+        TxBuf[6] := DINT_TO_BYTE(13);
+        TxBuf[7] := DINT_TO_BYTE(10);
+        TxLen := 8;
+        RETURN TxLen;
+    END_IF;
+    IF Code = 9 THEN
+        TxBuf[0] := DINT_TO_BYTE(69);
+        TxBuf[1] := DINT_TO_BYTE(82);
+        TxBuf[2] := DINT_TO_BYTE(82);
+        TxBuf[3] := DINT_TO_BYTE(58);
+        TxBuf[4] := DINT_TO_BYTE(79);
+        TxBuf[5] := DINT_TO_BYTE(86);
+        TxBuf[6] := DINT_TO_BYTE(69);
+        TxBuf[7] := DINT_TO_BYTE(82);
+        TxBuf[8] := DINT_TO_BYTE(70);
+        TxBuf[9] := DINT_TO_BYTE(76);
+        TxBuf[10] := DINT_TO_BYTE(79);
+        TxBuf[11] := DINT_TO_BYTE(87);
+        TxBuf[12] := DINT_TO_BYTE(13);
+        TxBuf[13] := DINT_TO_BYTE(10);
+        TxLen := 14;
+        RETURN TxLen;
+    END_IF;
+    IF Code = 10 THEN
+        TxBuf[0] := DINT_TO_BYTE(69);
+        TxBuf[1] := DINT_TO_BYTE(82);
+        TxBuf[2] := DINT_TO_BYTE(82);
+        TxBuf[3] := DINT_TO_BYTE(58);
+        TxBuf[4] := DINT_TO_BYTE(85);
+        TxBuf[5] := DINT_TO_BYTE(78);
+        TxBuf[6] := DINT_TO_BYTE(75);
+        TxBuf[7] := DINT_TO_BYTE(78);
+        TxBuf[8] := DINT_TO_BYTE(79);
+        TxBuf[9] := DINT_TO_BYTE(87);
+        TxBuf[10] := DINT_TO_BYTE(78);
+        TxBuf[11] := DINT_TO_BYTE(13);
+        TxBuf[12] := DINT_TO_BYTE(10);
+        TxLen := 13;
+        RETURN TxLen;
+    END_IF;
+    IF Code = 11 THEN
+        TxBuf[0] := DINT_TO_BYTE(69);
+        TxBuf[1] := DINT_TO_BYTE(82);
+        TxBuf[2] := DINT_TO_BYTE(82);
+        TxBuf[3] := DINT_TO_BYTE(58);
+        TxBuf[4] := DINT_TO_BYTE(65);
+        TxBuf[5] := DINT_TO_BYTE(82);
+        TxBuf[6] := DINT_TO_BYTE(71);
+        TxBuf[7] := DINT_TO_BYTE(13);
+        TxBuf[8] := DINT_TO_BYTE(10);
+        TxLen := 9;
+        RETURN TxLen;
+    END_IF;
+    RETURN TxLen;
+END_FUNCTION
+
+FUNCTION RecognizeLine : DINT
+    IF (LineLen = 4) AND (LineBuf[0] = 72) AND (LineBuf[1] = 69) AND (LineBuf[2] = 76) AND (LineBuf[3] = 80) THEN RETURN 2; END_IF;
+    IF (LineLen = 3) AND (LineBuf[0] = 82) AND (LineBuf[1] = 65) AND (LineBuf[2] = 87) THEN RETURN 3; END_IF;
+    IF (LineLen = 4) AND (LineBuf[0] = 85) AND (LineBuf[1] = 84) AND (LineBuf[2] = 70) AND (LineBuf[3] = 56) THEN RETURN 4; END_IF;
+    IF (LineLen = 3) AND (LineBuf[0] = 69) AND (LineBuf[1] = 83) AND (LineBuf[2] = 67) THEN RETURN 5; END_IF;
+    IF (LineLen = 3) AND (LineBuf[0] = 69) AND (LineBuf[1] = 78) AND (LineBuf[2] = 67) THEN RETURN 6; END_IF;
+    IF (LineLen = 3) AND (LineBuf[0] = 66) AND (LineBuf[1] = 73) AND (LineBuf[2] = 78) THEN RETURN 7; END_IF;
+    IF (LineLen = 4) AND (LineBuf[0] = 73) AND (LineBuf[1] = 78) AND (LineBuf[2] = 70) AND (LineBuf[3] = 79) THEN RETURN 12; END_IF;
+    IF (LineLen = 3) AND (LineBuf[0] = 67) AND (LineBuf[1] = 76) AND (LineBuf[2] = 82) THEN RETURN 8; END_IF;
+    IF (LineLen >= 3) AND (LineBuf[0] = 83) AND (LineBuf[1] = 69) AND (LineBuf[2] = 84) THEN
+        IF (LineLen = 3) OR (LineBuf[3] = 32) THEN RETURN 13; END_IF;
+    END_IF;
+    RETURN 0;
+END_FUNCTION
+
+FUNCTION ParseVoltage : DINT
+    VAR_TEMP
+        I : DINT;
+        Digit : DINT;
+        Result : DINT;
+    END_VAR
+    IF (LineLen < 5) OR (LineLen > 9) THEN RETURN -1; END_IF;
+    Result := 0;
+    FOR I := 4 TO LineLen - 1 BY 1 DO
+        Digit := BYTE_TO_DINT(LineBuf[I]);
+        IF (Digit < 48) OR (Digit > 57) THEN RETURN -1; END_IF;
+        Result := Result * 10 + Digit - 48;
+    END_FOR;
+    IF Result > 5000 THEN RETURN -1; END_IF;
+    RETURN Result;
+END_FUNCTION
+
+FUNCTION EmitInfo : DINT
+    VAR_TEMP
+        Dummy : DINT;
+    END_VAR
+    Dummy := AppendTx(86);
+    Dummy := AppendTx(61);
+    Dummy := AppendDecimal(VoltageMv);
+    Dummy := AppendTx(109);
+    Dummy := AppendTx(86);
+    Dummy := AppendTx(32);
+    Dummy := AppendTx(69);
+    Dummy := AppendTx(82);
+    Dummy := AppendTx(82);
+    Dummy := AppendTx(61);
+    Dummy := AppendDecimal(ErrCode);
+    Dummy := AppendTx(32);
+    Dummy := AppendTx(77);
+    Dummy := AppendTx(79);
+    Dummy := AppendTx(68);
+    Dummy := AppendTx(69);
+    Dummy := AppendTx(61);
+    Dummy := AppendDecimal(Mode);
+    Dummy := AppendTx(32);
+    Dummy := AppendTx(79);
+    Dummy := AppendTx(70);
+    Dummy := AppendTx(70);
+    Dummy := AppendTx(61);
+    Dummy := AppendDecimal(Offset);
+    Dummy := AppendTx(13);
+    Dummy := AppendTx(10);
+    RETURN TxLen;
+END_FUNCTION
+
+FUNCTION EmitSetOk : DINT
+    VAR_TEMP
+        Dummy : DINT;
+    END_VAR
+    Dummy := AppendTx(79);
+    Dummy := AppendTx(75);
+    Dummy := AppendTx(58);
+    Dummy := AppendTx(86);
+    Dummy := AppendTx(61);
+    Dummy := AppendDecimal(VoltageMv);
+    Dummy := AppendTx(109);
+    Dummy := AppendTx(86);
+    Dummy := AppendTx(13);
+    Dummy := AppendTx(10);
+    RETURN TxLen;
+END_FUNCTION
+
+FUNCTION FinishLine : DINT
+    VAR_TEMP
+        Code : DINT;
+        Parsed : DINT;
+    END_VAR
+    IF Overflowed THEN
+        Overflowed := FALSE;
+        LineLen := 0;
+        ErrCode := 2;
+        RETURN EmitReply(9);
+    END_IF;
+    IF LineLen = 0 THEN RETURN EmitReply(1); END_IF;
+    Code := RecognizeLine();
+    IF Code <> 13 THEN LineLen := 0; END_IF;
+    IF Code = 12 THEN RETURN EmitInfo(); END_IF;
+    IF Code = 13 THEN
+        Parsed := ParseVoltage();
+        LineLen := 0;
+        IF Parsed < 0 THEN
+            ErrCode := 3;
+            RETURN EmitReply(11);
+        END_IF;
+        VoltageMv := Parsed;
+        ErrCode := 0;
+        RETURN EmitSetOk();
+    END_IF;
+    IF Code = 8 THEN ErrCode := 0; RETURN EmitReply(8); END_IF;
+    IF Code = 0 THEN ErrCode := 1; RETURN EmitReply(10); END_IF;
+    RETURN EmitReply(Code);
+END_FUNCTION
+
+FUNCTION FeedByte : DINT
+    VAR_INPUT
+        Value : BYTE;
+        Valid : BOOL;
+    END_VAR
+    VAR_TEMP
+        Code : DINT;
+    END_VAR
+    TxLen := 0;
+    IF NOT Valid THEN RETURN TxLen; END_IF;
+    Code := BYTE_TO_DINT(Value);
+    IF (Code = 10) AND LastWasCr THEN
+        LastWasCr := FALSE;
+        RETURN TxLen;
+    END_IF;
+    LastWasCr := Code = 13;
+    IF (Code = 10) OR (Code = 13) THEN RETURN FinishLine(); END_IF;
+    IF Overflowed THEN RETURN TxLen; END_IF;
+    IF (Code = 8) OR (Code = 127) THEN
+        IF LineLen > 0 THEN LineLen := LineLen - 1; END_IF;
+    ELSIF LineLen = 32 THEN
+        Overflowed := TRUE;
+    ELSE
+        LineBuf[LineLen] := Value;
+        LineLen := LineLen + 1;
+    END_IF;
+    RETURN TxLen;
+END_FUNCTION
+
+FUNCTION StepConsole : DINT
+    TxLen := FeedByte(RxByte, RxByteValid);
+    StatusLed := TRUE;
+    ErrLed := ErrCode <> 0;
+    RETURN TxLen;
+END_FUNCTION
+
+SFC_CHART OB_MAIN (STABILITY := FALSE)
+    INITIAL_STEP Receiving:
+        N: { TxLen := StepConsole(); }
+    END_STEP
+    STEP ErrorState:
+        N: { TxLen := StepConsole(); }
+    END_STEP
+    TRANSITION ToError FROM Receiving TO ErrorState := ErrCode <> 0;
+    END_TRANSITION
+    TRANSITION ToReceiving FROM ErrorState TO Receiving := ErrCode = 0;
+    END_TRANSITION
+END_SFC_CHART

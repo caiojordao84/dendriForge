@@ -388,6 +388,20 @@ pub(crate) fn types_compatible_cpp(expected: &TypeRef, actual: &TypeRef) -> bool
                 ty: ScalarType::Code { .. },
             },
         ) => true,
+        // The Arduino HAL represents millisecond TIME values as uint32_t. SFC scan
+        // arithmetic widens them to int64_t before comparison.
+        (
+            TypeRef::Scalar { ty: ScalarType::Time },
+            TypeRef::Scalar { ty: ScalarType::Udint },
+        )
+        | (
+            TypeRef::Scalar { ty: ScalarType::Udint },
+            TypeRef::Scalar { ty: ScalarType::Time },
+        )
+        | (
+            TypeRef::Scalar { ty: ScalarType::Lint },
+            TypeRef::Scalar { ty: ScalarType::Udint },
+        ) => true,
         // Arduino idiomatic `int raw = analogRead(A0);` / `analogWrite(5, val);`
         (
             TypeRef::Scalar {
@@ -569,22 +583,36 @@ pub(crate) fn cast_callee_name(from: Option<&TypeRef>, to: &TypeRef) -> String {
 /// Resolves a `TO_<SCALAR>` or `<SRC>_TO_<DST>` cast callee back to its target ASL [`TypeRef`].
 #[must_use]
 pub(crate) fn cast_target_type_from_callee(callee: &str) -> Option<TypeRef> {
-    match callee {
-        "BOOL_TO_INT" | "TO_INT" => Some(TypeRef::scalar(ScalarType::Int)),
-        "INT_TO_DINT" | "REAL_TO_DINT" | "TO_DINT" => Some(TypeRef::scalar(ScalarType::Dint)),
-        "DINT_TO_REAL" | "TO_REAL" => Some(TypeRef::scalar(ScalarType::Real)),
-        "TO_BOOL" => Some(TypeRef::scalar(ScalarType::Bool)),
-        "TO_SINT" => Some(TypeRef::scalar(ScalarType::Sint)),
-        "TO_LINT" => Some(TypeRef::scalar(ScalarType::Lint)),
-        "TO_USINT" => Some(TypeRef::scalar(ScalarType::Usint)),
-        "TO_UINT" => Some(TypeRef::scalar(ScalarType::Uint)),
-        "TO_UDINT" => Some(TypeRef::scalar(ScalarType::Udint)),
-        "TO_ULINT" => Some(TypeRef::scalar(ScalarType::Ulint)),
-        "TO_LREAL" => Some(TypeRef::scalar(ScalarType::Lreal)),
-        "TO_BYTE" => Some(TypeRef::scalar(ScalarType::Byte)),
-        "TO_WORD" => Some(TypeRef::scalar(ScalarType::Word)),
-        "TO_DWORD" => Some(TypeRef::scalar(ScalarType::Dword)),
-        "TO_LWORD" => Some(TypeRef::scalar(ScalarType::Lword)),
+    let target = if let Some((source, target)) = callee.split_once("_TO_") {
+        if !matches!(
+            source,
+            "BOOL" | "SINT" | "INT" | "DINT" | "LINT" | "USINT" | "UINT"
+                | "UDINT" | "ULINT" | "BYTE" | "WORD" | "DWORD" | "LWORD"
+                | "REAL" | "LREAL" | "TIME"
+        ) {
+            return None;
+        }
+        target
+    } else {
+        callee.strip_prefix("TO_")?
+    };
+    match target {
+        "BOOL" => Some(TypeRef::scalar(ScalarType::Bool)),
+        "SINT" => Some(TypeRef::scalar(ScalarType::Sint)),
+        "INT" => Some(TypeRef::scalar(ScalarType::Int)),
+        "DINT" => Some(TypeRef::scalar(ScalarType::Dint)),
+        "LINT" => Some(TypeRef::scalar(ScalarType::Lint)),
+        "USINT" => Some(TypeRef::scalar(ScalarType::Usint)),
+        "UINT" => Some(TypeRef::scalar(ScalarType::Uint)),
+        "UDINT" => Some(TypeRef::scalar(ScalarType::Udint)),
+        "ULINT" => Some(TypeRef::scalar(ScalarType::Ulint)),
+        "REAL" => Some(TypeRef::scalar(ScalarType::Real)),
+        "LREAL" => Some(TypeRef::scalar(ScalarType::Lreal)),
+        "BYTE" => Some(TypeRef::scalar(ScalarType::Byte)),
+        "WORD" => Some(TypeRef::scalar(ScalarType::Word)),
+        "DWORD" => Some(TypeRef::scalar(ScalarType::Dword)),
+        "LWORD" => Some(TypeRef::scalar(ScalarType::Lword)),
+        "TIME" => Some(TypeRef::scalar(ScalarType::Time)),
         _ => None,
     }
 }

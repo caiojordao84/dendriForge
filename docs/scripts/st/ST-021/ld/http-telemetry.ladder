@@ -1,0 +1,726 @@
+(* HTTP/1.1 telemetry server declarations, parsers, and Ladder OB_MAIN for ST-021. *)
+IMPORT std.iec.string;
+
+VAR_GLOBAL
+    NowMs (st_0001) : DINT := 0;
+    TempTenths (st_0002) : DINT := 245;
+    PressTenths (st_0003) : DINT := 32;
+    ExtFault (st_0004) : BOOL := false;
+    RxChunkValid (st_0005) : BOOL := false;
+    RxChunk (st_0006) : STRING[128] := "";
+
+    PumpEnabled (st_0007) : BOOL := false;
+    PumpOutput (st_0008) : BOOL := false;
+    SetpointTenths (st_0009) : DINT := 250;
+    SafetyLockout (st_0010) : BOOL := false;
+    RequestCount (st_0011) : DINT := 0;
+    ResponseReady (st_0012) : BOOL := false;
+    HttpStatus (st_0013) : DINT := 0;
+    BodyLen (st_0014) : DINT := 0;
+    HttpErrorLight (st_0015) : BOOL := false;
+    ResponseHead (st_0016) : STRING[160] := "";
+    ResponseBody (st_0017) : STRING[255] := "";
+
+    TcpRxBuf (st_0018) : STRING[255] := "";
+    RxOverflow (st_0019) : BOOL := false;
+END_VAR
+
+(* Copy a typed DINT value for Ladder transitions. *)
+STRUCTURED_POU CopyDint (st_0020) KIND FC : DINT
+    VAR_INPUT
+        Val : DINT;
+    END_VAR
+    BEGIN
+        #st_0021: RETURN Val;
+END_STRUCTURED_POU
+
+(* Compare two strings byte-by-byte. *)
+STRUCTURED_POU StrEquals (st_0022) KIND FC : BOOL
+    VAR_INPUT
+        A : STRING[255];
+        B : STRING[255];
+    END_VAR
+    VAR_TEMP
+        LenA (st_0023) : DINT;
+        Idx (st_0024) : DINT;
+    END_VAR
+    BEGIN
+        #st_0025: LenA := STR_LEN(A);
+        #st_0027: IF LenA != STR_LEN(B) THEN
+            #st_0026: RETURN false;
+        END_IF;
+        #st_0028: FOR Idx := 0 TO LenA - 1 BY 1 DO
+            #st_0030: IF STR_ORD(STR_CHAR_AT(A, Idx)) != STR_ORD(STR_CHAR_AT(B, Idx)) THEN
+                #st_0029: RETURN false;
+            END_IF;
+        END_FOR;
+        #st_0031: RETURN true;
+END_STRUCTURED_POU
+
+(* Check if ASCII code is a digit. *)
+STRUCTURED_POU IsDigitOrd (st_0032) KIND FC : BOOL
+    VAR_INPUT
+        Code : DINT;
+    END_VAR
+    BEGIN
+        #st_0033: RETURN (Code >= 48) AND (Code <= 57);
+END_STRUCTURED_POU
+
+(* Check if ASCII code is whitespace or CR/LF. *)
+STRUCTURED_POU IsSpaceOrd (st_0034) KIND FC : BOOL
+    VAR_INPUT
+        Code : DINT;
+    END_VAR
+    BEGIN
+        #st_0035: RETURN (Code == 32) OR (Code == 9) OR (Code == 13) OR (Code == 10);
+END_STRUCTURED_POU
+
+(* Convert uppercase ASCII letters to lowercase. *)
+STRUCTURED_POU ToLowerOrd (st_0036) KIND FC : DINT
+    VAR_INPUT
+        Code : DINT;
+    END_VAR
+    BEGIN
+        #st_0038: IF (Code >= 65) AND (Code <= 90) THEN
+            #st_0037: RETURN Code + 32;
+        END_IF;
+        #st_0039: RETURN Code;
+END_STRUCTURED_POU
+
+(* Extract bounded substring. *)
+STRUCTURED_POU SubStr (st_0040) KIND FC : STRING[255]
+    VAR_INPUT
+        S : STRING[255];
+        StartIdx : DINT;
+        Count : DINT;
+    END_VAR
+    VAR_TEMP
+        Total (st_0041) : DINT;
+        EndIdx (st_0042) : DINT;
+        Idx (st_0043) : DINT;
+        Acc (st_0044) : STRING[255];
+    END_VAR
+    BEGIN
+        #st_0045: Total := STR_LEN(S);
+        #st_0047: IF (StartIdx < 0) OR (Count <= 0) OR (StartIdx >= Total) THEN
+            #st_0046: RETURN "";
+        END_IF;
+        #st_0048: EndIdx := StartIdx + Count;
+        #st_0050: IF EndIdx > Total THEN
+            #st_0049: EndIdx := Total;
+        END_IF;
+        #st_0051: Acc := "";
+        #st_0052: FOR Idx := StartIdx TO EndIdx - 1 BY 1 DO
+            #st_0053: Acc := STR_CONCAT(Acc, STR_CHAR_AT(S, Idx));
+        END_FOR;
+        #st_0054: RETURN Acc;
+END_STRUCTURED_POU
+
+(* Trim leading and trailing ASCII whitespace and CR/LF. *)
+STRUCTURED_POU TrimAscii (st_0055) KIND FC : STRING[255]
+    VAR_INPUT
+        S : STRING[255];
+    END_VAR
+    VAR_TEMP
+        Total (st_0056) : DINT;
+        LeftIdx (st_0057) : DINT;
+        RightIdx (st_0058) : DINT;
+    END_VAR
+    BEGIN
+        #st_0059: Total := STR_LEN(S);
+        #st_0060: LeftIdx := 0;
+        #st_0061: WHILE (LeftIdx < Total) AND IsSpaceOrd(STR_ORD(STR_CHAR_AT(S, LeftIdx))) DO
+            #st_0062: LeftIdx := LeftIdx + 1;
+        END_WHILE;
+        #st_0063: RightIdx := Total - 1;
+        #st_0064: WHILE (RightIdx >= LeftIdx) AND IsSpaceOrd(STR_ORD(STR_CHAR_AT(S, RightIdx))) DO
+            #st_0065: RightIdx := RightIdx - 1;
+        END_WHILE;
+        #st_0067: IF RightIdx < LeftIdx THEN
+            #st_0066: RETURN "";
+        END_IF;
+        #st_0068: RETURN SubStr(S, LeftIdx, RightIdx - LeftIdx + 1);
+END_STRUCTURED_POU
+
+(* Find first CRLF sequence starting at FromIdx. *)
+STRUCTURED_POU FindCrLf (st_0069) KIND FC : DINT
+    VAR_INPUT
+        S : STRING[255];
+        FromIdx : DINT;
+    END_VAR
+    VAR_TEMP
+        Total (st_0070) : DINT;
+        Idx (st_0071) : DINT;
+        StartPos (st_0072) : DINT;
+    END_VAR
+    BEGIN
+        #st_0073: Total := STR_LEN(S);
+        #st_0074: StartPos := FromIdx;
+        #st_0076: IF StartPos < 0 THEN
+            #st_0075: StartPos := 0;
+        END_IF;
+        #st_0078: IF Total < 2 THEN
+            #st_0077: RETURN -1;
+        END_IF;
+        #st_0079: FOR Idx := StartPos TO Total - 2 BY 1 DO
+            #st_0081: IF (STR_ORD(STR_CHAR_AT(S, Idx)) == 13) AND (STR_ORD(STR_CHAR_AT(S, Idx + 1)) == 10) THEN
+                #st_0080: RETURN Idx;
+            END_IF;
+        END_FOR;
+        #st_0082: RETURN -1;
+END_STRUCTURED_POU
+
+(* Find header terminator CRLFCRLF. *)
+STRUCTURED_POU FindHdrEnd (st_0083) KIND FC : DINT
+    VAR_INPUT
+        S : STRING[255];
+    END_VAR
+    VAR_TEMP
+        Total (st_0084) : DINT;
+        Idx (st_0085) : DINT;
+    END_VAR
+    BEGIN
+        #st_0086: Total := STR_LEN(S);
+        #st_0088: IF Total < 4 THEN
+            #st_0087: RETURN -1;
+        END_IF;
+        #st_0089: FOR Idx := 0 TO Total - 4 BY 1 DO
+            #st_0091: IF (STR_ORD(STR_CHAR_AT(S, Idx)) == 13)
+                AND (STR_ORD(STR_CHAR_AT(S, Idx + 1)) == 10)
+                AND (STR_ORD(STR_CHAR_AT(S, Idx + 2)) == 13)
+                AND (STR_ORD(STR_CHAR_AT(S, Idx + 3)) == 10) THEN
+                #st_0090: RETURN Idx;
+            END_IF;
+        END_FOR;
+        #st_0092: RETURN -1;
+END_STRUCTURED_POU
+
+(* Find ASCII character code starting at FromIdx. *)
+STRUCTURED_POU FindCharCode (st_0093) KIND FC : DINT
+    VAR_INPUT
+        S : STRING[255];
+        Code : DINT;
+        FromIdx : DINT;
+    END_VAR
+    VAR_TEMP
+        Total (st_0094) : DINT;
+        Idx (st_0095) : DINT;
+        StartPos (st_0096) : DINT;
+    END_VAR
+    BEGIN
+        #st_0097: Total := STR_LEN(S);
+        #st_0098: StartPos := FromIdx;
+        #st_0100: IF StartPos < 0 THEN
+            #st_0099: StartPos := 0;
+        END_IF;
+        #st_0101: FOR Idx := StartPos TO Total - 1 BY 1 DO
+            #st_0103: IF STR_ORD(STR_CHAR_AT(S, Idx)) == Code THEN
+                #st_0102: RETURN Idx;
+            END_IF;
+        END_FOR;
+        #st_0104: RETURN -1;
+END_STRUCTURED_POU
+
+(* Format DINT as ASCII decimal string. *)
+STRUCTURED_POU DintToAscii (st_0105) KIND FC : STRING[32]
+    VAR_INPUT
+        Val : DINT;
+    END_VAR
+    VAR_TEMP
+        Work (st_0106) : DINT;
+        Neg (st_0107) : BOOL;
+        Digit (st_0108) : DINT;
+        Acc (st_0109) : STRING[32];
+    END_VAR
+    BEGIN
+        #st_0111: IF Val == 0 THEN
+            #st_0110: RETURN "0";
+        END_IF;
+        #st_0112: Neg := Val < 0;
+        #st_0113: Work := Val;
+        #st_0115: IF Neg THEN
+            #st_0114: Work := -Work;
+        END_IF;
+        #st_0116: Acc := "";
+        #st_0117: WHILE Work > 0 DO
+            #st_0118: Digit := Work MOD 10;
+            #st_0119: Acc := STR_CONCAT(STR_CHAR_AT("0123456789", Digit), Acc);
+            #st_0120: Work := Work / 10;
+        END_WHILE;
+        #st_0122: IF Neg THEN
+            #st_0121: Acc := STR_CONCAT("-", Acc);
+        END_IF;
+        #st_0123: RETURN Acc;
+END_STRUCTURED_POU
+
+(* Format tenths integer as fixed-point string with one decimal digit. *)
+STRUCTURED_POU FormatTenths (st_0124) KIND FC : STRING[32]
+    VAR_INPUT
+        Val : DINT;
+    END_VAR
+    VAR_TEMP
+        Work (st_0125) : DINT;
+        Whole (st_0126) : DINT;
+        Frac (st_0127) : DINT;
+        OutStr (st_0128) : STRING[32];
+    END_VAR
+    BEGIN
+        #st_0129: OutStr := "";
+        #st_0130: Work := Val;
+        #st_0132: IF Work < 0 THEN
+            #st_0131: OutStr := "-";
+            #st_0133: Work := -Work;
+        END_IF;
+        #st_0134: Whole := Work / 10;
+        #st_0135: Frac := Work MOD 10;
+        #st_0136: OutStr := STR_CONCAT(OutStr, DintToAscii(Whole));
+        #st_0137: OutStr := STR_CONCAT(OutStr, ".");
+        #st_0138: OutStr := STR_CONCAT(OutStr, DintToAscii(Frac));
+        #st_0139: RETURN OutStr;
+END_STRUCTURED_POU
+
+(* Format BOOL as lowercase JSON literal. *)
+STRUCTURED_POU BoolToJson (st_0140) KIND FC : STRING[8]
+    VAR_INPUT
+        Val : BOOL;
+    END_VAR
+    BEGIN
+        #st_0142: IF Val THEN
+            #st_0141: RETURN "true";
+        END_IF;
+        #st_0143: RETURN "false";
+END_STRUCTURED_POU
+
+(* Parse non-negative ASCII decimal integer. *)
+STRUCTURED_POU ParseDecInt (st_0144) KIND FC : DINT
+    VAR_INPUT
+        S : STRING[64];
+    END_VAR
+    VAR_TEMP
+        Trimmed (st_0145) : STRING[64];
+        Total (st_0146) : DINT;
+        Idx (st_0147) : DINT;
+        Code (st_0148) : DINT;
+        Acc (st_0149) : DINT;
+    END_VAR
+    BEGIN
+        #st_0150: Trimmed := TrimAscii(S);
+        #st_0151: Total := STR_LEN(Trimmed);
+        #st_0153: IF (Total <= 0) OR (Total > 6) THEN
+            #st_0152: RETURN -1;
+        END_IF;
+        #st_0154: Acc := 0;
+        #st_0155: FOR Idx := 0 TO Total - 1 BY 1 DO
+            #st_0156: Code := STR_ORD(STR_CHAR_AT(Trimmed, Idx));
+            #st_0158: IF NOT IsDigitOrd(Code) THEN
+                #st_0157: RETURN -1;
+            END_IF;
+            #st_0159: Acc := (Acc * 10) + (Code - 48);
+        END_FOR;
+        #st_0160: RETURN Acc;
+END_STRUCTURED_POU
+
+(* Parse decimal setpoint string into integer tenths. *)
+STRUCTURED_POU ParseTenths (st_0161) KIND FC : DINT
+    VAR_INPUT
+        S : STRING[64];
+    END_VAR
+    VAR_TEMP
+        Trimmed (st_0162) : STRING[64];
+        Total (st_0163) : DINT;
+        Idx (st_0164) : DINT;
+        Code (st_0165) : DINT;
+        DotSeen (st_0166) : BOOL;
+        FracCount (st_0167) : DINT;
+        IntCount (st_0168) : DINT;
+        Acc (st_0169) : DINT;
+    END_VAR
+    BEGIN
+        #st_0170: Trimmed := TrimAscii(S);
+        #st_0171: Total := STR_LEN(Trimmed);
+        #st_0173: IF (Total <= 0) OR (Total > 8) THEN
+            #st_0172: RETURN -1;
+        END_IF;
+        #st_0174: DotSeen := false;
+        #st_0175: FracCount := 0;
+        #st_0176: IntCount := 0;
+        #st_0177: Acc := 0;
+        #st_0178: FOR Idx := 0 TO Total - 1 BY 1 DO
+            #st_0179: Code := STR_ORD(STR_CHAR_AT(Trimmed, Idx));
+            #st_0184: IF Code == 46 THEN
+                #st_0181: IF DotSeen OR (IntCount == 0) THEN
+                    #st_0180: RETURN -1;
+                END_IF;
+                #st_0182: DotSeen := true;
+            ELSIF IsDigitOrd(Code) THEN
+                #st_0187: IF NOT DotSeen THEN
+                    #st_0185: IntCount := IntCount + 1;
+                    #st_0186: Acc := (Acc * 10) + (Code - 48);
+                ELSE
+                    #st_0188: FracCount := FracCount + 1;
+                    #st_0190: IF FracCount > 1 THEN
+                        #st_0189: RETURN -1;
+                    END_IF;
+                    #st_0191: Acc := (Acc * 10) + (Code - 48);
+                END_IF;
+            ELSE
+                #st_0192: RETURN -1;
+            END_IF;
+        END_FOR;
+        #st_0194: IF DotSeen AND (FracCount == 0) THEN
+            #st_0193: RETURN -1;
+        END_IF;
+        #st_0196: IF NOT DotSeen THEN
+            #st_0195: Acc := Acc * 10;
+        END_IF;
+        #st_0197: RETURN Acc;
+END_STRUCTURED_POU
+
+(* Case-insensitive Content-Length header prefix check. *)
+STRUCTURED_POU IsContentLenHeader (st_0198) KIND FC : BOOL
+    VAR_INPUT
+        Line : STRING[128];
+    END_VAR
+    VAR_TEMP
+        Target (st_0199) : STRING[16];
+        Idx (st_0200) : DINT;
+    END_VAR
+    BEGIN
+        #st_0202: IF STR_LEN(Line) < 15 THEN
+            #st_0201: RETURN false;
+        END_IF;
+        #st_0203: Target := "content-length:";
+        #st_0204: FOR Idx := 0 TO 14 BY 1 DO
+            #st_0206: IF ToLowerOrd(STR_ORD(STR_CHAR_AT(Line, Idx))) != STR_ORD(STR_CHAR_AT(Target, Idx)) THEN
+                #st_0205: RETURN false;
+            END_IF;
+        END_FOR;
+        #st_0207: RETURN true;
+END_STRUCTURED_POU
+
+(* Scan headers for Content-Length (-1 absent, -2 invalid). *)
+STRUCTURED_POU ExtractContentLength (st_0208) KIND FC : DINT
+    VAR_INPUT
+        HdrBlock : STRING[255];
+        FirstLineEnd : DINT;
+    END_VAR
+    VAR_TEMP
+        Cursor (st_0209) : DINT;
+        NextCr (st_0210) : DINT;
+        HdrLen (st_0211) : DINT;
+        Line (st_0212) : STRING[128];
+        Parsed (st_0213) : DINT;
+        LineEnd (st_0214) : DINT;
+    END_VAR
+    BEGIN
+        #st_0215: HdrLen := STR_LEN(HdrBlock);
+        #st_0216: Cursor := FirstLineEnd + 2;
+        #st_0217: WHILE Cursor < HdrLen DO
+            #st_0218: NextCr := FindCrLf(HdrBlock, Cursor);
+            #st_0221: IF NextCr < 0 THEN
+                #st_0219: LineEnd := HdrLen;
+            ELSE
+                #st_0220: LineEnd := NextCr;
+            END_IF;
+            #st_0222: Line := SubStr(HdrBlock, Cursor, LineEnd - Cursor);
+            #st_0226: IF IsContentLenHeader(Line) THEN
+                #st_0223: Parsed := ParseDecInt(SubStr(Line, 15, STR_LEN(Line) - 15));
+                #st_0225: IF Parsed < 0 THEN
+                    #st_0224: RETURN -2;
+                END_IF;
+                #st_0227: RETURN Parsed;
+            END_IF;
+            #st_0228: Cursor := LineEnd + 2;
+        END_WHILE;
+        #st_0229: RETURN -1;
+END_STRUCTURED_POU
+
+(* Map status code to HTTP reason phrase. *)
+STRUCTURED_POU StatusReason (st_0230) KIND FC : STRING[32]
+    VAR_INPUT
+        Code : DINT;
+    END_VAR
+    BEGIN
+        #st_0232: IF Code == 200 THEN
+            #st_0231: RETURN "200 OK";
+        ELSIF Code == 400 THEN
+            #st_0233: RETURN "400 Bad Request";
+        ELSIF Code == 404 THEN
+            #st_0234: RETURN "404 Not Found";
+        ELSIF Code == 405 THEN
+            #st_0235: RETURN "405 Method Not Allowed";
+        ELSIF Code == 409 THEN
+            #st_0236: RETURN "409 Conflict";
+        END_IF;
+        #st_0237: RETURN "500 Internal Error";
+END_STRUCTURED_POU
+
+(* Build CRLF delimiter without literal escape ambiguity. *)
+STRUCTURED_POU CrLfStr (st_0238) KIND FC : STRING[4]
+    BEGIN
+        #st_0239: RETURN "\r\n";
+END_STRUCTURED_POU
+
+(* Emit HTTP/1.1 response status, headers, and JSON body. *)
+STRUCTURED_POU EmitHttpResponse (st_0240) KIND FC : DINT
+    VAR_INPUT
+        Code : DINT;
+        Body : STRING[255];
+        AllowHdr : STRING[16];
+    END_VAR
+    VAR_TEMP
+        Head (st_0241) : STRING[160];
+        LenVal (st_0242) : DINT;
+        Nl (st_0243) : STRING[4];
+    END_VAR
+    BEGIN
+        #st_0244: Nl := CrLfStr();
+        #st_0245: LenVal := STR_LEN(Body);
+        #st_0246: HttpStatus := Code;
+        #st_0247: ResponseBody := Body;
+        #st_0248: BodyLen := LenVal;
+        #st_0249: ResponseReady := true;
+        #st_0250: Head := STR_CONCAT("HTTP/1.1 ", StatusReason(Code));
+        #st_0251: Head := STR_CONCAT(Head, Nl);
+        #st_0252: Head := STR_CONCAT(Head, "Content-Type: application/json");
+        #st_0253: Head := STR_CONCAT(Head, Nl);
+        #st_0254: Head := STR_CONCAT(Head, "Content-Length: ");
+        #st_0255: Head := STR_CONCAT(Head, DintToAscii(LenVal));
+        #st_0256: Head := STR_CONCAT(Head, Nl);
+        #st_0257: Head := STR_CONCAT(Head, "Cache-Control: no-store");
+        #st_0258: Head := STR_CONCAT(Head, Nl);
+        #st_0262: IF STR_LEN(AllowHdr) > 0 THEN
+            #st_0259: Head := STR_CONCAT(Head, "Allow: ");
+            #st_0260: Head := STR_CONCAT(Head, AllowHdr);
+            #st_0261: Head := STR_CONCAT(Head, Nl);
+        END_IF;
+        #st_0263: Head := STR_CONCAT(Head, Nl);
+        #st_0264: ResponseHead := Head;
+        #st_0265: RETURN Code;
+END_STRUCTURED_POU
+
+(* Build GET /api/telemetry JSON body. *)
+STRUCTURED_POU BuildTelemetryJson (st_0266) KIND FC : STRING[255]
+    VAR_INPUT
+        UptimeMs : DINT;
+    END_VAR
+    VAR_TEMP
+        Json (st_0267) : STRING[255];
+    END_VAR
+    BEGIN
+        #st_0268: Json := "{\"temperature_c\":";
+        #st_0269: Json := STR_CONCAT(Json, FormatTenths(TempTenths));
+        #st_0270: Json := STR_CONCAT(Json, ",\"pressure_bar\":");
+        #st_0271: Json := STR_CONCAT(Json, FormatTenths(PressTenths));
+        #st_0272: Json := STR_CONCAT(Json, ",\"setpoint_c\":");
+        #st_0273: Json := STR_CONCAT(Json, FormatTenths(SetpointTenths));
+        #st_0274: Json := STR_CONCAT(Json, ",\"pump_enabled\":");
+        #st_0275: Json := STR_CONCAT(Json, BoolToJson(PumpEnabled));
+        #st_0276: Json := STR_CONCAT(Json, ",\"safety_lockout\":");
+        #st_0277: Json := STR_CONCAT(Json, BoolToJson(SafetyLockout));
+        #st_0278: Json := STR_CONCAT(Json, ",\"uptime_ms\":");
+        #st_0279: Json := STR_CONCAT(Json, DintToAscii(UptimeMs));
+        #st_0280: Json := STR_CONCAT(Json, ",\"request_count\":");
+        #st_0281: Json := STR_CONCAT(Json, DintToAscii(RequestCount));
+        #st_0282: Json := STR_CONCAT(Json, "}");
+        #st_0283: RETURN Json;
+END_STRUCTURED_POU
+
+(* Clear transient response fields on buffering/idle scans. *)
+STRUCTURED_POU ClearResponseOutputs (st_0284) KIND FC : DINT
+    BEGIN
+        #st_0285: ResponseReady := false;
+        #st_0286: HttpStatus := 0;
+        #st_0287: BodyLen := 0;
+        #st_0288: ResponseHead := "";
+        #st_0289: ResponseBody := "";
+        #st_0290: RETURN 0;
+END_STRUCTURED_POU
+
+(* Append incoming TCP fragment to buffer. *)
+STRUCTURED_POU AppendTcpChunk (st_0291) KIND FC : DINT
+    VAR_INPUT
+        Chunk : STRING[128];
+    END_VAR
+    BEGIN
+        #st_0294: IF (STR_LEN(TcpRxBuf) + STR_LEN(Chunk)) > 255 THEN
+            #st_0292: RxOverflow := true;
+        ELSE
+            #st_0293: TcpRxBuf := STR_CONCAT(TcpRxBuf, Chunk);
+        END_IF;
+        #st_0295: RETURN STR_LEN(TcpRxBuf);
+END_STRUCTURED_POU
+
+(* Read current buffered TCP length. *)
+STRUCTURED_POU GetTcpBufLen (st_0296) KIND FC : DINT
+    BEGIN
+        #st_0297: RETURN STR_LEN(TcpRxBuf);
+END_STRUCTURED_POU
+
+(* Parse and dispatch one complete HTTP/1.1 request if buffered. *)
+STRUCTURED_POU ProcessHttpBuffer (st_0298) KIND FC : DINT
+    VAR_INPUT
+        CurMs : DINT;
+    END_VAR
+    VAR_TEMP
+        HdrEnd (st_0299) : DINT;
+        LineEnd (st_0300) : DINT;
+        ReqLine (st_0301) : STRING[128];
+        Sp1 (st_0302) : DINT;
+        Sp2 (st_0303) : DINT;
+        Sp3 (st_0304) : DINT;
+        HttpMethod (st_0305) : STRING[16];
+        Path (st_0306) : STRING[64];
+        Version (st_0307) : STRING[16];
+        ContentLen (st_0308) : DINT;
+        BodyStart (st_0309) : DINT;
+        AvailBody (st_0310) : DINT;
+        Body (st_0311) : STRING[128];
+        ParsedSp (st_0312) : DINT;
+        JsonBody (st_0313) : STRING[255];
+        Dummy (st_0314) : DINT;
+    END_VAR
+    BEGIN
+        #st_0319: IF RxOverflow THEN
+            #st_0315: TcpRxBuf := "";
+            #st_0316: RxOverflow := false;
+            #st_0317: RequestCount := RequestCount + 1;
+            #st_0318: RETURN EmitHttpResponse(400, "{\"error\":\"bad_request\"}", "");
+        END_IF;
+
+        #st_0320: HdrEnd := FindHdrEnd(TcpRxBuf);
+        #st_0323: IF HdrEnd < 0 THEN
+            #st_0321: Dummy := ClearResponseOutputs();
+            #st_0322: RETURN 0;
+        END_IF;
+
+        #st_0324: LineEnd := FindCrLf(TcpRxBuf, 0);
+        #st_0326: IF (LineEnd < 0) OR (LineEnd > HdrEnd) THEN
+            #st_0325: LineEnd := HdrEnd;
+        END_IF;
+        #st_0327: ReqLine := SubStr(TcpRxBuf, 0, LineEnd);
+        #st_0328: Sp1 := FindCharCode(ReqLine, 32, 0);
+        #st_0329: Sp2 := -1;
+        #st_0331: IF Sp1 >= 0 THEN
+            #st_0330: Sp2 := FindCharCode(ReqLine, 32, Sp1 + 1);
+        END_IF;
+        #st_0332: Sp3 := -1;
+        #st_0334: IF Sp2 >= 0 THEN
+            #st_0333: Sp3 := FindCharCode(ReqLine, 32, Sp2 + 1);
+        END_IF;
+
+        #st_0338: IF (Sp1 <= 0) OR (Sp2 <= Sp1 + 1) OR (Sp3 >= 0) THEN
+            #st_0335: TcpRxBuf := "";
+            #st_0336: RequestCount := RequestCount + 1;
+            #st_0337: RETURN EmitHttpResponse(400, "{\"error\":\"bad_request\"}", "");
+        END_IF;
+
+        #st_0339: HttpMethod := SubStr(ReqLine, 0, Sp1);
+        #st_0340: Path := SubStr(ReqLine, Sp1 + 1, Sp2 - Sp1 - 1);
+        #st_0341: Version := SubStr(ReqLine, Sp2 + 1, STR_LEN(ReqLine) - Sp2 - 1);
+        #st_0345: IF (NOT StrEquals(Version, "HTTP/1.1")) AND (NOT StrEquals(Version, "HTTP/1.0")) THEN
+            #st_0342: TcpRxBuf := "";
+            #st_0343: RequestCount := RequestCount + 1;
+            #st_0344: RETURN EmitHttpResponse(400, "{\"error\":\"bad_request\"}", "");
+        END_IF;
+
+        #st_0346: ContentLen := ExtractContentLength(SubStr(TcpRxBuf, 0, HdrEnd), LineEnd);
+        #st_0350: IF ContentLen == -2 THEN
+            #st_0347: TcpRxBuf := "";
+            #st_0348: RequestCount := RequestCount + 1;
+            #st_0349: RETURN EmitHttpResponse(400, "{\"error\":\"bad_request\"}", "");
+        END_IF;
+        #st_0352: IF ContentLen < 0 THEN
+            #st_0351: ContentLen := 0;
+        END_IF;
+
+        #st_0353: BodyStart := HdrEnd + 4;
+        #st_0354: AvailBody := STR_LEN(TcpRxBuf) - BodyStart;
+        #st_0357: IF AvailBody < ContentLen THEN
+            #st_0355: Dummy := ClearResponseOutputs();
+            #st_0356: RETURN 0;
+        END_IF;
+
+        #st_0358: Body := TrimAscii(SubStr(TcpRxBuf, BodyStart, ContentLen));
+        #st_0359: TcpRxBuf := SubStr(TcpRxBuf, BodyStart + ContentLen, STR_LEN(TcpRxBuf) - (BodyStart + ContentLen));
+        #st_0360: RequestCount := RequestCount + 1;
+
+        #st_0364: IF StrEquals(Path, "/api/telemetry") THEN
+            #st_0362: IF NOT StrEquals(HttpMethod, "GET") THEN
+                #st_0361: RETURN EmitHttpResponse(405, "{\"error\":\"method_not_allowed\"}", "GET");
+            END_IF;
+            #st_0363: JsonBody := BuildTelemetryJson(CurMs);
+            #st_0365: RETURN EmitHttpResponse(200, JsonBody, "");
+        END_IF;
+
+        #st_0375: IF StrEquals(Path, "/api/pump") THEN
+            #st_0367: IF NOT StrEquals(HttpMethod, "POST") THEN
+                #st_0366: RETURN EmitHttpResponse(405, "{\"error\":\"method_not_allowed\"}", "POST");
+            END_IF;
+            #st_0371: IF StrEquals(Body, "on") OR StrEquals(Body, "state=on") THEN
+                #st_0370: IF SafetyLockout THEN
+                    #st_0368: PumpEnabled := false;
+                    #st_0369: RETURN EmitHttpResponse(409, "{\"error\":\"safety_lockout\"}", "");
+                END_IF;
+                #st_0372: PumpEnabled := true;
+                #st_0373: RETURN EmitHttpResponse(200, "{\"pump_enabled\":true}", "");
+            ELSIF StrEquals(Body, "off") OR StrEquals(Body, "state=off") THEN
+                #st_0374: PumpEnabled := false;
+                #st_0376: RETURN EmitHttpResponse(200, "{\"pump_enabled\":false}", "");
+            ELSE
+                #st_0377: RETURN EmitHttpResponse(400, "{\"error\":\"invalid_pump_cmd\"}", "");
+            END_IF;
+        END_IF;
+
+        #st_0384: IF StrEquals(Path, "/api/setpoint") THEN
+            #st_0379: IF NOT StrEquals(HttpMethod, "POST") THEN
+                #st_0378: RETURN EmitHttpResponse(405, "{\"error\":\"method_not_allowed\"}", "POST");
+            END_IF;
+            #st_0380: ParsedSp := ParseTenths(Body);
+            #st_0382: IF (ParsedSp < 150) OR (ParsedSp > 600) THEN
+                #st_0381: RETURN EmitHttpResponse(400, "{\"error\":\"invalid_setpoint\"}", "");
+            END_IF;
+            #st_0383: SetpointTenths := ParsedSp;
+            #st_0385: JsonBody := STR_CONCAT("{\"setpoint_c\":", STR_CONCAT(FormatTenths(SetpointTenths), "}"));
+            #st_0386: RETURN EmitHttpResponse(200, JsonBody, "");
+        END_IF;
+
+        #st_0396: IF StrEquals(Path, "/api/reset") THEN
+            #st_0388: IF NOT StrEquals(HttpMethod, "POST") THEN
+                #st_0387: RETURN EmitHttpResponse(405, "{\"error\":\"method_not_allowed\"}", "POST");
+            END_IF;
+            #st_0390: IF STR_LEN(Body) > 0 THEN
+                #st_0389: RETURN EmitHttpResponse(400, "{\"error\":\"bad_request\"}", "");
+            END_IF;
+            #st_0393: IF (TempTenths >= 850) OR ExtFault THEN
+                #st_0391: PumpEnabled := false;
+                #st_0392: RETURN EmitHttpResponse(409, "{\"error\":\"fault_active\"}", "");
+            END_IF;
+            #st_0394: SafetyLockout := false;
+            #st_0395: PumpEnabled := false;
+            #st_0397: RETURN EmitHttpResponse(200, "{\"safety_lockout\":false,\"pump_enabled\":false}", "");
+        END_IF;
+
+        #st_0398: RETURN EmitHttpResponse(404, "{\"error\":\"not_found\"}", "");
+END_STRUCTURED_POU
+
+NETWORK OB_MAIN
+    VAR
+        BufLenNow : DINT := 0;
+        HasPendingRx : BOOL := false;
+        DummyVal : DINT := 0;
+    END_VAR
+
+    RUNG 1 (safety_lockout_latch):
+        BRANCH @(0,0) { CMP GE(TempTenths, 850) @(0,0) || | | ExtFault @(1,0) } -- (S) SafetyLockout @(0,1);
+    RUNG 2 (lockout_pump_kill): | | SafetyLockout @(0,0) -- (R) PumpEnabled @(0,1);
+    RUNG 3 (tcp_chunk_append): | | RxChunkValid @(0,0) -- CALL AppendTcpChunk (RxChunk) => BufLenNow @(0,1);
+    RUNG 4 (measure_rx_buffer): CALL GetTcpBufLen () => BufLenNow @(0,0);
+    RUNG 5 (pending_rx_flag):
+        BRANCH @(0,0) { CMP GT(BufLenNow, 0) @(0,0) || | | RxOverflow @(1,0) } -- ( ) HasPendingRx @(0,1);
+    RUNG 6 (idle_clear_outputs): |/| HasPendingRx @(0,0) -- CALL ClearResponseOutputs () => DummyVal @(0,1);
+    RUNG 7 (dispatch_http_request): | | HasPendingRx @(0,0) -- CALL ProcessHttpBuffer (NowMs) => HttpStatus @(0,1);
+    RUNG 8 (response_ready_coil): CMP NE(HttpStatus, 0) @(0,0) -- ( ) ResponseReady @(0,1);
+    RUNG 9 (pump_output_interlock): | | PumpEnabled @(0,0) -- |/| SafetyLockout @(0,1) -- ( ) PumpOutput @(0,2);
+    RUNG 10 (http_error_indicator): | | ResponseReady @(0,0) -- CMP GE(HttpStatus, 400) @(0,1) -- ( ) HttpErrorLight @(0,2);
+END_NETWORK

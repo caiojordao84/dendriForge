@@ -14,9 +14,9 @@ use crate::board_pins::{
 use dendri_ast::{
     AccessModifier, BinaryOp, CallArg, CasePattern, Comment, CommentAnchor,
     CommentPlacement as AstCommentPlacement, DataDecl, Expr, ExprKind, FbKind, ForeignFidelity,
-    HardwareBinding, HardwareKind, InterruptEdge, LValue, Literal, NodeId, ObKind, ParamDecl, Pou,
-    PouBody, PouKind, PullMode, ScalarType, Stmt, StmtKind, StorageScope, TypeDecl, TypeRef,
-    UnaryOp,
+    HardwareBinding, HardwareKind, InterruptEdge, LValue, Literal, NodeId, ObKind, ParamDecl,
+    ParamDirection, Pou, PouBody, PouKind, PullMode, ScalarType, Stmt, StmtKind, StorageScope,
+    TypeDecl, TypeRef, UnaryOp,
 };
 use dendri_frontend_core::{
     BoardContext, BoardProgramBundle, CommentPlacement, ForeignExportDecision, ForeignLevel,
@@ -35,14 +35,23 @@ pub(crate) fn emit_rust(
     dendri_frontend_core::check_template_export(&bundle.program, LanguageId::Rust, ctx)?;
     check_program_foreign_export(&bundle.program, LanguageId::Rust, ctx)?;
 
-    let (projected_comments, mut diags) =
-        relocate_inner_comments(&bundle.comments, LanguageId::Rust, Some(&ctx.board_id));
+    let mut projected =
+        dendri_lang_sfc::lower_charts_for_text_export(bundle, ctx, LanguageId::Rust)?.into_owned();
+    for (original, lowered) in bundle.program.pous.iter().zip(projected.program.pous.iter_mut()) {
+        if matches!(original.body, PouBody::Chart(_)) {
+            let state = lowered.locals.split_off(original.locals.len());
+            projected.program.data.extend(state);
+        }
+    }
 
-    let mut emitter = RustEmitter::new(bundle, projected_comments, ctx);
+    let (projected_comments, mut diags) =
+        relocate_inner_comments(&projected.comments, LanguageId::Rust, Some(&ctx.board_id));
+
+    let mut emitter = RustEmitter::new(&projected, projected_comments, ctx);
     let raw = emitter.emit_program()?;
     diags.extend(emitter.diagnostics);
 
-    let final_code = restore_eol(&raw, bundle.presentation.eol_style);
+    let final_code = restore_eol(&raw, projected.presentation.eol_style);
     Ok((final_code, diags))
 }
 
@@ -59,6 +68,7 @@ struct RustEmitter<'a> {
     hw_kinds: BTreeMap<String, HardwareKind>,
     extends_map: BTreeMap<String, String>,
     fc_params: BTreeMap<String, Vec<ParamDecl>>,
+    fb_param_names: BTreeMap<String, Vec<String>>,
     fb_method_params: BTreeMap<(String, String), Vec<ParamDecl>>,
     fb_const_owners: BTreeMap<(String, String), String>,
     fb_field_types: BTreeMap<(String, String), String>,
@@ -69,6 +79,8 @@ struct RustEmitter<'a> {
     in_program_impl: bool,
     /// Local variable & parameter names shadowing `self.` fields inside the active function.
     active_locals: BTreeSet<String>,
+    /// `IN_OUT`/`OUT` parameter names currently passed by `&mut T`.
+    active_inout_params: BTreeSet<String>,
 }
 
 impl<'a> RustEmitter<'a> {
@@ -135,6 +147,7 @@ impl<'a> RustEmitter<'a> {
             }
         }
         let mut fc_params: BTreeMap<String, Vec<ParamDecl>> = BTreeMap::new();
+        let mut fb_param_names: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut fb_method_params: BTreeMap<(String, String), Vec<ParamDecl>> = BTreeMap::new();
         let mut fb_const_owners: BTreeMap<(String, String), String> = BTreeMap::new();
         let mut fb_field_types: BTreeMap<(String, String), String> = BTreeMap::new();
@@ -153,6 +166,10 @@ impl<'a> RustEmitter<'a> {
                         .insert((owner_fb.clone(), pou.name.clone()), pou.params.clone());
                 }
                 PouKind::Fb => {
+                    fb_param_names.insert(
+                        pou.name.clone(),
+                        pou.params.iter().map(|p| p.name.clone()).collect(),
+                    );
                     for l in &pou.locals {
                         if l.scope == StorageScope::Const {
                             fb_const_owners
@@ -269,6 +286,7 @@ impl<'a> RustEmitter<'a> {
             hw_kinds,
             extends_map,
             fc_params,
+            fb_param_names,
             fb_method_params,
             fb_const_owners,
             fb_field_types,
@@ -276,6 +294,7 @@ impl<'a> RustEmitter<'a> {
             in_fb_owner: None,
             in_program_impl: false,
             active_locals: BTreeSet::new(),
+            active_inout_params: BTreeSet::new(),
         }
     }
 
@@ -798,7 +817,12 @@ impl<'a> RustEmitter<'a> {
                     &mut self.active_locals,
                     fb.params.iter().map(|p| p.name.clone()).collect(),
                 );
+                let prev_inouts = std::mem::replace(
+                    &mut self.active_inout_params,
+                    collect_inout_names(&fb.params),
+                );
                 self.emit_stmts(&fb_stmts, "        ", out)?;
+                self.active_inout_params = prev_inouts;
                 self.active_locals = prev_locals;
                 self.in_fb_owner = prev_fb;
                 out.push_str("    }\n");
@@ -853,6 +877,10 @@ impl<'a> RustEmitter<'a> {
             .chain(m.locals.iter().map(|l| l.name.clone()))
             .collect();
         let prev_locals = std::mem::replace(&mut self.active_locals, locals_set);
+        let prev_inouts = std::mem::replace(
+            &mut self.active_inout_params,
+            collect_inout_names(&m.params),
+        );
 
         for loc in &m.locals {
             if loc.initial.is_none()
@@ -865,6 +893,7 @@ impl<'a> RustEmitter<'a> {
         }
         self.emit_stmts(&stmts, "        ", out)?;
 
+        self.active_inout_params = prev_inouts;
         self.active_locals = prev_locals;
         self.in_fb_owner = prev_fb;
         out.push_str("    }\n");
@@ -892,6 +921,10 @@ impl<'a> RustEmitter<'a> {
             .chain(pou.locals.iter().map(|l| l.name.clone()))
             .collect();
         let prev_locals = std::mem::replace(&mut self.active_locals, locals_set);
+        let prev_inouts = std::mem::replace(
+            &mut self.active_inout_params,
+            collect_inout_names(&pou.params),
+        );
 
         for loc in &pou.locals {
             if loc.initial.is_none()
@@ -904,6 +937,7 @@ impl<'a> RustEmitter<'a> {
         }
         self.emit_stmts(&stmts, "    ", out)?;
 
+        self.active_inout_params = prev_inouts;
         self.active_locals = prev_locals;
         out.push_str("}\n\n");
         Ok(())
@@ -1083,8 +1117,51 @@ impl<'a> RustEmitter<'a> {
             StmtKind::FbInvoke { instance, inputs } => {
                 let inst = self.format_lvalue(instance)?;
                 let mut vals = Vec::new();
-                for (_, v) in inputs {
-                    vals.push(self.format_expr(v)?);
+                let mut emitted = false;
+                if let Some(TypeRef::Fb { fb_kind }) = self.resolve_lvalue_fb_type(instance) {
+                    if let Some(canon) = standard_fb_param_order(&fb_kind) {
+                        let mut matched = Vec::with_capacity(canon.len());
+                        let mut ok = true;
+                        for expected_name in canon {
+                            if let Some((_, v)) =
+                                inputs.iter().find(|(k, _)| k.eq_ignore_ascii_case(expected_name))
+                            {
+                                matched.push(self.format_expr(v)?);
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok && matched.len() == inputs.len() {
+                            vals = matched;
+                            emitted = true;
+                        }
+                    } else if let FbKind::User { fb_name } = fb_kind
+                        && let Some(param_names) = self.fb_param_names.get(&fb_name).cloned()
+                    {
+                        let trimmed: &[(String, Expr)] = if inputs.len()
+                            == param_names.len().saturating_add(1)
+                            && inputs
+                                .last()
+                                .is_some_and(|(k, _)| k.eq_ignore_ascii_case("IN"))
+                            && !param_names
+                                .iter()
+                                .any(|p| p.eq_ignore_ascii_case("IN"))
+                        {
+                            inputs.get(..param_names.len()).unwrap_or(inputs)
+                        } else {
+                            inputs.as_slice()
+                        };
+                        for (_, v) in trimmed {
+                            vals.push(self.format_expr(v)?);
+                        }
+                        emitted = true;
+                    }
+                }
+                if !emitted {
+                    for (_, v) in inputs {
+                        vals.push(self.format_expr(v)?);
+                    }
                 }
                 let trail = self.format_trailing(&st.id);
                 out.push_str(&format!(
@@ -1449,6 +1526,9 @@ impl<'a> RustEmitter<'a> {
             return "self.base".to_owned();
         }
         let escaped = escape_rust_ident(name);
+        if self.active_inout_params.contains(name) {
+            return format!("(*{escaped})");
+        }
         if self.in_program_impl
             && self.program_fields.contains(name)
             && !self.active_locals.contains(name)
@@ -1471,6 +1551,19 @@ impl<'a> RustEmitter<'a> {
                 self.format_lvalue(base)?,
                 self.format_expr(index)?
             )),
+        }
+    }
+
+    fn resolve_lvalue_fb_type(&self, lv: &LValue) -> Option<TypeRef> {
+        match lv {
+            LValue::Var { name, .. } => self.global_types.get(name).cloned(),
+            LValue::Field { base, field, .. } => self
+                .resolve_lvalue_fb_name(base)
+                .and_then(|owner| self.fb_field_types.get(&(owner, field.clone())).cloned())
+                .map(|fb_name| TypeRef::Fb {
+                    fb_kind: FbKind::User { fb_name },
+                }),
+            LValue::Index { .. } => None,
         }
     }
 
@@ -1530,8 +1623,22 @@ impl<'a> RustEmitter<'a> {
         params: Option<&[ParamDecl]>,
     ) -> Result<String, Vec<Diagnostic>> {
         let mut parts = Vec::with_capacity(params.map_or(args.len(), |p| p.len().max(args.len())));
-        for a in args {
-            parts.push(self.format_expr(&a.value)?);
+        for (idx, a) in args.iter().enumerate() {
+            let is_inout = params
+                .and_then(|ps| ps.get(idx))
+                .is_some_and(|p| matches!(p.direction, ParamDirection::InOut | ParamDirection::Out));
+            if is_inout {
+                if let ExprKind::Ident(ref name) = a.value.kind
+                    && self.active_inout_params.contains(name)
+                {
+                    parts.push(escape_rust_ident(name));
+                    continue;
+                }
+                let formatted = self.format_expr(&a.value)?;
+                parts.push(format!("&mut {formatted}"));
+            } else {
+                parts.push(self.format_expr(&a.value)?);
+            }
         }
         if let Some(ps) = params
             && args.len() < ps.len()
@@ -1902,7 +2009,9 @@ impl<'a> RustEmitter<'a> {
                 )?;
                 Ok(format!("({a}).wrapping_sub({b})"))
             }
-            "DINT_TO_REAL" | "TO_REAL" if args.len() == 1 => {
+            "DINT_TO_REAL" | "INT_TO_REAL" | "REAL_TO_REAL" | "LREAL_TO_REAL" | "TO_REAL"
+                if args.len() == 1 =>
+            {
                 let v = self.format_expr(
                     &args
                         .first()
@@ -1911,7 +2020,16 @@ impl<'a> RustEmitter<'a> {
                 )?;
                 Ok(format!("({v} as f32)"))
             }
-            "TO_BOOL" if args.len() == 1 => {
+            "TO_LREAL" | "REAL_TO_LREAL" | "DINT_TO_LREAL" if args.len() == 1 => {
+                let v = self.format_expr(
+                    &args
+                        .first()
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                Ok(format!("({v} as f64)"))
+            }
+            "TO_BOOL" | "BYTE_TO_BOOL" | "INT_TO_BOOL" | "DINT_TO_BOOL" if args.len() == 1 => {
                 let v = self.format_expr(
                     &args
                         .first()
@@ -1920,7 +2038,60 @@ impl<'a> RustEmitter<'a> {
                 )?;
                 Ok(format!("to_bool({v})"))
             }
-            "TO_UDINT" if args.len() == 1 => {
+            "TO_SINT" | "INT_TO_SINT" | "DINT_TO_SINT" | "BYTE_TO_SINT" | "USINT_TO_SINT"
+                if args.len() == 1 =>
+            {
+                let v = self.format_expr(
+                    &args
+                        .first()
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                Ok(format!("({v} as i8)"))
+            }
+            "TO_INT" | "SINT_TO_INT" | "USINT_TO_INT" | "BYTE_TO_INT" | "WORD_TO_INT"
+            | "DINT_TO_INT" | "UINT_TO_INT"
+                if args.len() == 1 =>
+            {
+                let v = self.format_expr(
+                    &args
+                        .first()
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                Ok(format!("({v} as i16)"))
+            }
+            "TO_USINT" | "TO_BYTE" | "SINT_TO_BYTE" | "INT_TO_BYTE" | "DINT_TO_BYTE"
+            | "UINT_TO_BYTE" | "WORD_TO_BYTE" | "DWORD_TO_BYTE" | "USINT_TO_BYTE"
+            | "BYTE_TO_USINT" | "INT_TO_USINT" | "DINT_TO_USINT"
+                if args.len() == 1 =>
+            {
+                let v = self.format_expr(
+                    &args
+                        .first()
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                Ok(format!("({v} as u8)"))
+            }
+            "TO_UINT" | "TO_WORD" | "BYTE_TO_WORD" | "USINT_TO_WORD" | "INT_TO_WORD"
+            | "UINT_TO_WORD" | "DINT_TO_WORD" | "DWORD_TO_WORD" | "WORD_TO_UINT"
+            | "INT_TO_UINT" | "DINT_TO_UINT" | "BYTE_TO_UINT"
+                if args.len() == 1 =>
+            {
+                let v = self.format_expr(
+                    &args
+                        .first()
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                Ok(format!("({v} as u16)"))
+            }
+            "TO_UDINT" | "TO_DWORD" | "BYTE_TO_DWORD" | "WORD_TO_DWORD" | "DINT_TO_DWORD"
+            | "UDINT_TO_DWORD" | "BYTE_TO_UDINT" | "WORD_TO_UDINT" | "DINT_TO_UDINT"
+            | "UINT_TO_UDINT"
+                if args.len() == 1 =>
+            {
                 let v = self.format_expr(
                     &args
                         .first()
@@ -1929,7 +2100,12 @@ impl<'a> RustEmitter<'a> {
                 )?;
                 Ok(format!("({v} as u32)"))
             }
-            "TO_DINT" | "REAL_TO_DINT" | "INT_TO_DINT" | "BOOL_TO_INT" if args.len() == 1 => {
+            "TO_DINT" | "REAL_TO_DINT" | "LREAL_TO_DINT" | "SINT_TO_DINT" | "INT_TO_DINT"
+            | "LINT_TO_DINT" | "USINT_TO_DINT" | "UINT_TO_DINT" | "UDINT_TO_DINT"
+            | "BYTE_TO_DINT" | "WORD_TO_DINT" | "DWORD_TO_DINT" | "TIME_TO_DINT"
+            | "BOOL_TO_INT" | "BOOL_TO_DINT"
+                if args.len() == 1 =>
+            {
                 let v = self.format_expr(
                     &args
                         .first()
@@ -1937,6 +2113,29 @@ impl<'a> RustEmitter<'a> {
                         .unwrap_or_else(dummy_expr),
                 )?;
                 Ok(format!("({v} as i32)"))
+            }
+            "TO_LINT" | "TO_TIME" | "INT_TO_LINT" | "DINT_TO_LINT" | "UDINT_TO_LINT"
+            | "TIME_TO_LINT" | "DINT_TO_TIME" | "INT_TO_TIME" | "UDINT_TO_TIME"
+                if args.len() == 1 =>
+            {
+                let v = self.format_expr(
+                    &args
+                        .first()
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                Ok(format!("({v} as i64)"))
+            }
+            "TO_ULINT" | "TO_LWORD" | "DINT_TO_ULINT" | "LINT_TO_ULINT" | "UDINT_TO_ULINT"
+                if args.len() == 1 =>
+            {
+                let v = self.format_expr(
+                    &args
+                        .first()
+                        .map(|a| a.value.clone())
+                        .unwrap_or_else(dummy_expr),
+                )?;
+                Ok(format!("({v} as u64)"))
             }
             "ABS" if args.len() == 1 => {
                 let v = self.format_expr(
@@ -2128,17 +2327,45 @@ fn escape_rust_ident(name: &str) -> String {
     }
 }
 
+fn collect_inout_names(params: &[ParamDecl]) -> BTreeSet<String> {
+    params
+        .iter()
+        .filter(|p| matches!(p.direction, ParamDirection::InOut | ParamDirection::Out))
+        .map(|p| p.name.clone())
+        .collect()
+}
+
+fn standard_fb_param_order(fb_kind: &FbKind) -> Option<&'static [&'static str]> {
+    match fb_kind {
+        FbKind::Ton | FbKind::Tof | FbKind::Tp => Some(&["IN", "PT"]),
+        FbKind::Ctu => Some(&["CU", "R", "PV"]),
+        FbKind::Ctd => Some(&["CD", "LD", "PV"]),
+        FbKind::Ctud => Some(&["CU", "CD", "R", "LD", "PV"]),
+        FbKind::RTrig | FbKind::FTrig => Some(&["CLK"]),
+        FbKind::Sr => Some(&["SET1", "RESET"]),
+        FbKind::Rs => Some(&["SET", "RESET1"]),
+        FbKind::UartSend
+        | FbKind::UartRecv
+        | FbKind::I2cXfer
+        | FbKind::SpiXfer
+        | FbKind::MbClient
+        | FbKind::MbServer
+        | FbKind::User { .. } => None,
+    }
+}
+
 fn format_param_list(params: &[ParamDecl], include_self: bool) -> String {
     let mut parts = Vec::new();
     if include_self {
         parts.push("&mut self".to_owned());
     }
     for p in params {
-        parts.push(format!(
-            "{}: {}",
-            escape_rust_ident(&p.name),
-            format_type_ref(&p.ty)
-        ));
+        let ty_s = format_type_ref(&p.ty);
+        if matches!(p.direction, ParamDirection::InOut | ParamDirection::Out) {
+            parts.push(format!("{}: &mut {ty_s}", escape_rust_ident(&p.name)));
+        } else {
+            parts.push(format!("{}: {ty_s}", escape_rust_ident(&p.name)));
+        }
     }
     parts.join(", ")
 }
@@ -2210,9 +2437,7 @@ fn default_value_for_type(ty: &TypeRef) -> String {
             ty: ScalarType::String { .. },
         } => "String::new()".to_owned(),
         TypeRef::Array { elem, len } => format!("[{}; {len}]", default_value_for_type(elem)),
-        TypeRef::Fb {
-            fb_kind: FbKind::User { fb_name },
-        } => format!("{fb_name}::default()"),
+        TypeRef::Fb { .. } => format!("{}::default()", format_type_ref(ty)),
         TypeRef::Named { name } => format!("{name}::default()"),
         TypeRef::Void
         | TypeRef::Scalar {
@@ -2233,25 +2458,6 @@ fn default_value_for_type(ty: &TypeRef) -> String {
                 | ScalarType::Analog
                 | ScalarType::Duty
                 | ScalarType::Code { .. },
-        }
-        | TypeRef::Fb {
-            fb_kind:
-                FbKind::Ton
-                | FbKind::Tof
-                | FbKind::Tp
-                | FbKind::Ctu
-                | FbKind::Ctd
-                | FbKind::Ctud
-                | FbKind::RTrig
-                | FbKind::FTrig
-                | FbKind::Sr
-                | FbKind::Rs
-                | FbKind::UartSend
-                | FbKind::UartRecv
-                | FbKind::I2cXfer
-                | FbKind::SpiXfer
-                | FbKind::MbClient
-                | FbKind::MbServer,
         } => "0".to_owned(),
     }
 }

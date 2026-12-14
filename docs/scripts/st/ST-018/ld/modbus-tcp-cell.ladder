@@ -1,0 +1,236 @@
+(* Modbus TCP link supervision, safety interlocks, and outputs as Ladder rungs. *)
+VAR_GLOBAL CONSTANT
+    PlcIpOctet0 : DINT := 192;
+    PlcIpOctet1 : DINT := 168;
+    PlcIpOctet2 : DINT := 1;
+    PlcIpOctet3 : DINT := 10;
+    PlcTcpPort : DINT := 502;
+    UnitID : DINT := 1;
+END_VAR
+VAR_GLOBAL
+    LinkCarrier : BOOL := false;
+    RunSwitch : BOOL := false;
+    ResetPB : BOOL := false;
+    NowMs : DINT := 0;
+    DoseSetpoint : DINT := 500;
+    BatchTarget : DINT := 100;
+    ResponseReady : BOOL := false;
+    ResponseTxID : DINT := 0;
+    ResponseProtocolID : DINT := 0;
+    ResponseUnitID : DINT := 1;
+    ResponseFunction : DINT := 0;
+    ResponseByteCount : DINT := 0;
+    ResponseLength : DINT := 0;
+    ResponseStartAddress : DINT := 0;
+    ResponseQuantity : DINT := 0;
+    ResponseStatus : DINT := 0;
+    ResponseActualDose : DINT := 0;
+    ResponseBottleCount : DINT := 0;
+    ResponseHeartbeat : DINT := 0;
+    LinkState : DINT := 0;
+    TxID : DINT := 0;
+    ExpectedTxID : DINT := 0;
+    PendingFunction : DINT := 0;
+    ConsecutiveFailures : DINT := 0;
+    StaleFrames : DINT := 0;
+    RequestStartedMs : DINT := 0;
+    LastPollMs : DINT := -200;
+    DisconnectedAtMs : DINT := -2000;
+    SyncComplete : BOOL := false;
+    NextWrite : BOOL := false;
+    HeartbeatBit : BOOL := false;
+    TxReady : BOOL := false;
+    CmdWord : DINT := 0;
+    PLCStatus : DINT := 0;
+    ActualDose : DINT := 0;
+    BottleCount : DINT := 0;
+    PLCHeartbeat : DINT := 0;
+    PLCRunning : BOOL := false;
+    EmergencyActive : BOOL := false;
+    PLCFault : BOOL := false;
+    LinkLossAlarm : BOOL := true;
+    SyncOKLight : BOOL := false;
+    CellRunLight : BOOL := false;
+    PLCFaultLight : BOOL := false;
+    TxFrameLength : DINT := 0;
+    TxFrame : ARRAY[19] OF BYTE;
+END_VAR
+
+STRUCTURED_POU CopyDint (copy_dint) KIND FC : DINT
+    VAR_INPUT Val : DINT; END_VAR
+    BEGIN
+        RETURN Val;
+END_STRUCTURED_POU
+
+STRUCTURED_POU InvertBool (invert_bool) KIND FC : BOOL
+    VAR_INPUT Val : BOOL; END_VAR
+    BEGIN
+        RETURN NOT Val;
+END_STRUCTURED_POU
+
+STRUCTURED_POU NextTransaction (next_transaction) KIND FC : DINT
+    VAR_INPUT Current : DINT; END_VAR
+    BEGIN
+        IF Current >= 65535 THEN RETURN 1; END_IF;
+        RETURN Current + 1;
+END_STRUCTURED_POU
+
+STRUCTURED_POU IncDint (inc_dint) KIND FC : DINT
+    VAR_INPUT Current : DINT; END_VAR
+    BEGIN
+        RETURN Current + 1;
+END_STRUCTURED_POU
+
+STRUCTURED_POU MatchMbap (match_mbap) KIND FC : BOOL
+    VAR_INPUT ReceivedTx : DINT; ReceivedProtocol : DINT; ReceivedUnit : DINT; WaitingTx : DINT; END_VAR
+    BEGIN
+        RETURN (ReceivedTx == WaitingTx) AND (ReceivedProtocol == 0) AND (ReceivedUnit == UnitID);
+END_STRUCTURED_POU
+
+STRUCTURED_POU EncodeRequest (encode_request) KIND FC : DINT
+    VAR_INPUT RequestTx : DINT; FunctionCode : DINT; CommandWord : DINT; Dose : DINT; Batch : DINT; END_VAR
+    VAR_TEMP SafeDose : DINT; SafeBatch : DINT; END_VAR
+    BEGIN
+        TxFrame[0] := DINT_TO_BYTE(RequestTx / 256);
+        TxFrame[1] := DINT_TO_BYTE(RequestTx MOD 256);
+        TxFrame[2] := 0; TxFrame[3] := 0; TxFrame[6] := DINT_TO_BYTE(UnitID);
+        IF FunctionCode == 3 THEN
+            TxFrame[4] := 0; TxFrame[5] := 6; TxFrame[7] := 3;
+            TxFrame[8] := 0; TxFrame[9] := 16; TxFrame[10] := 0; TxFrame[11] := 4;
+            RETURN 12;
+        END_IF;
+        TxFrame[4] := 0; TxFrame[5] := 13; TxFrame[7] := 16;
+        TxFrame[8] := 0; TxFrame[9] := 0; TxFrame[10] := 0; TxFrame[11] := 3; TxFrame[12] := 6;
+        SafeDose := Dose; IF SafeDose < 100 THEN SafeDose := 100; END_IF; IF SafeDose > 5000 THEN SafeDose := 5000; END_IF;
+        SafeBatch := Batch; IF SafeBatch < 1 THEN SafeBatch := 1; END_IF; IF SafeBatch > 1000 THEN SafeBatch := 1000; END_IF;
+        TxFrame[13] := DINT_TO_BYTE(CommandWord / 256); TxFrame[14] := DINT_TO_BYTE(CommandWord MOD 256);
+        TxFrame[15] := DINT_TO_BYTE(SafeDose / 256); TxFrame[16] := DINT_TO_BYTE(SafeDose MOD 256);
+        TxFrame[17] := DINT_TO_BYTE(SafeBatch / 256); TxFrame[18] := DINT_TO_BYTE(SafeBatch MOD 256);
+        RETURN 19;
+END_STRUCTURED_POU
+
+STRUCTURED_POU BuildCommandWord (build_command_word) KIND FC : DINT
+    VAR_INPUT RunPermitted : BOOL; ResetRequested : BOOL; HeartbeatOn : BOOL; END_VAR
+    VAR_TEMP WordValue : DINT; END_VAR
+    BEGIN
+        WordValue := 0;
+        IF RunPermitted THEN WordValue := WordValue + 1; END_IF;
+        IF ResetRequested THEN WordValue := WordValue + 2; END_IF;
+        IF HeartbeatOn THEN WordValue := WordValue + 4; END_IF;
+        RETURN WordValue;
+END_STRUCTURED_POU
+
+NETWORK OB_MAIN
+    VAR
+        HeaderMatch : BOOL;
+        ValidRead : BOOL;
+        ValidWrite : BOOL;
+        BadPayload : BOOL;
+        TimeoutHit : BOOL;
+        Failed : BOOL;
+        ReconnectHit : BOOL;
+        PollReady : BOOL;
+        SendRead : BOOL;
+        SendWrite : BOOL;
+        SendAny : BOOL;
+        SafeRun : BOOL;
+        ClearTelemetry : BOOL;
+    END_VAR
+    RUNG 1 (carrier_loss_clock): |/| LinkCarrier @(0,0) -- CMP NE(LinkState, 0) @(0,1) -- CALL CopyDint (NowMs) => DisconnectedAtMs @(0,2);
+    RUNG 2 (carrier_loss_state):
+        |/| LinkCarrier @(0,0) --
+        (R) SyncComplete @(0,1) --
+        CALL CopyDint (0) => LinkState @(0,2) --
+        CALL CopyDint (0) => PendingFunction @(0,3) --
+        CALL CopyDint (0) => ConsecutiveFailures @(0,4);
+    RUNG 3 (reconnect_detect):
+        | | LinkCarrier @(0,0) -- CMP EQ(LinkState, 0) @(0,1) -- CMP GE(NowMs - DisconnectedAtMs, 2000) @(0,2) --
+        ( ) ReconnectHit @(0,3);
+    RUNG 4 (reconnect_enter_sync):
+        | | ReconnectHit @(0,0) --
+        (R) SyncComplete @(0,1) --
+        (R) NextWrite @(0,2) --
+        CALL CopyDint (1) => LinkState @(0,3) --
+        CALL CopyDint (0) => ConsecutiveFailures @(0,4);
+    RUNG 5 (response_header):
+        | | LinkCarrier @(0,0) -- |/| ReconnectHit @(0,1) -- CMP NE(LinkState, 0) @(0,2) -- | | ResponseReady @(0,3) --
+        CMP NE(PendingFunction, 0) @(0,4) --
+        CALL MatchMbap (ResponseTxID, ResponseProtocolID, ResponseUnitID, ExpectedTxID) => HeaderMatch @(0,5);
+    RUNG 6 (stale_increment):
+        | | LinkCarrier @(0,0) -- |/| ReconnectHit @(0,1) -- CMP NE(LinkState, 0) @(0,2) -- | | ResponseReady @(0,3) --
+        BRANCH @(0,4) { CMP EQ(PendingFunction, 0) @(0,4) || |/| HeaderMatch @(1,4) } --
+        CALL IncDint (StaleFrames) => StaleFrames @(0,5);
+    RUNG 7 (read_response):
+        | | HeaderMatch @(0,0) -- CMP EQ(PendingFunction, 3) @(0,1) -- CMP EQ(ResponseFunction, 3) @(0,2) --
+        CMP EQ(ResponseByteCount, 8) @(0,3) -- CMP EQ(ResponseLength, 11) @(0,4) -- ( ) ValidRead @(0,5);
+    RUNG 8 (write_response):
+        | | HeaderMatch @(0,0) -- CMP EQ(PendingFunction, 16) @(0,1) -- CMP EQ(ResponseFunction, 16) @(0,2) --
+        CMP EQ(ResponseLength, 6) @(0,3) -- CMP EQ(ResponseStartAddress, 0) @(0,4) -- CMP EQ(ResponseQuantity, 3) @(0,5) --
+        ( ) ValidWrite @(0,6);
+    RUNG 9 (bad_payload_detect):
+        | | HeaderMatch @(0,0) -- |/| ValidRead @(0,1) -- |/| ValidWrite @(0,2) -- ( ) BadPayload @(0,3);
+    RUNG 10 (write_ack_toggle): | | ValidWrite @(0,0) -- (R) NextWrite @(0,1);
+    RUNG 11 (sync_latch): | | ValidRead @(0,0) -- (S) SyncComplete @(0,1) -- (S) NextWrite @(0,2);
+    RUNG 12 (online_state): | | ValidRead @(0,0) -- CALL CopyDint (2) => LinkState @(0,1);
+    RUNG 13 (clear_failures_on_ok): BRANCH @(0,0) { | | ValidRead @(0,0) || | | ValidWrite @(1,0) } -- CALL CopyDint (0) => ConsecutiveFailures @(0,1);
+    RUNG 14 (read_telemetry):
+        | | ValidRead @(0,0) --
+        CALL CopyDint (ResponseStatus) => PLCStatus @(0,1) --
+        CALL CopyDint (ResponseActualDose) => ActualDose @(0,2) --
+        CALL CopyDint (ResponseBottleCount) => BottleCount @(0,3) --
+        CALL CopyDint (ResponseHeartbeat) => PLCHeartbeat @(0,4);
+    RUNG 15 (plc_running): CMP NE(PLCStatus MOD 2, 0) @(0,0) -- ( ) PLCRunning @(0,1);
+    RUNG 16 (emergency_status): CMP NE((PLCStatus / 2) MOD 2, 0) @(0,0) -- ( ) EmergencyActive @(0,1);
+    RUNG 17 (fault_status): CMP NE((PLCStatus / 8) MOD 2, 0) @(0,0) -- ( ) PLCFault @(0,1);
+    RUNG 18 (response_timeout):
+        | | LinkCarrier @(0,0) -- |/| ReconnectHit @(0,1) -- CMP NE(LinkState, 0) @(0,2) --
+        CMP NE(PendingFunction, 0) @(0,3) -- CMP GE(NowMs - RequestStartedMs, 1000) @(0,4) --
+        ( ) TimeoutHit @(0,5);
+    RUNG 19 (fail_latch): BRANCH @(0,0) { | | BadPayload @(0,0) || | | TimeoutHit @(1,0) } -- ( ) Failed @(0,1);
+    RUNG 20 (failure_increment): | | Failed @(0,0) -- CALL IncDint (ConsecutiveFailures) => ConsecutiveFailures @(0,1);
+    RUNG 21 (clear_pending):
+        BRANCH @(0,0) { | | ValidRead @(0,0) || | | ValidWrite @(1,0) || | | Failed @(2,0) } --
+        CALL CopyDint (0) => PendingFunction @(0,1);
+    RUNG 22 (three_failures_disconnect):
+        | | Failed @(0,0) -- CMP GE(ConsecutiveFailures, 3) @(0,1) --
+        (R) SyncComplete @(0,2) --
+        CALL CopyDint (0) => LinkState @(0,3) --
+        CALL CopyDint (NowMs) => DisconnectedAtMs @(0,4);
+    RUNG 23 (clear_telemetry_flag): BRANCH @(0,0) { |/| LinkCarrier @(0,0) || CMP EQ(LinkState, 0) @(1,0) } -- ( ) ClearTelemetry @(0,1);
+    RUNG 24 (clear_telemetry_vals):
+        | | ClearTelemetry @(0,0) --
+        CALL CopyDint (0) => CmdWord @(0,1) --
+        CALL CopyDint (0) => PLCStatus @(0,2) --
+        CALL CopyDint (0) => ActualDose @(0,3) --
+        CALL CopyDint (0) => BottleCount @(0,4) --
+        CALL CopyDint (0) => PLCHeartbeat @(0,5) --
+        (R) PLCRunning @(0,6) -- (R) EmergencyActive @(0,7) -- (R) PLCFault @(0,8);
+    RUNG 25 (poll_interval):
+        | | LinkCarrier @(0,0) -- |/| ReconnectHit @(0,1) -- CMP NE(LinkState, 0) @(0,2) --
+        CMP EQ(PendingFunction, 0) @(0,3) -- |/| Failed @(0,4) -- CMP GE(NowMs - LastPollMs, 200) @(0,5) --
+        ( ) PollReady @(0,6);
+    RUNG 26 (initial_or_cyclic_read):
+        BRANCH @(0,0) {
+            | | ReconnectHit @(0,0) ||
+            | | PollReady @(1,0) -- |/| SyncComplete @(1,1) ||
+            | | PollReady @(2,0) -- | | SyncComplete @(2,1) -- |/| NextWrite @(2,2)
+        } -- ( ) SendRead @(0,3);
+    RUNG 27 (cyclic_write):
+        | | PollReady @(0,0) -- | | SyncComplete @(0,1) -- | | NextWrite @(0,2) -- ( ) SendWrite @(0,3);
+    RUNG 28 (run_permissive): | | RunSwitch @(0,0) -- |/| EmergencyActive @(0,1) -- | | SyncComplete @(0,2) -- ( ) SafeRun @(0,3);
+    RUNG 29 (heartbeat_toggle): | | SendWrite @(0,0) -- CALL InvertBool (HeartbeatBit) => HeartbeatBit @(0,1);
+    RUNG 30 (command_run): | | SendWrite @(0,0) -- CALL BuildCommandWord (SafeRun, ResetPB, HeartbeatBit) => CmdWord @(0,1);
+    RUNG 31 (send_request): BRANCH @(0,0) { | | SendRead @(0,0) || | | SendWrite @(1,0) } -- ( ) SendAny @(0,1) -- ( ) TxReady @(0,2);
+    RUNG 32 (next_tx_id): | | SendAny @(0,0) -- CALL NextTransaction (TxID) => TxID @(0,1);
+    RUNG 33 (encode_read): | | SendRead @(0,0) -- CALL EncodeRequest (TxID, 3, 0, DoseSetpoint, BatchTarget) => TxFrameLength @(0,1);
+    RUNG 34 (encode_write): | | SendWrite @(0,0) -- CALL EncodeRequest (TxID, 16, CmdWord, DoseSetpoint, BatchTarget) => TxFrameLength @(0,1);
+    RUNG 35 (remember_expected): | | SendAny @(0,0) -- CALL CopyDint (TxID) => ExpectedTxID @(0,1);
+    RUNG 36 (read_pending): | | SendRead @(0,0) -- CALL CopyDint (3) => PendingFunction @(0,1);
+    RUNG 37 (write_pending): | | SendWrite @(0,0) -- CALL CopyDint (16) => PendingFunction @(0,1);
+    RUNG 38 (request_clock): | | SendAny @(0,0) -- CALL CopyDint (NowMs) => RequestStartedMs @(0,1);
+    RUNG 39 (poll_clock): | | SendAny @(0,0) -- CALL CopyDint (NowMs) => LastPollMs @(0,1);
+    RUNG 40 (link_alarm): CMP NE(LinkState, 2) @(0,0) -- ( ) LinkLossAlarm @(0,1);
+    RUNG 41 (sync_light): CMP EQ(LinkState, 2) @(0,0) -- | | SyncComplete @(0,1) -- ( ) SyncOKLight @(0,2);
+    RUNG 42 (run_lamp): | | SyncOKLight @(0,0) -- | | PLCRunning @(0,1) -- |/| EmergencyActive @(0,2) -- ( ) CellRunLight @(0,3);
+    RUNG 43 (fault_lamp): BRANCH @(0,0) { | | EmergencyActive @(0,0) || | | PLCFault @(1,0) } -- ( ) PLCFaultLight @(0,1);
+END_NETWORK

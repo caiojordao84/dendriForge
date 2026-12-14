@@ -23,8 +23,9 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Entry-point discovery order:
 /// 1. `main.py`
 /// 2. `boot.py`
-/// 3. First top-level `.py` file (no directory separator)
-/// 4. First `.py` file alphabetically
+/// 3. First top-level script defining `setup` or `loop`
+/// 4. First top-level `.py` file (no directory separator)
+/// 5. First `.py` file alphabetically
 ///
 /// Empty `__init__.py` package marker files are skipped automatically; non-empty
 /// `__init__.py` files become package modules.
@@ -99,6 +100,7 @@ pub fn parse_multi_file_project(
     // Pre-scan all files for `Protocol` interfaces and dataclasses/enums so cross-module
     // references resolve cleanly.
     let mut external_types = ExternalMpyTypes::default();
+    let (collisions, mut reserved) = module_bindings(&normalized)?;
     for &src in normalized.values() {
         collect_protocol_names(src, &mut external_types.ifaces);
     }
@@ -116,8 +118,44 @@ pub fn parse_multi_file_project(
     for (rel_path, mod_name, mod_src) in &ordered_non_entry {
         let mod_local_mods =
             local_modules_for_dir(rel_path, &base_local_modules, &non_entry_modules);
-        let mod_out =
+        let mut mod_out =
             parse_micropython_with_context(mod_src, ctx, &mod_local_mods, &external_types)?;
+        // ASL checks data names board-wide. Qualify *only* names that occur in
+        // different files, never coalesce values or hide a same-file duplicate.
+        let program = &mut mod_out.value.program;
+        let number = parsed_non_entry.len().saturating_add(1);
+        let mut renames = BTreeMap::new();
+        for decl in &program.data {
+            if collisions.contains(&decl.name) && !renames.contains_key(&decl.name) {
+                let mut unique = format!("mpy_mod_{number:04}__{}", decl.name);
+                let mut counter = 0usize;
+                while !reserved.insert(unique.clone()) {
+                    counter = counter.saturating_add(1);
+                    unique = format!("mpy_mod_{number:04}__{counter}__{}", decl.name);
+                }
+                renames.insert(decl.name.clone(), unique);
+            }
+        }
+        for (original, unique) in &renames {
+            crate::parser::rename_global(program, original, unique);
+        }
+        if !renames.is_empty() {
+            external_types
+                .scoped_globals
+                .insert(mod_name.clone(), renames);
+        }
+        for td in &program.types {
+            if let TypeDecl::Foreign {
+                name: Some(name), ..
+            } = td
+            {
+                external_types
+                    .dynamic_exports
+                    .entry(mod_name.clone())
+                    .or_default()
+                    .insert(name.clone());
+            }
+        }
         for td in &mod_out.value.program.types {
             match td {
                 TypeDecl::Interface { name, methods, .. } => {
@@ -359,7 +397,14 @@ pub fn parse_multi_file_project(
             }
         }
 
-        let exports = collect_module_exports(&mod_out.value.program);
+        let mut exports = collect_module_exports(&mod_out.value.program);
+        if let Some(renames) = external_types.scoped_globals.get(&mod_name) {
+            for original in renames.keys() {
+                if !original.starts_with('_') && !exports.contains(original) {
+                    exports.push(original.clone());
+                }
+            }
+        }
         let imports: Vec<String> = mod_out
             .value
             .program
@@ -424,7 +469,7 @@ pub fn emit_multi_file_project(
         .collect();
 
     let root_ctx = ctx.with_sibling_modules(&bundle.program.modules, None);
-    let root_bundle = BoardProgramBundle {
+    let mut root_bundle = BoardProgramBundle {
         program: BoardProgram {
             imports: bundle.program.imports.clone(),
             hardware: bundle.program.hardware.clone(),
@@ -437,7 +482,8 @@ pub fn emit_multi_file_project(
         assumptions: bundle.assumptions.clone(),
         presentation: bundle.presentation.clone(),
     };
-    let (root_src, root_diags) = emitter::emit_micropython(&root_bundle, &root_ctx)?;
+    let (root_src, root_diags) =
+        emit_module(&mut root_bundle, &root_ctx, &bundle.program.modules, None)?;
     diagnostics.extend(root_diags);
     let root_path = infer_root_entry_path(bundle);
     files.insert(root_path, root_src);
@@ -468,7 +514,7 @@ pub fn emit_multi_file_project(
             .collect();
 
         let mod_ctx = ctx.with_sibling_modules(&bundle.program.modules, Some(&m.name));
-        let mod_bundle = BoardProgramBundle {
+        let mut mod_bundle = BoardProgramBundle {
             program: BoardProgram {
                 imports: m.imports.clone(),
                 hardware: Vec::new(),
@@ -484,7 +530,12 @@ pub fn emit_multi_file_project(
                 ..BoardPresentation::default()
             },
         };
-        let (mod_src, mod_diags) = emitter::emit_micropython(&mod_bundle, &mod_ctx)?;
+        let (mod_src, mod_diags) = emit_module(
+            &mut mod_bundle,
+            &mod_ctx,
+            &bundle.program.modules,
+            Some(&m.name),
+        )?;
         diagnostics.extend(mod_diags);
 
         let rel_path = rel_path_for_module(m, &bundle.presentation.origin_files);
@@ -564,12 +615,115 @@ fn is_init_py(rel: &str) -> bool {
             .is_some_and(|leaf| leaf.eq_ignore_ascii_case("__init__.py"))
 }
 
+/// Collect top-level assignments per file, reserving even local spellings so
+/// generated module names can never capture an existing Python identifier.
+fn module_bindings(
+    files: &BTreeMap<String, &str>,
+) -> Result<(BTreeSet<String>, BTreeSet<String>), Vec<Diagnostic>> {
+    let mut all = BTreeSet::new();
+    let mut reserved = BTreeSet::new();
+    let mut repeated = BTreeSet::new();
+    for src in files.values() {
+        let lexed = lex_micropython(src)?;
+        let mut depth = 0usize;
+        let mut first = true;
+        let mut names = BTreeSet::new();
+        for (i, t) in lexed.tokens.iter().enumerate() {
+            if matches!(t.kind, TokenKind::Indent) {
+                depth = depth.saturating_add(1);
+            } else if matches!(t.kind, TokenKind::Dedent) {
+                depth = depth.saturating_sub(1);
+            } else if let TokenKind::Ident(name) = &t.kind {
+                reserved.insert(name.clone());
+                if depth == 0
+                    && first
+                    && matches!(
+                        lexed.tokens.get(i.saturating_add(1)).map(|t| &t.kind),
+                        Some(TokenKind::Assign | TokenKind::Colon)
+                    )
+                {
+                    names.insert(name.clone());
+                }
+            }
+            first = matches!(t.kind, TokenKind::Dedent | TokenKind::Newline);
+        }
+        repeated.extend(all.intersection(&names).cloned());
+        all.extend(names);
+    }
+    Ok((repeated, reserved))
+}
+
+// Within the defining file the Python name is unchanged. For consumers,
+// qualify native references so two imports can never shadow one another.
+fn emit_module(
+    bundle: &mut BoardProgramBundle,
+    ctx: &BoardContext,
+    modules: &[ModuleDecl],
+    owner: Option<&str>,
+) -> Result<(String, Vec<Diagnostic>), Vec<Diagnostic>> {
+    let mut imports = String::new();
+    for module in modules {
+        let local = Some(module.name.as_str()) == owner;
+        if !local
+            && !bundle
+                .program
+                .imports
+                .contains(&format!("project.{}", module.name))
+        {
+            continue;
+        }
+        let prefix = format!("{}__", module.id.as_str());
+        let mut imported = false;
+        for decl in &module.data {
+            let Some(name) = decl.name.strip_prefix(&prefix) else {
+                continue;
+            };
+            let name = name.split_once("__").map_or(name, |(counter, suffix)| {
+                if !counter.is_empty() && counter.bytes().all(|c| c.is_ascii_digit()) {
+                    suffix
+                } else {
+                    name
+                }
+            });
+            let python_name = if local {
+                name.to_owned()
+            } else {
+                if !imported {
+                    imports.push_str(&format!(
+                        "import {} as _{}\n",
+                        module.name,
+                        module.id.as_str()
+                    ));
+                    imported = true;
+                }
+                format!("_{}.{name}", module.id.as_str())
+            };
+            crate::parser::rename_global(&mut bundle.program, &decl.name, &python_name);
+        }
+    }
+    let (mut text, diagnostics) = emitter::emit_micropython(bundle, ctx)?;
+    text.insert_str(
+        0,
+        &dendri_frontend_core::restore_eol(&imports, bundle.presentation.eol_style),
+    );
+    Ok((text, diagnostics))
+}
+
 fn select_entry_file(files: &BTreeMap<String, &str>) -> Option<String> {
     if let Some(found) = files.keys().find(|p| p.eq_ignore_ascii_case("main.py")) {
         return Some(found.clone());
     }
     if let Some(found) = files.keys().find(|p| p.eq_ignore_ascii_case("boot.py")) {
         return Some(found.clone());
+    }
+    // Prefer a lifecycle script over an alphabetically earlier library.
+    if let Some((path, _)) = files.iter().find(|(path, src)| {
+        !path.contains('/')
+            && src
+                .lines()
+                .any(|line| line.starts_with("def setup(") || line.starts_with("def loop("))
+    }) {
+        return Some(path.clone());
     }
     if let Some(found) = files.keys().find(|p| !p.contains('/')) {
         return Some(found.clone());
@@ -697,6 +851,13 @@ fn infer_root_entry_path(bundle: &BoardProgramBundle) -> String {
             return normalize_rel_path(p);
         }
     }
+    for decl in &bundle.program.data {
+        if let Some(p) = bundle.presentation.origin_files.get(&decl.id)
+            && has_py_extension(p)
+        {
+            return normalize_rel_path(p);
+        }
+    }
     for td in &bundle.program.types {
         if let Some(p) = bundle.presentation.origin_files.get(type_decl_id(td))
             && !p.is_empty()
@@ -735,7 +896,7 @@ fn record_bundle_origin_files(bundle: &mut BoardProgramBundle, rel_path: &str) {
     }
 }
 
-fn type_decl_id(td: &TypeDecl) -> &NodeId {
+pub(crate) fn type_decl_id(td: &TypeDecl) -> &NodeId {
     match td {
         TypeDecl::Struct { id, .. }
         | TypeDecl::Enum { id, .. }

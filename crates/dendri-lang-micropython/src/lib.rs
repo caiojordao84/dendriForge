@@ -14,9 +14,12 @@
 //! - Full `ADR-027` verbatim `#` human comment conservation (`C1–C5`), three-level `Foreign(F0)`
 //!   preservation, cross-language export guard, and Ladder/GRAFCET derived projection.
 
+#![forbid(unsafe_code)]
+
 mod arithmetic;
 mod board_pins;
 mod emitter;
+mod iec;
 mod lexer;
 mod matrix;
 mod parser;

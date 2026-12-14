@@ -24,6 +24,8 @@ pub(crate) enum TokenKind {
     IntLit(i128),
     FloatLit(f64),
     StrLit(String),
+    // Keep the original spelling (including raw prefixes and escapes) in the source span.
+    BytesLit(Span),
     FormattedStr {
         template: String,
         fields: Vec<Span>,
@@ -146,22 +148,27 @@ pub(crate) fn lex_micropython(src: &str) -> Result<LexOutput, Vec<Diagnostic>> {
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
 
     let mut indent_stack: Vec<usize> = vec![0];
-    let mut paren_depth: usize = 0;
+    let mut indent_styles: Vec<(bool, bool)> = vec![(false, false)];
+    let mut delimiters = Vec::new();
     let mut at_line_start = true;
     let mut blank_lines: u32 = 0;
     let mut code_on_line = false;
 
     while !cur.is_eof() {
-        if at_line_start && paren_depth == 0 {
+        if at_line_start && delimiters.is_empty() {
             // Measure leading indentation (spaces; tabs expand to 4 spaces).
             let line_start_pos = cur.pos();
             let mut indent_cols: usize = 0;
+            let mut saw_space = false;
+            let mut saw_tab = false;
             while let Some(ch) = cur.peek() {
                 if ch == ' ' {
                     let _ = cur.bump();
+                    saw_space = true;
                     indent_cols = indent_cols.saturating_add(1);
                 } else if ch == '\t' {
                     let _ = cur.bump();
+                    saw_tab = true;
                     indent_cols = indent_cols.saturating_add(4);
                 } else {
                     break;
@@ -199,10 +206,18 @@ pub(crate) fn lex_micropython(src: &str) -> Result<LexOutput, Vec<Diagnostic>> {
             }
 
             // Non-empty executable line: reconcile indentation stack
+            if saw_space && saw_tab {
+                diagnostics.push(string_diagnostic(
+                    ErrorCode::ErrTomlSyntax,
+                    cur.span_from(line_start_pos),
+                    "mixed tabs and spaces in MicroPython indentation",
+                ));
+            }
             let current_indent = indent_stack.last().copied().unwrap_or(0);
             let cur_line = line_index.line_of(cur.pos_u32());
             if indent_cols > current_indent {
                 indent_stack.push(indent_cols);
+                indent_styles.push((saw_space, saw_tab));
                 tokens.push(Token {
                     kind: TokenKind::Indent,
                     span: cur.span_from(line_start_pos),
@@ -212,6 +227,7 @@ pub(crate) fn lex_micropython(src: &str) -> Result<LexOutput, Vec<Diagnostic>> {
                 while let Some(&top) = indent_stack.last() {
                     if top > indent_cols {
                         let _ = indent_stack.pop();
+                        let _ = indent_styles.pop();
                         tokens.push(Token {
                             kind: TokenKind::Dedent,
                             span: cur.span_from(line_start_pos),
@@ -230,7 +246,20 @@ pub(crate) fn lex_micropython(src: &str) -> Result<LexOutput, Vec<Diagnostic>> {
                     d.span = Some(cur.span_from(line_start_pos));
                     diagnostics.push(d);
                     indent_stack.push(indent_cols);
+                    indent_styles.push((saw_space, saw_tab));
                 }
+            }
+            if indent_cols > 0
+                && indent_stack.last().copied() == Some(indent_cols)
+                && indent_styles
+                    .last()
+                    .is_some_and(|style| *style != (saw_space, saw_tab) && *style != (false, false))
+            {
+                diagnostics.push(string_diagnostic(
+                    ErrorCode::ErrTomlSyntax,
+                    cur.span_from(line_start_pos),
+                    "inconsistent tabs and spaces in MicroPython indentation",
+                ));
             }
 
             at_line_start = false;
@@ -245,13 +274,17 @@ pub(crate) fn lex_micropython(src: &str) -> Result<LexOutput, Vec<Diagnostic>> {
 
         // Line continuation `\` before newline
         if cur.peek() == Some('\\') {
-            let cp = cur.checkpoint();
+            let slash_start = cur.pos();
             let _ = cur.bump();
-            let _ = cur.skip_horizontal_whitespace();
             if cur.eat_newline().is_some() {
                 continue;
             }
-            cur.restore(cp);
+            diagnostics.push(string_diagnostic(
+                ErrorCode::ErrTomlSyntax,
+                cur.span_from(slash_start),
+                "backslash line continuation must be followed immediately by a newline",
+            ));
+            continue;
         }
 
         // Trailing or inside-paren comment
@@ -277,7 +310,7 @@ pub(crate) fn lex_micropython(src: &str) -> Result<LexOutput, Vec<Diagnostic>> {
         let nl_line = line_index.line_of(cur.pos_u32());
         if cur.eat_newline().is_some() {
             let nl_span = cur.span_from(nl_start);
-            if paren_depth == 0 {
+            if delimiters.is_empty() {
                 if code_on_line {
                     tokens.push(Token {
                         kind: TokenKind::Newline,
@@ -300,25 +333,61 @@ pub(crate) fn lex_micropython(src: &str) -> Result<LexOutput, Vec<Diagnostic>> {
 
         if let Some(prefix) = string_prefix(cur.remaining()) {
             let _ = cur.eat_str(prefix);
+            let prefix_span = cur.span_from(start);
             let prefix = prefix.to_ascii_lowercase();
             let kind = match prefix.as_str() {
                 "" | "r" | "u" => StringKind::Plain,
                 "f" | "fr" | "rf" => StringKind::Formatted,
                 "t" | "tr" | "rt" => StringKind::Template,
-                _ => {
-                    diagnostics.push(string_diagnostic(
-                        ErrorCode::ErrUnsupportedCapability,
-                        cur.span_from(start),
-                        "MicroPython bytes need a different ASL value type",
-                    ));
-                    return Err(diagnostics);
-                }
+                _ => StringKind::Plain,
             };
             match lex_string(&mut cur, start, prefix.contains('r'), kind) {
                 Ok(kind) => {
                     code_on_line = true;
                     let span = cur.span_from(start);
+                    let kind = if prefix.contains('b') {
+                        if !span.slice(src).is_some_and(str::is_ascii) {
+                            return Err(vec![string_diagnostic(
+                                ErrorCode::ErrTomlSyntax,
+                                span,
+                                "bytes literals may only contain ASCII characters",
+                            )]);
+                        }
+                        TokenKind::BytesLit(prefix_span)
+                    } else {
+                        kind
+                    };
                     match (tokens.last_mut(), kind) {
+                        (
+                            Some(Token {
+                                kind: TokenKind::BytesLit(_),
+                                span: previous,
+                                ..
+                            }),
+                            TokenKind::BytesLit(_),
+                        ) => {
+                            *previous = previous.merge(span);
+                        }
+                        (
+                            Some(Token {
+                                kind: TokenKind::BytesLit(_),
+                                ..
+                            }),
+                            TokenKind::StrLit(_) | TokenKind::FormattedStr { .. },
+                        )
+                        | (
+                            Some(Token {
+                                kind: TokenKind::StrLit(_) | TokenKind::FormattedStr { .. },
+                                ..
+                            }),
+                            TokenKind::BytesLit(_),
+                        ) => {
+                            return Err(vec![string_diagnostic(
+                                ErrorCode::ErrTomlSyntax,
+                                span,
+                                "cannot mix bytes and text literals",
+                            )]);
+                        }
                         (
                             Some(Token {
                                 kind: TokenKind::StrLit(previous),
@@ -438,27 +507,45 @@ pub(crate) fn lex_micropython(src: &str) -> Result<LexOutput, Vec<Diagnostic>> {
             let _ = cur.bump();
             match ch {
                 '(' => {
-                    paren_depth = paren_depth.saturating_add(1);
+                    delimiters.push(')');
                     Some(TokenKind::LParen)
                 }
                 ')' => {
-                    paren_depth = paren_depth.saturating_sub(1);
+                    if delimiters.pop() != Some(ch) {
+                        return Err(vec![string_diagnostic(
+                            ErrorCode::ErrTomlSyntax,
+                            cur.span_from(start),
+                            "mismatched closing delimiter",
+                        )]);
+                    }
                     Some(TokenKind::RParen)
                 }
                 '[' => {
-                    paren_depth = paren_depth.saturating_add(1);
+                    delimiters.push(']');
                     Some(TokenKind::LBracket)
                 }
                 ']' => {
-                    paren_depth = paren_depth.saturating_sub(1);
+                    if delimiters.pop() != Some(ch) {
+                        return Err(vec![string_diagnostic(
+                            ErrorCode::ErrTomlSyntax,
+                            cur.span_from(start),
+                            "mismatched closing delimiter",
+                        )]);
+                    }
                     Some(TokenKind::RBracket)
                 }
                 '{' => {
-                    paren_depth = paren_depth.saturating_add(1);
+                    delimiters.push('}');
                     Some(TokenKind::LBrace)
                 }
                 '}' => {
-                    paren_depth = paren_depth.saturating_sub(1);
+                    if delimiters.pop() != Some(ch) {
+                        return Err(vec![string_diagnostic(
+                            ErrorCode::ErrTomlSyntax,
+                            cur.span_from(start),
+                            "mismatched closing delimiter",
+                        )]);
+                    }
                     Some(TokenKind::RBrace)
                 }
                 ':' => Some(TokenKind::Colon),
@@ -502,6 +589,13 @@ pub(crate) fn lex_micropython(src: &str) -> Result<LexOutput, Vec<Diagnostic>> {
     // Flush trailing Newline + remaining DEDENTs at EOF
     let eof_pos = cur.pos_u32();
     let eof_line = line_index.line_of(eof_pos);
+    if !delimiters.is_empty() {
+        return Err(vec![string_diagnostic(
+            ErrorCode::ErrTomlSyntax,
+            Span::new(eof_pos, eof_pos),
+            "unclosed delimiter",
+        )]);
+    }
     if code_on_line {
         tokens.push(Token {
             kind: TokenKind::Newline,
@@ -919,45 +1013,15 @@ fn string_code_point(cur: &mut Cursor<'_>, digits: usize) -> Option<char> {
 fn lex_number(cur: &mut Cursor<'_>, start: usize) -> Result<TokenKind, Diagnostic> {
     if cur.eat_str("0x") || cur.eat_str("0X") {
         let digits = cur.eat_while(|c| c.is_ascii_hexdigit() || c == '_');
-        let clean: String = digits.chars().filter(|&c| c != '_').collect();
-        return i128::from_str_radix(&clean, 16)
-            .map(TokenKind::IntLit)
-            .map_err(|_| {
-                let mut d = Diagnostic::new(
-                    ErrorCode::ErrTomlSyntax,
-                    format!("invalid hexadecimal literal `0x{digits}`"),
-                );
-                d.span = Some(cur.span_from(start));
-                d
-            });
+        return lex_radix_digits(cur, start, digits, 16);
     }
     if cur.eat_str("0b") || cur.eat_str("0B") {
         let digits = cur.eat_while(|c| matches!(c, '0' | '1' | '_'));
-        let clean: String = digits.chars().filter(|&c| c != '_').collect();
-        return i128::from_str_radix(&clean, 2)
-            .map(TokenKind::IntLit)
-            .map_err(|_| {
-                let mut d = Diagnostic::new(
-                    ErrorCode::ErrTomlSyntax,
-                    format!("invalid binary literal `0b{digits}`"),
-                );
-                d.span = Some(cur.span_from(start));
-                d
-            });
+        return lex_radix_digits(cur, start, digits, 2);
     }
     if cur.eat_str("0o") || cur.eat_str("0O") {
         let digits = cur.eat_while(|c| matches!(c, '0'..='7' | '_'));
-        let clean: String = digits.chars().filter(|&c| c != '_').collect();
-        return i128::from_str_radix(&clean, 8)
-            .map(TokenKind::IntLit)
-            .map_err(|_| {
-                let mut d = Diagnostic::new(
-                    ErrorCode::ErrTomlSyntax,
-                    format!("invalid octal literal `0o{digits}`"),
-                );
-                d.span = Some(cur.span_from(start));
-                d
-            });
+        return lex_radix_digits(cur, start, digits, 8);
     }
 
     let int_part = cur.eat_while(|c| c.is_ascii_digit() || c == '_');
@@ -977,6 +1041,26 @@ fn lex_number(cur: &mut Cursor<'_>, start: usize) -> Result<TokenKind, Diagnosti
     }
 
     let raw = cur.slice_from(start);
+    let valid_separators = raw.char_indices().all(|(index, ch)| {
+        ch != '_'
+            || (raw
+                .get(..index)
+                .and_then(|part| part.chars().next_back())
+                .is_some_and(|c| c.is_ascii_digit())
+                && raw
+                    .get(index.saturating_add(1)..)
+                    .and_then(|part| part.chars().next())
+                    .is_some_and(|c| c.is_ascii_digit()))
+    });
+    if !valid_separators
+        || (!is_float && raw.starts_with('0') && raw.bytes().any(|b| matches!(b, b'1'..=b'9')))
+    {
+        return Err(number_diagnostic(
+            cur,
+            start,
+            format!("invalid numeric literal `{raw}`"),
+        ));
+    }
     let clean: String = raw.chars().filter(|&c| c != '_').collect();
     if is_float {
         clean.parse::<f64>().map(TokenKind::FloatLit).map_err(|_| {
@@ -998,4 +1082,46 @@ fn lex_number(cur: &mut Cursor<'_>, start: usize) -> Result<TokenKind, Diagnosti
             d
         })
     }
+}
+
+fn lex_radix_digits(
+    cur: &Cursor<'_>,
+    start: usize,
+    digits: &str,
+    radix: u32,
+) -> Result<TokenKind, Diagnostic> {
+    let valid_separators = digits.char_indices().all(|(index, ch)| {
+        ch != '_'
+            || (digits
+                .get(..index)
+                .and_then(|part| part.chars().next_back())
+                .is_some_and(|c| c.is_digit(radix))
+                && digits
+                    .get(index.saturating_add(1)..)
+                    .and_then(|part| part.chars().next())
+                    .is_some_and(|c| c.is_digit(radix)))
+    });
+    let clean: String = digits.chars().filter(|&c| c != '_').collect();
+    if !valid_separators {
+        return Err(number_diagnostic(
+            cur,
+            start,
+            format!("invalid integer separators in `{}`", cur.slice_from(start)),
+        ));
+    }
+    i128::from_str_radix(&clean, radix)
+        .map(TokenKind::IntLit)
+        .map_err(|_| {
+            number_diagnostic(
+                cur,
+                start,
+                format!("invalid integer literal `{}`", cur.slice_from(start)),
+            )
+        })
+}
+
+fn number_diagnostic(cur: &Cursor<'_>, start: usize, message: String) -> Diagnostic {
+    let mut diagnostic = Diagnostic::new(ErrorCode::ErrTomlSyntax, message);
+    diagnostic.span = Some(cur.span_from(start));
+    diagnostic
 }

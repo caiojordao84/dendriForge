@@ -1,0 +1,248 @@
+(* Portable multi-profile motor/valve controller SFC_CHART OB_MAIN for ST-027. *)
+VAR_GLOBAL
+    ProfileId : DINT := 0;
+    NowMs : DINT := 0;
+    EnableCmd : BOOL := FALSE;
+    DirReq : BOOL := FALSE;
+    RawAdc : DINT := 0;
+    PwmChannel : DINT := 0;
+    FaultIn : BOOL := FALSE;
+    ResetCmd : BOOL := FALSE;
+
+    AdcMax : DINT := 1023;
+    PwmMax : DINT := 255;
+    PwmFreqHz : DINT := 490;
+    MaxChannels : DINT := 6;
+
+    LastTickMs : DINT := -10;
+    TargetPermille : DINT := 0;
+    CurrentPermille : DINT := 0;
+    ActiveDir : BOOL := FALSE;
+    RawPwm : DINT := 0;
+    DriveEnabled : BOOL := FALSE;
+    ChannelFault : BOOL := FALSE;
+    AdcFault : BOOL := FALSE;
+    FaultLatched : BOOL := FALSE;
+    FaultLight : BOOL := FALSE;
+    ReversingWait : BOOL := FALSE;
+    PrevReset : BOOL := FALSE;
+END_VAR
+
+(* Return ADC full-scale limit for target profile. *)
+FUNCTION ProfileAdcMax : DINT
+    VAR_INPUT Prof : DINT; END_VAR
+    IF Prof = 0 THEN
+        RETURN 1023;
+    END_IF;
+    RETURN 4095;
+END_FUNCTION
+
+(* Return PWM full-scale count for target profile. *)
+FUNCTION ProfilePwmMax : DINT
+    VAR_INPUT Prof : DINT; END_VAR
+    IF Prof = 0 THEN
+        RETURN 255;
+    ELSIF Prof = 1 THEN
+        RETURN 1023;
+    END_IF;
+    RETURN 4095;
+END_FUNCTION
+
+(* Return nominal PWM frequency in Hz for target profile. *)
+FUNCTION ProfilePwmFreq : DINT
+    VAR_INPUT Prof : DINT; END_VAR
+    IF Prof = 0 THEN
+        RETURN 490;
+    ELSIF Prof = 1 THEN
+        RETURN 5000;
+    END_IF;
+    RETURN 20000;
+END_FUNCTION
+
+(* Return maximum valid PWM channels for target profile. *)
+FUNCTION ProfileMaxChannels : DINT
+    VAR_INPUT Prof : DINT; END_VAR
+    IF Prof = 0 THEN
+        RETURN 6;
+    END_IF;
+    RETURN 16;
+END_FUNCTION
+
+(* Convert raw ADC reading into permille [0..1000] with < 50 permille deadband. *)
+FUNCTION AdcToPermille : DINT
+    VAR_INPUT RawVal : DINT; MaxAdc : DINT; END_VAR
+    VAR_TEMP Pm : DINT; END_VAR
+    IF MaxAdc <= 0 THEN
+        RETURN 0;
+    END_IF;
+    Pm := ((RawVal * 1000) + (MaxAdc / 2)) / MaxAdc;
+    IF Pm < 50 THEN
+        Pm := 0;
+    ELSIF Pm > 1000 THEN
+        Pm := 1000;
+    END_IF;
+    RETURN Pm;
+END_FUNCTION
+
+(* Convert permille [0..1000] into target hardware PWM duty counts (round half-up). *)
+FUNCTION PermilleToPwm : DINT
+    VAR_INPUT Pm : DINT; MaxPwm : DINT; END_VAR
+    IF Pm <= 0 THEN
+        RETURN 0;
+    END_IF;
+    IF Pm >= 1000 THEN
+        RETURN MaxPwm;
+    END_IF;
+    RETURN ((Pm * MaxPwm) + 500) / 1000;
+END_FUNCTION
+
+(* Advance ramp toward GoalPm by at most 100 permille per 10 ms tick. *)
+FUNCTION RampPermilleStep : DINT
+    VAR_INPUT CurPm : DINT; GoalPm : DINT; END_VAR
+    IF CurPm < GoalPm THEN
+        IF (GoalPm - CurPm) > 100 THEN
+            RETURN CurPm + 100;
+        END_IF;
+        RETURN GoalPm;
+    ELSIF CurPm > GoalPm THEN
+        IF (CurPm - GoalPm) > 100 THEN
+            RETURN CurPm - 100;
+        END_IF;
+        RETURN GoalPm;
+    END_IF;
+    RETURN CurPm;
+END_FUNCTION
+
+(* Execute one portable 10 ms motor/valve control cycle; returns RawPwm. *)
+FUNCTION StepPortableDrive : DINT
+    VAR_INPUT
+        ProfIn : DINT;
+        CurMs : DINT;
+        EnableIn : BOOL;
+        DirIn : BOOL;
+        AdcIn : DINT;
+        ChanIn : DINT;
+        FaultExtIn : BOOL;
+        ResetIn : BOOL;
+    END_VAR
+    VAR_TEMP
+        ResetEdge : BOOL;
+        ProfBad : BOOL;
+        GoalPm : DINT;
+    END_VAR
+    ProfileId := ProfIn;
+    NowMs := CurMs;
+    EnableCmd := EnableIn;
+    DirReq := DirIn;
+    RawAdc := AdcIn;
+    PwmChannel := ChanIn;
+    FaultIn := FaultExtIn;
+    ResetCmd := ResetIn;
+
+    ResetEdge := ResetCmd AND (NOT PrevReset);
+    PrevReset := ResetCmd;
+
+    ProfBad := (ProfileId < 0) OR (ProfileId > 2);
+    IF NOT ProfBad THEN
+        AdcMax := ProfileAdcMax(ProfileId);
+        PwmMax := ProfilePwmMax(ProfileId);
+        PwmFreqHz := ProfilePwmFreq(ProfileId);
+        MaxChannels := ProfileMaxChannels(ProfileId);
+    ELSE
+        AdcMax := 1023;
+        PwmMax := 255;
+        PwmFreqHz := 490;
+        MaxChannels := 6;
+    END_IF;
+
+    ChannelFault := ProfBad OR (PwmChannel < 0) OR (PwmChannel >= MaxChannels);
+    AdcFault := (RawAdc < 0) OR (RawAdc > AdcMax);
+
+    IF FaultIn OR ChannelFault OR AdcFault THEN
+        FaultLatched := TRUE;
+    ELSIF ResetEdge THEN
+        FaultLatched := FALSE;
+    END_IF;
+
+    IF FaultLatched THEN
+        TargetPermille := 0;
+        CurrentPermille := 0;
+        RawPwm := 0;
+        DriveEnabled := FALSE;
+        ReversingWait := FALSE;
+        FaultLight := TRUE;
+        LastTickMs := CurMs - 10;
+        RETURN 0;
+    END_IF;
+
+    IF EnableCmd THEN
+        TargetPermille := AdcToPermille(RawAdc, AdcMax);
+    ELSE
+        TargetPermille := 0;
+    END_IF;
+
+    IF (CurMs - LastTickMs) >= 10 THEN
+        LastTickMs := CurMs;
+        IF (DirReq <> ActiveDir) AND (CurrentPermille > 0) THEN
+            ReversingWait := TRUE;
+            GoalPm := 0;
+        ELSE
+            IF CurrentPermille = 0 THEN
+                ActiveDir := DirReq;
+            END_IF;
+            ReversingWait := FALSE;
+            GoalPm := TargetPermille;
+        END_IF;
+        CurrentPermille := RampPermilleStep(CurrentPermille, GoalPm);
+        IF (CurrentPermille = 0) AND (DirReq <> ActiveDir) THEN
+            ActiveDir := DirReq;
+            ReversingWait := FALSE;
+        END_IF;
+    ELSE
+        ReversingWait := (DirReq <> ActiveDir) AND (CurrentPermille > 0);
+    END_IF;
+
+    RawPwm := PermilleToPwm(CurrentPermille, PwmMax);
+    DriveEnabled := EnableCmd OR (CurrentPermille > 0);
+    FaultLight := FALSE;
+    RETURN RawPwm;
+END_FUNCTION
+
+SFC_CHART OB_MAIN (STABILITY := FALSE)
+    INITIAL_STEP Idle:
+        N: { RawPwm := StepPortableDrive(ProfileId, NowMs, EnableCmd, DirReq, RawAdc, PwmChannel, FaultIn, ResetCmd); }
+    END_STEP
+    STEP Running:
+        N: { RawPwm := StepPortableDrive(ProfileId, NowMs, EnableCmd, DirReq, RawAdc, PwmChannel, FaultIn, ResetCmd); }
+    END_STEP
+    STEP Reversing:
+        N: { RawPwm := StepPortableDrive(ProfileId, NowMs, EnableCmd, DirReq, RawAdc, PwmChannel, FaultIn, ResetCmd); }
+    END_STEP
+    STEP FaultStop:
+        N: { RawPwm := StepPortableDrive(ProfileId, NowMs, EnableCmd, DirReq, RawAdc, PwmChannel, FaultIn, ResetCmd); }
+    END_STEP
+
+    TRANSITION IdleToFault FROM Idle TO FaultStop := FaultLatched;
+    END_TRANSITION
+    TRANSITION IdleToRev FROM Idle TO Reversing := (NOT FaultLatched) AND ReversingWait;
+    END_TRANSITION
+    TRANSITION IdleToRun FROM Idle TO Running := (NOT FaultLatched) AND (NOT ReversingWait) AND (CurrentPermille > 0);
+    END_TRANSITION
+
+    TRANSITION RunToFault FROM Running TO FaultStop := FaultLatched;
+    END_TRANSITION
+    TRANSITION RunToRev FROM Running TO Reversing := (NOT FaultLatched) AND ReversingWait;
+    END_TRANSITION
+    TRANSITION RunToIdle FROM Running TO Idle := (NOT FaultLatched) AND (NOT ReversingWait) AND (CurrentPermille = 0);
+    END_TRANSITION
+
+    TRANSITION RevToFault FROM Reversing TO FaultStop := FaultLatched;
+    END_TRANSITION
+    TRANSITION RevToRun FROM Reversing TO Running := (NOT FaultLatched) AND (NOT ReversingWait) AND (CurrentPermille > 0);
+    END_TRANSITION
+    TRANSITION RevToIdle FROM Reversing TO Idle := (NOT FaultLatched) AND (NOT ReversingWait) AND (CurrentPermille = 0);
+    END_TRANSITION
+
+    TRANSITION FaultToIdle FROM FaultStop TO Idle := NOT FaultLatched;
+    END_TRANSITION
+END_SFC_CHART

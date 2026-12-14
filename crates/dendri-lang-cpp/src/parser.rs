@@ -218,7 +218,11 @@ impl<'a> Parser<'a> {
         }
 
         // 3c. `template` / `typedef` / `extern` -> Decl::Foreign(F0)
-        if self.check_ident("template") || self.check_ident("typedef") || self.check_ident("extern")
+        if self.check_ident("template")
+            || self.check_ident("typedef")
+            || self.check_ident("extern")
+            || self.check_ident("static_assert")
+            || self.check_ident("ISR")
         {
             return Some(self.parse_foreign_top_decl());
         }
@@ -328,6 +332,26 @@ impl<'a> Parser<'a> {
     fn parse_namespace_top_item(&mut self) -> CppTopItem {
         let saved_pos = self.pos;
         let _ = self.bump(); // `namespace`
+        if matches!(self.peek().kind, TokenKind::LBrace) {
+            let _ = self.bump(); // `{`
+            let mut items = Vec::new();
+            while !self.is_eof() && !matches!(self.peek().kind, TokenKind::RBrace) {
+                let before = self.pos;
+                if let Some(item) = self.parse_top_item() {
+                    items.push(item);
+                }
+                if self.pos == before && !self.is_eof() {
+                    let _ = self.bump();
+                }
+            }
+            if matches!(self.peek().kind, TokenKind::RBrace) {
+                let _ = self.bump();
+            }
+            return CppTopItem::NamespaceBlock {
+                name: String::new(),
+                items,
+            };
+        }
         if let TokenKind::Ident(name) = self.peek().kind.clone() {
             let _ = self.bump();
             // `namespace c = config;` (or `namespace c = a::b;`)
@@ -470,6 +494,7 @@ impl<'a> Parser<'a> {
 
     fn parse_struct_decl(&mut self) -> CppTopItem {
         let saved_pos = self.pos;
+        let saved_errors = self.errors.len();
         let start_span = self.peek().span;
 
         // Speculatively check if struct is flat (no inheritance `:`, no methods `(`, no `public:`/`private:`/`protected:`/`~`)
@@ -485,6 +510,7 @@ impl<'a> Parser<'a> {
 
         if self.expect_lbrace("struct body").is_none() {
             self.pos = saved_pos;
+            self.errors.truncate(saved_errors);
             return self.parse_foreign_top_decl();
         }
 
@@ -493,20 +519,28 @@ impl<'a> Parser<'a> {
             let field_start = self.peek().span;
             let Some(ty) = self.parse_type_spec() else {
                 self.pos = saved_pos;
-                self.errors.clear();
+                self.errors.truncate(saved_errors);
                 return self.parse_foreign_top_decl();
             };
+            if ty.words == ["long", "double"]
+                || ty.words.first().is_some_and(|word| word.starts_with("std::"))
+            {
+                self.pos = saved_pos;
+                self.errors.truncate(saved_errors);
+                return self.parse_foreign_top_decl();
+            }
             let is_const_char_ptr = ty.is_pointer
                 && ty.is_const
                 && ty.words.len() == 1
                 && ty.words.first().map(String::as_str) == Some("char");
             if ty.is_pointer && !is_const_char_ptr {
                 self.pos = saved_pos;
-                self.errors.clear();
+                self.errors.truncate(saved_errors);
                 return self.parse_foreign_top_decl();
             }
             let Some((fname, fname_span)) = self.expect_ident("struct field") else {
                 self.pos = saved_pos;
+                self.errors.truncate(saved_errors);
                 return self.parse_foreign_top_decl();
             };
             let array_len = if matches!(self.peek().kind, TokenKind::LBracket) {
@@ -521,6 +555,11 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
+            if !matches!(self.peek().kind, TokenKind::Semi) {
+                self.pos = saved_pos;
+                self.errors.truncate(saved_errors);
+                return self.parse_foreign_top_decl();
+            }
             let semi_span = self.expect_semi("struct field").unwrap_or(fname_span);
             fields.push(CppFieldDecl {
                 ty,
@@ -1010,7 +1049,14 @@ impl<'a> Parser<'a> {
                 loop {
                     let pstart = self.peek().span;
                     let pty = self.parse_type_spec()?;
-                    let (pname, mut pend) = self.expect_ident("function parameter")?;
+                    let (pname, mut pend) = if matches!(
+                        self.peek().kind,
+                        TokenKind::LBracket | TokenKind::Comma | TokenKind::RParen | TokenKind::Assign
+                    ) {
+                        (format!("_param_{}", params.len()), pty.span)
+                    } else {
+                        self.expect_ident("function parameter")?
+                    };
                     let array_len = if matches!(self.peek().kind, TokenKind::LBracket) {
                         let _ = self.bump();
                         let len_e = if !matches!(self.peek().kind, TokenKind::RBracket) {
@@ -1216,15 +1262,29 @@ impl<'a> Parser<'a> {
             return None;
         };
 
-        // Constructor-initialized global object (`LevelController ctrl(10, 5);`) vs function decl/def
+        // Out-of-class method definitions need class ownership and overload resolution
+        // beyond the flat asl-core@1 function declaration model.
+        if matches!(self.peek().kind, TokenKind::ColonColon) {
+            self.pos = saved_pos;
+            return Some(self.parse_foreign_top_decl());
+        }
+        if self.has_non_core_array_declarator() {
+            self.pos = saved_pos;
+            return Some(self.parse_foreign_top_decl());
+        }
+
+        // Constructor-initialized global object (`LevelController ctrl(10, 5);` or `ns::Type obj(a);`)
+        // vs function declaration/definition
         if matches!(self.peek().kind, TokenKind::LParen) {
             let is_known_class = !ty.is_pointer
                 && !ty.is_ref
                 && ty.words.len() == 1
-                && ty
-                    .words
-                    .first()
-                    .is_some_and(|w| self.known_type_names.contains(w));
+                && ty.words.first().is_some_and(|w| {
+                    let leaf = w.rsplit("::").next().unwrap_or(w.as_str());
+                    self.known_type_names.contains(w)
+                        || self.known_type_names.contains(leaf)
+                        || builtin_fb_kind(leaf).is_some()
+                });
             if is_known_class {
                 let before_args = self.pos;
                 let before_errs = self.errors.len();
@@ -1245,6 +1305,10 @@ impl<'a> Parser<'a> {
                 }
                 self.pos = before_args;
                 self.errors.truncate(before_errs);
+            } else if self.looks_like_ctor_before_semi() {
+                self.known_foreign_objects.insert(name);
+                self.pos = saved_pos;
+                return Some(self.parse_foreign_top_decl());
             }
 
             let (params, rparen) = self
@@ -1282,8 +1346,10 @@ impl<'a> Parser<'a> {
             None
         };
 
-        let initial = if matches!(self.peek().kind, TokenKind::Assign) {
-            let _ = self.bump();
+        let initial = if matches!(self.peek().kind, TokenKind::Assign | TokenKind::LBrace) {
+            if matches!(self.peek().kind, TokenKind::Assign) {
+                let _ = self.bump();
+            }
             self.parse_expr()
         } else {
             None
@@ -1302,6 +1368,127 @@ impl<'a> Parser<'a> {
             ctor_args: None,
             span: start_span.merge(semi),
         })
+    }
+
+    /// Returns `true` when `(` at `self.pos` closes before `;` and contains constructor
+    /// arguments rather than a C++ function prototype parameter list.
+    fn looks_like_ctor_before_semi(&self) -> bool {
+        if !matches!(self.peek().kind, TokenKind::LParen) {
+            return false;
+        }
+        let mut depth = 0usize;
+        let mut i = self.pos;
+        let mut close_idx = None;
+        while let Some(t) = self.tokens.get(i) {
+            if matches!(t.kind, TokenKind::LParen) {
+                depth = depth.saturating_add(1);
+            } else if matches!(t.kind, TokenKind::RParen) {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    close_idx = Some(i);
+                    break;
+                }
+            } else if matches!(t.kind, TokenKind::Eof) {
+                return false;
+            }
+            i = i.saturating_add(1);
+        }
+        let Some(rp) = close_idx else {
+            return false;
+        };
+        if !matches!(self.tokens.get(rp.saturating_add(1)).map(|t| &t.kind), Some(TokenKind::Semi)) {
+            return false;
+        }
+        // Empty `()` or `(void)` before `;` is a function prototype unless known class.
+        let inner_first = self.pos.saturating_add(1);
+        if inner_first >= rp {
+            return false;
+        }
+        if matches!(
+            self.tokens.get(inner_first).map(|t| &t.kind),
+            Some(TokenKind::Ident(s)) if s == "void"
+        ) && inner_first.saturating_add(1) == rp
+        {
+            return false;
+        }
+        // Walk each comma-separated chunk at paren depth 0; if any chunk fails to start
+        // like a C++ parameter declaration (`[const] Type [*/&] [name]`), treat as ctor args.
+        let mut p = inner_first;
+        while p < rp {
+            let Some(first_tok) = self.tokens.get(p) else {
+                break;
+            };
+            if let TokenKind::Ident(w) = &first_tok.kind {
+                if matches!(w.as_str(), "const" | "volatile" | "struct" | "enum")
+                    || is_cpp_primitive_type_keyword(w)
+                {
+                    // Skip to next top-level comma or `)`
+                } else {
+                    // Advance past `w (:: seg)* [*|&]?`; next must be `Ident` (param name)
+                    // or known type if unnamed single-ident param.
+                    let mut q = p.saturating_add(1);
+                    let mut has_colon = false;
+                    while q < rp
+                        && self
+                            .tokens
+                            .get(q)
+                            .is_some_and(|t| matches!(t.kind, TokenKind::ColonColon))
+                    {
+                        has_colon = true;
+                        q = q.saturating_add(1);
+                        if q < rp
+                            && self
+                                .tokens
+                                .get(q)
+                                .is_some_and(|t| matches!(t.kind, TokenKind::Ident(_)))
+                        {
+                            q = q.saturating_add(1);
+                        }
+                    }
+                    while q < rp
+                        && self
+                            .tokens
+                            .get(q)
+                            .is_some_and(|t| matches!(t.kind, TokenKind::Star | TokenKind::Amp))
+                    {
+                        q = q.saturating_add(1);
+                    }
+                    let followed_by_param_name = q < rp
+                        && self
+                            .tokens
+                            .get(q)
+                            .is_some_and(|t| matches!(t.kind, TokenKind::Ident(_)));
+                    if !followed_by_param_name && (has_colon || !self.known_type_names.contains(w))
+                    {
+                        return true;
+                    }
+                }
+            } else {
+                return true;
+            }
+            let mut arg_depth = 0usize;
+            while p < rp {
+                let Some(tok) = self.tokens.get(p) else {
+                    break;
+                };
+                if matches!(
+                    tok.kind,
+                    TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace
+                ) {
+                    arg_depth = arg_depth.saturating_add(1);
+                } else if matches!(
+                    tok.kind,
+                    TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace
+                ) {
+                    arg_depth = arg_depth.saturating_sub(1);
+                } else if matches!(tok.kind, TokenKind::Comma) && arg_depth == 0 {
+                    p = p.saturating_add(1);
+                    break;
+                }
+                p = p.saturating_add(1);
+            }
+        }
+        false
     }
 
     fn looks_like_function_after_name(&self) -> bool {
@@ -1325,6 +1512,33 @@ impl<'a> Parser<'a> {
                 return false;
             }
             i = i.saturating_add(1);
+        }
+        false
+    }
+
+    fn has_non_core_array_declarator(&self) -> bool {
+        if !matches!(self.peek().kind, TokenKind::LBracket) {
+            return false;
+        }
+        if matches!(self.peek_at(1).kind, TokenKind::RBracket) {
+            return true;
+        }
+        let mut depth = 0usize;
+        for token in self.tokens.iter().skip(self.pos) {
+            if matches!(token.kind, TokenKind::LBracket) {
+                depth = depth.saturating_add(1);
+            } else if matches!(token.kind, TokenKind::RBracket) {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    let next = self
+                        .tokens
+                        .iter()
+                        .find(|candidate| candidate.span.start > token.span.start);
+                    return next.is_some_and(|candidate| matches!(candidate.kind, TokenKind::LBracket));
+                }
+            } else if matches!(token.kind, TokenKind::Semi | TokenKind::Eof) {
+                break;
+            }
         }
         false
     }
@@ -1367,6 +1581,23 @@ impl<'a> Parser<'a> {
 
         if words.is_empty() {
             return None;
+        }
+
+        if words.len() == 1 {
+            let mut qualified = words.first().cloned().unwrap_or_default();
+            while matches!(self.peek().kind, TokenKind::ColonColon) {
+                let _ = self.bump();
+                let TokenKind::Ident(segment) = self.peek().kind.clone() else {
+                    self.push_syntax_err("expected type name after `::`", self.peek().span);
+                    return None;
+                };
+                end_span = self.bump().span;
+                qualified.push_str("::");
+                qualified.push_str(&segment);
+            }
+            if let Some(word) = words.first_mut() {
+                *word = qualified;
+            }
         }
 
         // Trailing `const` (e.g. `char const*`)
@@ -1508,6 +1739,7 @@ impl<'a> Parser<'a> {
         if self.check_ident("asm")
             || self.check_ident("__asm__")
             || self.check_ident("__asm")
+            || self.check_ident("ATOMIC_BLOCK")
             || self.check_ident("goto")
             || self.check_ident("delete")
             || self.check_ident("try")
@@ -1688,9 +1920,35 @@ impl<'a> Parser<'a> {
         ) {
             return true;
         }
+        if matches!(self.peek_at(1).kind, TokenKind::ColonColon) {
+            let mut idx = self.pos.saturating_add(1);
+            while matches!(self.peek_at(idx - self.pos).kind, TokenKind::ColonColon) {
+                idx = idx.saturating_add(1);
+                if matches!(self.peek_at(idx - self.pos).kind, TokenKind::Ident(_)) {
+                    idx = idx.saturating_add(1);
+                } else {
+                    return false;
+                }
+            }
+            if matches!(
+                self.peek_at(idx - self.pos).kind,
+                TokenKind::Star | TokenKind::Amp
+            ) {
+                idx = idx.saturating_add(1);
+            }
+            return matches!(self.peek_at(idx - self.pos).kind, TokenKind::Ident(_))
+                && matches!(
+                    self.peek_at(idx.saturating_add(1) - self.pos).kind,
+                    TokenKind::Semi
+                        | TokenKind::Assign
+                        | TokenKind::LBrace
+                        | TokenKind::LBracket
+                        | TokenKind::LParen
+                );
+        }
         if matches!(
             self.peek_at(1).kind,
-            TokenKind::ColonColon | TokenKind::LParen | TokenKind::Dot | TokenKind::Arrow
+            TokenKind::LParen | TokenKind::Dot | TokenKind::Arrow
         ) {
             return false;
         }
@@ -1756,6 +2014,10 @@ impl<'a> Parser<'a> {
         };
 
         let (name, name_span) = self.expect_ident("local variable declaration")?;
+        if self.has_non_core_array_declarator() {
+            self.pos = saved_pos;
+            return Some(self.parse_foreign_stmt());
+        }
         let array_len = if matches!(self.peek().kind, TokenKind::LBracket) {
             let _ = self.bump();
             let len_expr = self.parse_expr();
@@ -1778,8 +2040,16 @@ impl<'a> Parser<'a> {
                         (None, None)
                     }
                 }
-            } else if matches!(self.peek().kind, TokenKind::Assign) {
+            } else if matches!(self.peek().kind, TokenKind::LBrace)
+                && matches!(self.peek_at(1).kind, TokenKind::RBrace)
+            {
                 let _ = self.bump();
+                let _ = self.bump();
+                (None, None)
+            } else if matches!(self.peek().kind, TokenKind::Assign | TokenKind::LBrace) {
+                if matches!(self.peek().kind, TokenKind::Assign) {
+                    let _ = self.bump();
+                }
                 (self.parse_expr(), None)
             } else {
                 (None, None)
@@ -1986,8 +2256,66 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn is_range_based_for_header(&self) -> bool {
+        if !matches!(self.peek().kind, TokenKind::LParen) {
+            return false;
+        }
+        let mut depth = 0usize;
+        let mut saw_colon = false;
+        let mut saw_semi = false;
+        let mut idx = self.pos;
+        while let Some(tok) = self.tokens.get(idx) {
+            if matches!(
+                tok.kind,
+                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace
+            ) {
+                depth = depth.saturating_add(1);
+            } else if matches!(
+                tok.kind,
+                TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace
+            ) {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && matches!(tok.kind, TokenKind::RParen) {
+                    return saw_colon && !saw_semi;
+                }
+            } else if depth == 1 && matches!(tok.kind, TokenKind::Semi) {
+                saw_semi = true;
+            } else if depth == 1 && matches!(tok.kind, TokenKind::Colon) {
+                saw_colon = true;
+            } else if matches!(tok.kind, TokenKind::Eof) {
+                return false;
+            }
+            idx = idx.saturating_add(1);
+        }
+        false
+    }
+
     fn parse_for_stmt(&mut self) -> Option<CppStmt> {
         let start_span = self.eat_ident("for")?;
+        if self.is_range_based_for_header() {
+            let _ = self.bump(); // `(`
+            let mut depth = 1usize;
+            while !self.is_eof() && depth > 0 {
+                let kind = &self.bump().kind;
+                if matches!(kind, TokenKind::LParen) {
+                    depth = depth.saturating_add(1);
+                } else if matches!(kind, TokenKind::RParen) {
+                    depth = depth.saturating_sub(1);
+                }
+            }
+            let (_, end_span) = self.parse_stmt_or_block("range-for body")?;
+            let full_span = start_span.merge(end_span);
+            return Some(CppStmt {
+                kind: CppStmtKind::Foreign {
+                    text: self.slice_span(full_span).trim().to_owned(),
+                    pack_hint: None,
+                    receiver_class: None,
+                    method_name: None,
+                    call_args: Vec::new(),
+                },
+                span: full_span,
+            });
+        }
         self.expect_lparen("for header")?;
 
         // Init clause
@@ -2164,6 +2492,38 @@ impl<'a> Parser<'a> {
         let res = self.parse_expr_inner();
         self.expr_depth = self.expr_depth.saturating_sub(1);
         res
+    }
+
+    #[inline(never)]
+    fn consume_brace_foreign(&mut self, prefix_span: Span) -> Result<CppExpr, Diagnostic> {
+        let mut depth = 0usize;
+        let mut end_span = prefix_span;
+        while !self.is_eof() {
+            let token = self.bump();
+            end_span = token.span;
+            if matches!(token.kind, TokenKind::LBrace) {
+                depth = depth.saturating_add(1);
+            } else if matches!(token.kind, TokenKind::RBrace) {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    break;
+                }
+            }
+        }
+        if depth != 0 {
+            let mut diagnostic =
+                Diagnostic::new(ErrorCode::ErrTomlSyntax, "unclosed brace initializer")
+                    .with_board_id(self.board_id);
+            diagnostic.span = Some(prefix_span.merge(end_span));
+            return Err(diagnostic);
+        }
+        let full = prefix_span.merge(end_span);
+        Ok(CppExpr {
+            kind: CppExprKind::Foreign {
+                text: self.slice_span(full).to_owned(),
+            },
+            span: full,
+        })
     }
 
     fn parse_expr_inner(&mut self) -> Option<CppExpr> {
@@ -2349,6 +2709,12 @@ impl PrattDriver for Parser<'_> {
 
     fn parse_primary(&mut self) -> Result<Self::Expr, Self::Error> {
         let start_span = self.peek().span;
+
+        // Aggregate initialization has no corresponding asl-core@1 expression node.
+        // Keep the entire balanced initializer as one C++ Foreign expression.
+        if matches!(self.peek().kind, TokenKind::LBrace) {
+            return self.consume_brace_foreign(start_span);
+        }
 
         // C++ lambda `[...](...) { ... }` -> Expr::Foreign(F0)
         if matches!(self.peek().kind, TokenKind::LBracket) {
@@ -2602,24 +2968,32 @@ impl PrattDriver for Parser<'_> {
                         span: tok.span,
                     });
                 }
-                // Scoped identifier `Enum::Variant` or namespace-qualified `ns::SYM` / `ns::fn(...)`
+                // Scoped identifier `Enum::Variant` or multi-segment `ns::sub::SYM` / `ns::sub::fn(...)`
                 if matches!(self.peek().kind, TokenKind::ColonColon) {
-                    let _ = self.bump();
-                    let member_tok = self.bump();
-                    if let TokenKind::Ident(member) = &member_tok.kind {
-                        return Ok(CppExpr {
-                            kind: CppExprKind::ScopedIdent {
-                                scope: ident.clone(),
-                                member: member.clone(),
-                            },
-                            span: start_span.merge(member_tok.span),
-                        });
-                    }
-                    let mut d =
-                        Diagnostic::new(ErrorCode::ErrTomlSyntax, "expected identifier after `::`")
+                    let mut segments = vec![ident.clone()];
+                    let mut end_sp = tok.span;
+                    while matches!(self.peek().kind, TokenKind::ColonColon) {
+                        let _ = self.bump();
+                        let member_tok = self.bump();
+                        if let TokenKind::Ident(member) = &member_tok.kind {
+                            segments.push(member.clone());
+                            end_sp = member_tok.span;
+                        } else {
+                            let mut d = Diagnostic::new(
+                                ErrorCode::ErrTomlSyntax,
+                                "expected identifier after `::`",
+                            )
                             .with_board_id(self.board_id);
-                    d.span = Some(member_tok.span);
-                    return Err(d);
+                            d.span = Some(member_tok.span);
+                            return Err(d);
+                        }
+                    }
+                    let member = segments.pop().unwrap_or_default();
+                    let scope = segments.join("::");
+                    return Ok(CppExpr {
+                        kind: CppExprKind::ScopedIdent { scope, member },
+                        span: start_span.merge(end_sp),
+                    });
                 }
                 Ok(CppExpr {
                     kind: CppExprKind::Ident(ident.clone()),
@@ -2685,6 +3059,9 @@ impl PrattDriver for Parser<'_> {
     fn parse_postfix(&mut self, mut expr: Self::Expr) -> Result<Self::Expr, Self::Error> {
         loop {
             match self.peek().kind {
+                TokenKind::LBrace => {
+                    expr = self.consume_brace_foreign(expr.span)?;
+                }
                 TokenKind::LBracket => {
                     let _ = self.bump();
                     let index = self.parse_expr().ok_or_else(|| {
@@ -2950,7 +3327,6 @@ impl PrattDriver for Parser<'_> {
                 | TokenKind::StringLit(_)
                 | TokenKind::Preproc { .. }
                 | TokenKind::RParen
-                | TokenKind::LBrace
                 | TokenKind::RBrace
                 | TokenKind::RBracket
                 | TokenKind::Semi

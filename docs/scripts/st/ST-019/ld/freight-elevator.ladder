@@ -1,0 +1,141 @@
+// Freight lift safety circuit, call selection, and door sequence in Ladder.
+VAR_GLOBAL
+    NowMs : DINT := 0;
+    CallRequest : BOOL := false;
+    CallFloor : DINT := 0;
+    CallFromCabin : BOOL := false;
+    CabinKey1 : BOOL := false;
+    CabinKey2 : BOOL := false;
+    CurrentFloor : DINT := 5;
+    FloorAligned : BOOL := true;
+    DoorClosed : BOOL := true;
+    DoorLocked : BOOL := true;
+    DoorOpen : BOOL := false;
+    DoorObstruction : BOOL := false;
+    MainsPowerOK : BOOL := true;
+    EmergencyStop : BOOL := true;
+    ResetPB : BOOL := false;
+    State : DINT := 0;
+    TargetFloor : DINT := -1;
+    Queue : ARRAY[8] OF DINT;
+    QueueHead : DINT := 0;
+    QueueTail : DINT := 0;
+    QueueCount : DINT := 0;
+    LastCallResult : DINT := 0;
+    DwellStartedMs : DINT := 0;
+    PrevCall : BOOL := false;
+    PrevReset : BOOL := false;
+    FaultLatched : BOOL := false;
+    PowerFailLight : BOOL := false;
+    ForcedDoorAlarm : BOOL := false;
+    FaultLight : BOOL := false;
+    MotorUp : BOOL := false;
+    MotorDown : BOOL := false;
+    SafetyBrake : BOOL := true;
+    DoorOpenCmd : BOOL := false;
+    DoorCloseCmd : BOOL := false;
+    DoorLockCmd : BOOL := false;
+END_VAR
+
+STRUCTURED_POU CopyDint (copy_dint) KIND FC : DINT
+    VAR_INPUT Val : DINT; END_VAR
+    BEGIN
+        RETURN Val;
+END_STRUCTURED_POU
+
+STRUCTURED_POU QueueInsert (queue_insert) KIND FC : DINT
+    VAR_INPUT FloorId : DINT; AuthorizedZero : BOOL; END_VAR
+    VAR_TEMP Index : DINT; Slot : DINT; END_VAR
+    BEGIN
+        IF FloorId < 0 OR FloorId > 5 THEN RETURN 2; END_IF;
+        IF FloorId == 0 AND NOT AuthorizedZero THEN RETURN 3; END_IF;
+        IF FloorId == TargetFloor OR FloorId == CurrentFloor THEN RETURN 1; END_IF;
+        FOR Index := 0 TO QueueCount - 1 DO
+            Slot := (QueueHead + Index) MOD 8;
+            IF Queue[Slot] == FloorId THEN RETURN 1; END_IF;
+        END_FOR;
+        IF QueueCount >= 8 THEN RETURN 4; END_IF;
+        Queue[QueueTail] := FloorId;
+        QueueTail := (QueueTail + 1) MOD 8;
+        QueueCount := QueueCount + 1;
+        RETURN 0;
+END_STRUCTURED_POU
+
+STRUCTURED_POU QueueTake (queue_take) KIND FC : DINT
+    VAR_TEMP Oldest : DINT; END_VAR
+    BEGIN
+        IF QueueCount == 0 THEN RETURN -1; END_IF;
+        Oldest := Queue[QueueHead];
+        QueueHead := (QueueHead + 1) MOD 8;
+        QueueCount := QueueCount - 1;
+        RETURN Oldest;
+END_STRUCTURED_POU
+
+STRUCTURED_POU QueueCancelZero (queue_cancel_zero) KIND FC : BOOL
+    VAR_TEMP Index : DINT; ReadSlot : DINT; WriteSlot : DINT; Kept : DINT; END_VAR
+    BEGIN
+        Kept := 0;
+        FOR Index := 0 TO QueueCount - 1 DO
+            ReadSlot := (QueueHead + Index) MOD 8;
+            IF Queue[ReadSlot] != 0 THEN
+                WriteSlot := (QueueHead + Kept) MOD 8;
+                Queue[WriteSlot] := Queue[ReadSlot];
+                Kept := Kept + 1;
+            END_IF;
+        END_FOR;
+        QueueCount := Kept;
+        QueueTail := (QueueHead + Kept) MOD 8;
+        RETURN TRUE;
+END_STRUCTURED_POU
+
+STRUCTURED_POU QueueClear (queue_clear) KIND FC : BOOL
+    VAR_TEMP Index : DINT; END_VAR
+    BEGIN
+        FOR Index := 0 TO 7 DO Queue[Index] := -1; END_FOR;
+        QueueHead := 0; QueueTail := 0; QueueCount := 0;
+        RETURN TRUE;
+END_STRUCTURED_POU
+
+NETWORK OB_MAIN
+    VAR
+        CallEdge : BOOL;
+        ResetEdge : BOOL;
+        SafetyReady : BOOL;
+        BufferDone : BOOL;
+        DoorUnsafe : BOOL;
+        ZeroAuthorized : BOOL;
+    END_VAR
+    RUNG 1 (call_edge): | | CallRequest @(0,0) -- |/| PrevCall @(0,1) -- ( ) CallEdge @(0,2);
+    RUNG 2 (reset_edge): | | ResetPB @(0,0) -- |/| PrevReset @(0,1) -- ( ) ResetEdge @(0,2);
+    RUNG 3 (power_fault): |/| MainsPowerOK @(0,0) -- (S) PowerFailLight @(0,1) -- (S) FaultLatched @(0,2);
+    RUNG 4 (emergency_fault): |/| EmergencyStop @(0,0) -- (S) FaultLatched @(0,1);
+    RUNG 5 (unauthorized_door): BRANCH @(0,0) { CMP EQ(State, 0) @(0,0) || CMP EQ(State, 1) @(1,0) } -- BRANCH @(0,1) { |/| DoorClosed @(0,1) || |/| DoorLocked @(1,1) || | | DoorOpen @(2,1) } -- ( ) DoorUnsafe @(0,2);
+    RUNG 6 (forced_door_latch): | | DoorUnsafe @(0,0) -- (S) ForcedDoorAlarm @(0,1) -- (S) FaultLatched @(0,2);
+    RUNG 7 (reset_permissive): | | MainsPowerOK @(0,0) -- | | EmergencyStop @(0,1) -- | | FloorAligned @(0,2) -- | | DoorClosed @(0,3) -- | | DoorLocked @(0,4) -- |/| DoorObstruction @(0,5) -- ( ) SafetyReady @(0,6);
+    RUNG 8 (fault_reset): | | FaultLatched @(0,0) -- | | ResetEdge @(0,1) -- | | SafetyReady @(0,2) -- (R) FaultLatched @(0,3) -- (R) PowerFailLight @(0,4) -- (R) ForcedDoorAlarm @(0,5) -- CALL CopyDint (0) => State @(0,6);
+    RUNG 9 (fault_queue_clear): | | FaultLatched @(0,0) -- CALL CopyDint (-1) => TargetFloor @(0,1) -- CALL QueueClear () => BufferDone @(0,2);
+    RUNG 10 (restricted_keys): | | CallFromCabin @(0,0) -- | | CabinKey1 @(0,1) -- | | CabinKey2 @(0,2) -- ( ) ZeroAuthorized @(0,3);
+    RUNG 11 (cancel_restricted_queue): |/| FaultLatched @(0,0) -- BRANCH @(0,1) { |/| CabinKey1 @(0,1) || |/| CabinKey2 @(1,1) } -- CALL QueueCancelZero () => BufferDone @(0,2);
+    RUNG 12 (enqueue_call): | | CallEdge @(0,0) -- |/| FaultLatched @(0,1) -- CALL QueueInsert (CallFloor, ZeroAuthorized) => LastCallResult @(0,2);
+    RUNG 13 (take_target): |/| FaultLatched @(0,0) -- CMP EQ(State, 0) @(0,1) -- CMP EQ(TargetFloor, -1) @(0,2) -- CMP GT(QueueCount, 0) @(0,3) -- CALL QueueTake () => TargetFloor @(0,4);
+    RUNG 14 (revoke_target): |/| FaultLatched @(0,0) -- CMP EQ(State, 0) @(0,1) -- CMP EQ(TargetFloor, 0) @(0,2) -- BRANCH @(0,3) { |/| CabinKey1 @(0,3) || |/| CabinKey2 @(1,3) } -- CALL CopyDint (-1) => TargetFloor @(0,4);
+    RUNG 15 (start_motion): |/| FaultLatched @(0,0) -- CMP EQ(State, 0) @(0,1) -- CMP GE(TargetFloor, 0) @(0,2) -- CMP NE(TargetFloor, CurrentFloor) @(0,3) -- | | SafetyReady @(0,4) -- CALL CopyDint (1) => State @(0,5);
+    RUNG 16 (same_floor_open): |/| FaultLatched @(0,0) -- CMP EQ(State, 0) @(0,1) -- CMP EQ(TargetFloor, CurrentFloor) @(0,2) -- CMP GE(TargetFloor, 0) @(0,3) -- CALL CopyDint (2) => State @(0,4);
+    RUNG 17 (arrival_brake): |/| FaultLatched @(0,0) -- CMP EQ(State, 1) @(0,1) -- | | FloorAligned @(0,2) -- CMP EQ(CurrentFloor, TargetFloor) @(0,3) -- CALL CopyDint (2) => State @(0,4);
+    RUNG 18 (arrival_target_clear): |/| FaultLatched @(0,0) -- CMP EQ(State, 2) @(0,1) -- CALL CopyDint (-1) => TargetFloor @(0,2);
+    RUNG 19 (dwell_stamp): |/| FaultLatched @(0,0) -- CMP EQ(State, 2) @(0,1) -- | | DoorOpen @(0,2) -- CALL CopyDint (NowMs) => DwellStartedMs @(0,3);
+    RUNG 20 (door_open_confirmed): |/| FaultLatched @(0,0) -- CMP EQ(State, 2) @(0,1) -- | | DoorOpen @(0,2) -- CALL CopyDint (3) => State @(0,3);
+    RUNG 21 (dwell_timer): |/| FaultLatched @(0,0) -- CMP EQ(State, 3) @(0,1) -- CMP GE(NowMs - DwellStartedMs, 1000) @(0,2) -- CALL CopyDint (4) => State @(0,3);
+    RUNG 22 (obstruction_reopen): |/| FaultLatched @(0,0) -- CMP EQ(State, 4) @(0,1) -- | | DoorObstruction @(0,2) -- CALL CopyDint (2) => State @(0,3);
+    RUNG 23 (close_confirmed): |/| FaultLatched @(0,0) -- CMP EQ(State, 4) @(0,1) -- | | DoorClosed @(0,2) -- | | DoorLocked @(0,3) -- |/| DoorObstruction @(0,4) -- CALL CopyDint (0) => State @(0,5);
+    RUNG 24 (fault_state): | | FaultLatched @(0,0) -- CALL CopyDint (5) => State @(0,1);
+    RUNG 25 (brake): BRANCH @(0,0) { CMP NE(State, 1) @(0,0) || |/| MainsPowerOK @(1,0) || |/| EmergencyStop @(2,0) || |/| DoorClosed @(3,0) || |/| DoorLocked @(4,0) || | | DoorObstruction @(5,0) } -- ( ) SafetyBrake @(0,2);
+    RUNG 26 (motor_up): CMP EQ(State, 1) @(0,0) -- CMP LT(CurrentFloor, TargetFloor) @(0,1) -- |/| SafetyBrake @(0,2) -- | | DoorClosed @(0,3) -- | | DoorLocked @(0,4) -- |/| DoorObstruction @(0,5) -- | | MainsPowerOK @(0,6) -- | | EmergencyStop @(0,7) -- ( ) MotorUp @(0,8);
+    RUNG 27 (motor_down): CMP EQ(State, 1) @(0,0) -- CMP GT(CurrentFloor, TargetFloor) @(0,1) -- |/| SafetyBrake @(0,2) -- |/| MotorUp @(0,3) -- | | DoorClosed @(0,4) -- | | DoorLocked @(0,5) -- |/| DoorObstruction @(0,6) -- | | MainsPowerOK @(0,7) -- | | EmergencyStop @(0,8) -- ( ) MotorDown @(0,9);
+    RUNG 28 (door_open_cmd): CMP EQ(State, 2) @(0,0) -- | | MainsPowerOK @(0,1) -- | | EmergencyStop @(0,2) -- ( ) DoorOpenCmd @(0,3);
+    RUNG 29 (door_close_cmd): CMP EQ(State, 4) @(0,0) -- |/| DoorObstruction @(0,1) -- | | MainsPowerOK @(0,2) -- | | EmergencyStop @(0,3) -- ( ) DoorCloseCmd @(0,4);
+    RUNG 30 (door_lock_cmd): | | DoorCloseCmd @(0,0) -- ( ) DoorLockCmd @(0,1);
+    RUNG 31 (fault_light): BRANCH @(0,0) { | | FaultLatched @(0,0) || CMP EQ(LastCallResult, 2) @(1,0) } -- ( ) FaultLight @(0,1);
+    RUNG 32 (remember_call): | | CallRequest @(0,0) -- ( ) PrevCall @(0,1);
+    RUNG 33 (remember_reset): | | ResetPB @(0,0) -- ( ) PrevReset @(0,1);
+END_NETWORK

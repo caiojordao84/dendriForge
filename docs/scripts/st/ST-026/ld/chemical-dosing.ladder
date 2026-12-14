@@ -1,0 +1,209 @@
+(* Asynchronous SHT3x dosing supervision, interlocks, and watchdog rungs in Ladder for ST-026. *)
+VAR_GLOBAL
+    NowMs (st_0001) : DINT := 0;
+    ManualCmd (st_0002) : BOOL := false;
+    ResetCmd (st_0003) : BOOL := false;
+    TankLow (st_0004) : BOOL := false;
+    RawAdc (st_0005) : DINT := 2600;
+    I2cAck (st_0006) : BOOL := true;
+    ShtB0 (st_0007) : BYTE := 99;
+    ShtB1 (st_0008) : BYTE := 121;
+    ShtCrcT (st_0009) : BYTE := 0;
+    ShtB3 (st_0010) : BYTE := 128;
+    ShtB4 (st_0011) : BYTE := 0;
+    ShtCrcH (st_0012) : BYTE := 0;
+
+    AwaitConv (st_0013) : BOOL := false;
+    MeasStartMs (st_0014) : DINT := 0;
+    LastPollMs (st_0015) : DINT := -1000;
+    LastDoneMs (st_0016) : DINT := 0;
+
+    TempTenths (st_0017) : DINT := 230;
+    SoilPct (st_0018) : DINT := 30;
+    ConsecErrors (st_0019) : DINT := 0;
+    SensorFault (st_0020) : BOOL := false;
+    FrostLock (st_0021) : BOOL := false;
+    ValveTimeoutAlarm (st_0022) : BOOL := false;
+    StallFault (st_0023) : BOOL := false;
+    ManualRejected (st_0024) : BOOL := false;
+
+    ValveOpenStartMs (st_0025) : DINT := 0;
+    ValveCmd (st_0026) : BOOL := false;
+    AlarmLed (st_0027) : BOOL := false;
+    WdtFeed (st_0028) : BOOL := true;
+    PrevReset (st_0029) : BOOL := false;
+END_VAR
+
+STRUCTURED_POU CopyDint (st_0030) KIND FC : DINT
+    VAR_INPUT Val : DINT; END_VAR
+    BEGIN
+        #st_0031: RETURN Val;
+END_STRUCTURED_POU
+
+STRUCTURED_POU CalcElapsedMs (st_0032) KIND FC : DINT
+    VAR_INPUT CurMs : DINT; RefMs : DINT; END_VAR
+    BEGIN
+        #st_0033: RETURN CurMs - RefMs;
+END_STRUCTURED_POU
+
+STRUCTURED_POU IncDint (st_0034) KIND FC : DINT
+    VAR_INPUT Val : DINT; END_VAR
+    BEGIN
+        #st_0035: RETURN Val + 1;
+END_STRUCTURED_POU
+
+STRUCTURED_POU XorDint8 (st_0036) KIND FC : DINT
+    VAR_INPUT A : DINT; B : DINT; END_VAR
+    VAR_TEMP Pow2 (st_0037) : DINT; BitIdx (st_0038) : DINT; Acc (st_0039) : DINT; END_VAR
+    BEGIN
+        #st_0040: Pow2 := 1;
+        #st_0041: Acc := 0;
+        #st_0042: FOR BitIdx := 0 TO 7 BY 1 DO
+            #st_0044: IF ((A / Pow2) MOD 2) != ((B / Pow2) MOD 2) THEN
+                #st_0043: Acc := Acc + Pow2;
+            END_IF;
+            #st_0045: Pow2 := Pow2 * 2;
+        END_FOR;
+        #st_0046: RETURN Acc;
+END_STRUCTURED_POU
+
+STRUCTURED_POU ShtCrc8 (st_0047) KIND FC : DINT
+    VAR_INPUT Hi : BYTE; Lo : BYTE; END_VAR
+    VAR_TEMP Crc (st_0048) : DINT; Idx (st_0049) : DINT; BitIdx (st_0050) : DINT; CurByte (st_0051) : DINT; END_VAR
+    BEGIN
+        #st_0052: Crc := 255;
+        #st_0053: FOR Idx := 0 TO 1 BY 1 DO
+            #st_0056: IF Idx == 0 THEN
+                #st_0054: CurByte := BYTE_TO_DINT(Hi);
+            ELSE
+                #st_0055: CurByte := BYTE_TO_DINT(Lo);
+            END_IF;
+            #st_0057: Crc := XorDint8(Crc, CurByte);
+            #st_0058: FOR BitIdx := 0 TO 7 BY 1 DO
+                #st_0061: IF (Crc / 128) != 0 THEN
+                    #st_0059: Crc := XorDint8((Crc * 2) MOD 256, 49);
+                ELSE
+                    #st_0060: Crc := (Crc * 2) MOD 256;
+                END_IF;
+            END_FOR;
+        END_FOR;
+        #st_0062: RETURN Crc;
+END_STRUCTURED_POU
+
+STRUCTURED_POU DecodeTempTenths (st_0063) KIND FC : DINT
+    VAR_INPUT Hi : BYTE; Lo : BYTE; END_VAR
+    BEGIN
+        #st_0064: RETURN -450 + ((1750 * ((BYTE_TO_DINT(Hi) * 256) + BYTE_TO_DINT(Lo))) / 65535);
+END_STRUCTURED_POU
+
+STRUCTURED_POU ScaleSoilPct (st_0065) KIND FC : DINT
+    VAR_INPUT AdcVal : DINT; END_VAR
+    VAR_TEMP Pct (st_0066) : DINT; END_VAR
+    BEGIN
+        #st_0067: Pct := ((3200 - AdcVal) * 100) / 2000;
+        #st_0071: IF Pct < 0 THEN
+            #st_0068: Pct := 0;
+        ELSIF Pct > 100 THEN
+            #st_0070: Pct := 100;
+        END_IF;
+        #st_0072: RETURN Pct;
+END_STRUCTURED_POU
+
+STRUCTURED_POU CheckShtAckAndCrc (st_0073) KIND FC : BOOL
+    VAR_INPUT AckIn : BOOL; B0 : BYTE; B1 : BYTE; CrcT : BYTE; B3 : BYTE; B4 : BYTE; CrcH : BYTE; END_VAR
+    BEGIN
+        #st_0074: RETURN AckIn AND (ShtCrc8(B0, B1) == BYTE_TO_DINT(CrcT)) AND (ShtCrc8(B3, B4) == BYTE_TO_DINT(CrcH));
+END_STRUCTURED_POU
+
+NETWORK OB_MAIN
+    VAR
+        ResetEdge : BOOL := false;
+        DoneElapsed : DINT := 0;
+        PollElapsed : DINT := 0;
+        ConvElapsed : DINT := 0;
+        OpenElapsed : DINT := 0;
+        StartConv : BOOL := false;
+        ConvReady : BOOL := false;
+        AdcBad : BOOL := false;
+        I2cOk : BOOL := false;
+        CycleBad : BOOL := false;
+        CycleGood : BOOL := false;
+        AnyAlarm : BOOL := false;
+        PrevValve : BOOL := false;
+    END_VAR
+
+    RUNG 1 (save_prev_valve): | | ValveCmd @(0,0) -- ( ) PrevValve @(0,1);
+    RUNG 2 (reset_edge): | | ResetCmd @(0,0) -- |/| PrevReset @(0,1) -- ( ) ResetEdge @(0,2);
+    RUNG 3 (reset_clear):
+        | | ResetEdge @(0,0) --
+        (R) SensorFault @(0,1) --
+        (R) ValveTimeoutAlarm @(0,2) --
+        (R) StallFault @(0,3) --
+        (R) AwaitConv @(0,4) --
+        CALL CopyDint (0) => ConsecErrors @(0,5) --
+        CALL CopyDint (NowMs) => LastDoneMs @(0,6) --
+        CALL CalcElapsedMs (NowMs, 1000) => LastPollMs @(0,7);
+
+    RUNG 4 (stall_elapsed): CALL CalcElapsedMs (NowMs, LastDoneMs) => DoneElapsed @(0,0);
+    RUNG 5 (stall_latch): CMP GE(DoneElapsed, 2000) @(0,0) -- (S) StallFault @(0,1);
+
+    RUNG 6 (poll_elapsed): |/| AwaitConv @(0,0) -- CALL CalcElapsedMs (NowMs, LastPollMs) => PollElapsed @(0,1);
+    RUNG 7 (start_conversion): |/| AwaitConv @(0,0) -- CMP GE(PollElapsed, 1000) @(0,1) -- ( ) StartConv @(0,2);
+    RUNG 8 (conv_elapsed): | | AwaitConv @(0,0) -- CALL CalcElapsedMs (NowMs, MeasStartMs) => ConvElapsed @(0,1);
+    RUNG 9 (conv_ready): | | AwaitConv @(0,0) -- CMP GE(ConvElapsed, 15) @(0,1) -- ( ) ConvReady @(0,2);
+
+    RUNG 10 (conv_arm): | | StartConv @(0,0) -- (S) AwaitConv @(0,1) -- CALL CopyDint (NowMs) => MeasStartMs @(0,2) -- CALL CopyDint (NowMs) => LastPollMs @(0,3);
+    RUNG 11 (conv_finish): | | ConvReady @(0,0) -- (R) AwaitConv @(0,1);
+
+    RUNG 12 (adc_range_check):
+        | | ConvReady @(0,0) --
+        BRANCH @(0,1) { CMP LT(RawAdc, 100) @(0,1) || CMP GT(RawAdc, 4000) @(1,1) } --
+        ( ) AdcBad @(0,2);
+    RUNG 13 (i2c_crc_check):
+        | | ConvReady @(0,0) --
+        CALL CheckShtAckAndCrc (I2cAck, ShtB0, ShtB1, ShtCrcT, ShtB3, ShtB4, ShtCrcH) => I2cOk @(0,1);
+    RUNG 14 (cycle_bad):
+        | | ConvReady @(0,0) --
+        BRANCH @(0,1) { | | AdcBad @(0,1) || |/| I2cOk @(1,1) } --
+        ( ) CycleBad @(0,2);
+    RUNG 15 (cycle_good): | | ConvReady @(0,0) -- |/| CycleBad @(0,1) -- ( ) CycleGood @(0,2);
+
+    RUNG 16 (error_increment): | | CycleBad @(0,0) -- CALL IncDint (ConsecErrors) => ConsecErrors @(0,1);
+    RUNG 17 (sensor_fault_set): | | CycleBad @(0,0) -- CMP GE(ConsecErrors, 2) @(0,1) -- (S) SensorFault @(0,2);
+    RUNG 18 (good_read_clear):
+        | | CycleGood @(0,0) --
+        CALL CopyDint (0) => ConsecErrors @(0,1) --
+        (R) SensorFault @(0,2) --
+        (R) StallFault @(0,3) --
+        CALL CopyDint (NowMs) => LastDoneMs @(0,4);
+    RUNG 19 (good_read_decode):
+        | | CycleGood @(0,0) --
+        CALL DecodeTempTenths (ShtB0, ShtB1) => TempTenths @(0,1) --
+        CALL ScaleSoilPct (RawAdc) => SoilPct @(0,2);
+    RUNG 20 (frost_activate): | | CycleGood @(0,0) -- CMP LE(TempTenths, 40) @(0,1) -- (S) FrostLock @(0,2);
+    RUNG 21 (frost_clear): | | CycleGood @(0,0) -- CMP GE(TempTenths, 60) @(0,1) -- (R) FrostLock @(0,2);
+
+    RUNG 22 (open_elapsed): | | ValveCmd @(0,0) -- CALL CalcElapsedMs (NowMs, ValveOpenStartMs) => OpenElapsed @(0,1);
+    RUNG 23 (open_watchdog): | | ValveCmd @(0,0) -- CMP GE(OpenElapsed, 30000) @(0,1) -- (S) ValveTimeoutAlarm @(0,2);
+
+    RUNG 24 (any_alarm):
+        BRANCH @(0,0) {
+            | | TankLow @(0,0) ||
+            | | FrostLock @(1,0) ||
+            | | SensorFault @(2,0) ||
+            | | ValveTimeoutAlarm @(3,0) ||
+            | | StallFault @(4,0)
+        } -- ( ) AnyAlarm @(0,1) -- ( ) AlarmLed @(0,2);
+    RUNG 25 (manual_rejected): | | ManualCmd @(0,0) -- | | AnyAlarm @(0,1) -- ( ) ManualRejected @(0,2);
+
+    RUNG 26 (valve_cutoff):
+        BRANCH @(0,0) { | | AnyAlarm @(0,0) || | | CycleBad @(1,0) || |/| ManualCmd @(2,0) -- CMP GE(SoilPct, 55) @(2,1) } --
+        (R) ValveCmd @(0,2);
+    RUNG 27 (valve_open):
+        |/| AnyAlarm @(0,0) -- |/| CycleBad @(0,1) --
+        BRANCH @(0,2) { | | ManualCmd @(0,2) || CMP LT(SoilPct, 30) @(1,2) } --
+        (S) ValveCmd @(0,3);
+    RUNG 28 (valve_open_stamp): | | ValveCmd @(0,0) -- |/| PrevValve @(0,1) -- CALL CopyDint (NowMs) => ValveOpenStartMs @(0,2);
+    RUNG 29 (wdt_feed_coil): |/| StallFault @(0,0) -- ( ) WdtFeed @(0,1);
+    RUNG 30 (save_reset_prev): | | ResetCmd @(0,0) -- ( ) PrevReset @(0,1);
+END_NETWORK

@@ -1,0 +1,268 @@
+(* Ultrasonic anticollision safety interlocks, ping gate, and drive coils in Ladder for ST-024. *)
+VAR_GLOBAL
+    Variant (st_0001) : DINT := 0;
+    NowMs (st_0002) : DINT := 0;
+    EmergencyOk (st_0003) : BOOL := true;
+    ResetCmd (st_0004) : BOOL := false;
+    EchoUs (st_0005) : DINT := 0;
+
+    LastPingMs (st_0006) : DINT := -65;
+    PingFired (st_0007) : BOOL := false;
+    DistCm (st_0008) : DINT := -1;
+    HadValidEcho (st_0009) : BOOL := false;
+    MissedReads (st_0010) : DINT := 0;
+
+    ModeState (st_0011) : DINT := 0;
+    PhaseStartMs (st_0012) : DINT := 0;
+    ServoDeg (st_0013) : DINT := 90;
+    ServoPulseUs (st_0014) : DINT := 1500;
+    LeftScanCm (st_0015) : DINT := -1;
+    RightScanCm (st_0016) : DINT := -1;
+
+    LeftPwmPct (st_0017) : DINT := 0;
+    RightPwmPct (st_0018) : DINT := 0;
+    LeftFwd (st_0019) : BOOL := false;
+    LeftRev (st_0020) : BOOL := false;
+    RightFwd (st_0021) : BOOL := false;
+    RightRev (st_0022) : BOOL := false;
+    FaultLatched (st_0023) : BOOL := false;
+    AlarmLight (st_0024) : BOOL := false;
+    PrevReset (st_0025) : BOOL := false;
+END_VAR
+
+STRUCTURED_POU CopyDint (st_0026) KIND FC : DINT
+    VAR_INPUT
+        Val : DINT;
+    END_VAR
+    BEGIN
+        #st_0027: RETURN Val;
+END_STRUCTURED_POU
+
+STRUCTURED_POU CalcElapsedMs (st_0028) KIND FC : DINT
+    VAR_INPUT
+        CurMs : DINT;
+        RefMs : DINT;
+    END_VAR
+    BEGIN
+        #st_0029: RETURN CurMs - RefMs;
+END_STRUCTURED_POU
+
+STRUCTURED_POU IncDint (st_0030) KIND FC : DINT
+    VAR_INPUT
+        Val : DINT;
+    END_VAR
+    BEGIN
+        #st_0031: RETURN Val + 1;
+END_STRUCTURED_POU
+
+STRUCTURED_POU EchoUsToCm (st_0032) KIND FC : DINT
+    VAR_INPUT
+        PulseUs : DINT;
+    END_VAR
+    BEGIN
+        #st_0034: IF (PulseUs <= 0) OR (PulseUs > 23200) THEN
+            #st_0033: RETURN -1;
+        END_IF;
+        #st_0035: RETURN PulseUs / 58;
+END_STRUCTURED_POU
+
+STRUCTURED_POU AngleToPulseUs (st_0036) KIND FC : DINT
+    VAR_INPUT
+        AngleDeg : DINT;
+    END_VAR
+    VAR_TEMP
+        Clamped (st_0037) : DINT;
+    END_VAR
+    BEGIN
+        #st_0038: Clamped := AngleDeg;
+        #st_0042: IF Clamped < 0 THEN
+            #st_0039: Clamped := 0;
+        ELSIF Clamped > 180 THEN
+            #st_0041: Clamped := 180;
+        END_IF;
+        #st_0043: RETURN 500 + ((Clamped * 2000) / 180);
+END_STRUCTURED_POU
+
+STRUCTURED_POU UpdateNavigationMode (st_0044) KIND FC : DINT
+    VAR_INPUT
+        CurMs : DINT;
+    END_VAR
+    VAR_TEMP
+        LScan (st_0045) : DINT;
+        RScan (st_0046) : DINT;
+    END_VAR
+    BEGIN
+        #st_0090: IF Variant == 1 THEN
+            #st_0047: ServoDeg := 90;
+            #st_0054: IF (DistCm < 0) OR (MissedReads >= 3) OR ((DistCm >= 0) AND (DistCm < 25)) THEN
+                #st_0050: IF HadValidEcho AND (DistCm < 0) AND (MissedReads < 3) AND ((ModeState == 1) OR (ModeState == 7)) THEN
+                    #st_0048: RETURN 7;
+                ELSE
+                    #st_0049: RETURN 0;
+                END_IF;
+            ELSIF DistCm < 100 THEN
+                #st_0051: RETURN 7;
+            ELSE
+                #st_0053: RETURN 1;
+            END_IF;
+        END_IF;
+
+        #st_0058: IF ModeState == 2 THEN
+            #st_0055: ServoDeg := 150;
+            #st_0057: IF (CurMs - PhaseStartMs) >= 250 THEN
+                #st_0056: LeftScanCm := DistCm;
+                #st_0059: PhaseStartMs := CurMs;
+                #st_0060: ServoDeg := 30;
+                #st_0061: RETURN 3;
+            END_IF;
+            #st_0062: RETURN 2;
+        ELSIF ModeState == 3 THEN
+            #st_0063: ServoDeg := 30;
+            #st_0073: IF (CurMs - PhaseStartMs) >= 250 THEN
+                #st_0064: RightScanCm := DistCm;
+                #st_0065: LScan := LeftScanCm;
+                #st_0066: RScan := RightScanCm;
+                #st_0067: ServoDeg := 90;
+                #st_0072: IF (LScan < 0) AND (RScan < 0) THEN
+                    #st_0068: MissedReads := 0;
+                    #st_0069: HadValidEcho := false;
+                    #st_0070: RETURN 0;
+                ELSIF ((LScan >= 0) AND (LScan < 30)) AND ((RScan >= 0) AND (RScan < 30)) THEN
+                    #st_0071: PhaseStartMs := CurMs;
+                    #st_0074: RETURN 6;
+                ELSIF (RScan < 0) OR ((LScan >= 0) AND (LScan >= RScan)) THEN
+                    #st_0075: PhaseStartMs := CurMs;
+                    #st_0076: RETURN 4;
+                ELSE
+                    #st_0077: PhaseStartMs := CurMs;
+                    #st_0078: RETURN 5;
+                END_IF;
+            END_IF;
+            #st_0079: RETURN 3;
+        ELSIF ModeState == 4 THEN
+            #st_0080: ServoDeg := 90;
+            #st_0082: IF (CurMs - PhaseStartMs) >= 400 THEN
+                #st_0081: RETURN 0;
+            END_IF;
+            #st_0083: RETURN 4;
+        ELSIF ModeState == 5 THEN
+            #st_0084: ServoDeg := 90;
+            #st_0086: IF (CurMs - PhaseStartMs) >= 400 THEN
+                #st_0085: RETURN 0;
+            END_IF;
+            #st_0087: RETURN 5;
+        ELSIF ModeState == 6 THEN
+            #st_0088: ServoDeg := 90;
+            #st_0091: IF (CurMs - PhaseStartMs) >= 300 THEN
+                #st_0089: RETURN 0;
+            END_IF;
+            #st_0092: RETURN 6;
+        END_IF;
+
+        #st_0093: ServoDeg := 90;
+        #st_0099: IF ((DistCm >= 0) AND (DistCm < 25)) OR (MissedReads >= 3) THEN
+            #st_0094: PhaseStartMs := CurMs;
+            #st_0095: ServoDeg := 150;
+            #st_0096: LeftScanCm := -1;
+            #st_0097: RightScanCm := -1;
+            #st_0098: RETURN 2;
+        ELSIF NOT HadValidEcho THEN
+            #st_0100: RETURN 0;
+        END_IF;
+        #st_0101: RETURN 1;
+END_STRUCTURED_POU
+
+NETWORK OB_MAIN
+    VAR
+        ResetEdge : BOOL := false;
+        JustReset : BOOL := false;
+        ElapsedPing : DINT := 0;
+        EchoBad : BOOL := false;
+        RunAllowed : BOOL := false;
+        PrevMode : DINT := 0;
+        TurnLeftActive : BOOL := false;
+        TurnRightActive : BOOL := false;
+        RevActive : BOOL := false;
+        DummyInt : DINT := 0;
+    END_VAR
+
+    RUNG 1 (reset_edge): | | ResetCmd @(0,0) -- |/| PrevReset @(0,1) -- ( ) ResetEdge @(0,2);
+    RUNG 2 (estop_latch): |/| EmergencyOk @(0,0) -- (S) FaultLatched @(0,1);
+    RUNG 3 (fault_reset):
+        | | FaultLatched @(0,0) -- | | ResetEdge @(0,1) -- | | EmergencyOk @(0,2) --
+        (R) FaultLatched @(0,3) -- ( ) JustReset @(0,4);
+    RUNG 4 (reset_clear_state):
+        | | JustReset @(0,0) --
+        CALL CopyDint (0) => ModeState @(0,1) --
+        CALL CopyDint (0) => MissedReads @(0,2) --
+        (R) HadValidEcho @(0,3) --
+        CALL CopyDint (-1) => DistCm @(0,4) --
+        CALL CalcElapsedMs (NowMs, 65) => LastPingMs @(0,5);
+    RUNG 5 (fault_state_set): | | FaultLatched @(0,0) -- CALL CopyDint (8) => ModeState @(0,1) -- CALL CopyDint (90) => ServoDeg @(0,2);
+    RUNG 6 (ping_elapsed): |/| FaultLatched @(0,0) -- CALL CalcElapsedMs (NowMs, LastPingMs) => ElapsedPing @(0,1);
+    RUNG 7 (ping_gate): |/| FaultLatched @(0,0) -- CMP GE(ElapsedPing, 65) @(0,1) -- ( ) PingFired @(0,2);
+    RUNG 8 (ping_stamp): | | PingFired @(0,0) -- CALL CopyDint (NowMs) => LastPingMs @(0,1);
+    RUNG 9 (echo_invalid_check):
+        | | PingFired @(0,0) --
+        BRANCH @(0,1) { CMP LE(EchoUs, 0) @(0,1) || CMP GT(EchoUs, 23200) @(1,1) } --
+        ( ) EchoBad @(0,2);
+    RUNG 10 (echo_decode): | | PingFired @(0,0) -- CALL EchoUsToCm (EchoUs) => DistCm @(0,1);
+    RUNG 11 (echo_valid_latch): | | PingFired @(0,0) -- |/| EchoBad @(0,1) -- (S) HadValidEcho @(0,2) -- CALL CopyDint (0) => MissedReads @(0,3);
+    RUNG 12 (echo_missed_inc): | | PingFired @(0,0) -- | | EchoBad @(0,1) -- CALL IncDint (MissedReads) => MissedReads @(0,2);
+    RUNG 13 (save_prev_mode): CALL CopyDint (ModeState) => PrevMode @(0,0);
+    RUNG 14 (nav_mode_update): |/| FaultLatched @(0,0) -- CALL UpdateNavigationMode (NowMs) => ModeState @(0,1);
+    RUNG 15 (servo_pulse): CALL AngleToPulseUs (ServoDeg) => ServoPulseUs @(0,0);
+
+    RUNG 16 (run_permissive): |/| FaultLatched @(0,0) -- | | EmergencyOk @(0,1) -- ( ) RunAllowed @(0,2);
+    RUNG 17 (turn_left_steady):
+        | | RunAllowed @(0,0) -- CMP EQ(ModeState, 4) @(0,1) -- CMP EQ(PrevMode, 4) @(0,2) --
+        ( ) TurnLeftActive @(0,3);
+    RUNG 18 (turn_right_steady):
+        | | RunAllowed @(0,0) -- CMP EQ(ModeState, 5) @(0,1) -- CMP EQ(PrevMode, 5) @(0,2) --
+        ( ) TurnRightActive @(0,3);
+    RUNG 19 (reverse_steady):
+        | | RunAllowed @(0,0) -- CMP EQ(ModeState, 6) @(0,1) -- CMP EQ(PrevMode, 6) @(0,2) --
+        ( ) RevActive @(0,3);
+    RUNG 20 (left_fwd_coil):
+        | | RunAllowed @(0,0) --
+        BRANCH @(0,1) { CMP EQ(ModeState, 1) @(0,1) || | | TurnRightActive @(1,1) || CMP EQ(ModeState, 7) @(2,1) } --
+        ( ) LeftFwd @(0,2);
+    RUNG 21 (left_rev_coil):
+        | | RunAllowed @(0,0) -- |/| LeftFwd @(0,1) --
+        BRANCH @(0,2) { | | TurnLeftActive @(0,2) || | | RevActive @(1,2) } --
+        ( ) LeftRev @(0,3);
+    RUNG 22 (right_fwd_coil):
+        | | RunAllowed @(0,0) --
+        BRANCH @(0,1) { CMP EQ(ModeState, 1) @(0,1) || | | TurnLeftActive @(1,1) || CMP EQ(ModeState, 7) @(2,1) } --
+        ( ) RightFwd @(0,2);
+    RUNG 23 (right_rev_coil):
+        | | RunAllowed @(0,0) -- |/| RightFwd @(0,1) --
+        BRANCH @(0,2) { | | TurnRightActive @(0,2) || | | RevActive @(1,2) } --
+        ( ) RightRev @(0,3);
+
+    RUNG 24 (pwm_zero): CALL CopyDint (0) => LeftPwmPct @(0,0) -- CALL CopyDint (0) => RightPwmPct @(0,1);
+    RUNG 25 (pwm_cruise_full):
+        | | RunAllowed @(0,0) -- CMP EQ(ModeState, 1) @(0,1) --
+        BRANCH @(0,2) { CMP EQ(Variant, 1) @(0,2) || CMP EQ(MissedReads, 0) @(1,2) } --
+        CALL CopyDint (75) => LeftPwmPct @(0,3) -- CALL CopyDint (75) => RightPwmPct @(0,4);
+    RUNG 26 (pwm_cautious):
+        | | RunAllowed @(0,0) -- CMP EQ(Variant, 0) @(0,1) -- CMP EQ(ModeState, 1) @(0,2) -- CMP GT(MissedReads, 0) @(0,3) --
+        CALL CopyDint (35) => LeftPwmPct @(0,4) -- CALL CopyDint (35) => RightPwmPct @(0,5);
+    RUNG 27 (pwm_crane_slow):
+        | | RunAllowed @(0,0) -- CMP EQ(ModeState, 7) @(0,1) --
+        CALL CopyDint (35) => LeftPwmPct @(0,2) -- CALL CopyDint (35) => RightPwmPct @(0,3);
+    RUNG 28 (pwm_turn):
+        BRANCH @(0,0) { | | TurnLeftActive @(0,0) || | | TurnRightActive @(1,0) } --
+        CALL CopyDint (60) => LeftPwmPct @(0,1) -- CALL CopyDint (60) => RightPwmPct @(0,2);
+    RUNG 29 (pwm_reverse):
+        | | RevActive @(0,0) --
+        CALL CopyDint (50) => LeftPwmPct @(0,1) -- CALL CopyDint (50) => RightPwmPct @(0,2);
+
+    RUNG 30 (alarm_lamp):
+        BRANCH @(0,0) {
+            | | FaultLatched @(0,0) ||
+            CMP GE(MissedReads, 3) @(1,0) ||
+            CMP GE(DistCm, 0) @(2,0) -- CMP LT(DistCm, 25) @(2,1)
+        } -- ( ) AlarmLight @(0,2);
+    RUNG 31 (save_reset_prev): | | ResetCmd @(0,0) -- ( ) PrevReset @(0,1);
+END_NETWORK

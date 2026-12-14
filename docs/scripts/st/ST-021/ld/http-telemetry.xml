@@ -1,0 +1,1951 @@
+<?xml version='1.0' encoding='utf-8'?>
+<project xmlns="http://www.plcopen.org/xml/tc6_0201" xmlns:xhtml="http://www.w3.org/1999/xhtml">
+  <fileHeader companyName="dendriForge" productName="ST-021 http-telemetry" productVersion="1" creationDateTime="2026-12-14T00:00:00Z" />
+  <contentHeader name="ST-021 http-telemetry" language="en">
+    <coordinateInfo>
+      <fbd>
+        <scaling x="10" y="10" />
+      </fbd>
+      <ld>
+        <scaling x="10" y="10" />
+      </ld>
+      <sfc>
+        <scaling x="10" y="10" />
+      </sfc>
+    </coordinateInfo>
+  </contentHeader>
+  <types>
+    <dataTypes />
+    <pous>
+      <pou name="CopyDint" pouType="function">
+        <interface>
+          <returnType>
+            <DINT />
+          </returnType>
+          <inputVars>
+            <variable name="Val">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </inputVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>RETURN Val;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="StrEquals" pouType="function">
+        <interface>
+          <returnType>
+            <BOOL />
+          </returnType>
+          <inputVars>
+            <variable name="A">
+              <type>
+                <string length="255" />
+              </type>
+            </variable>
+            <variable name="B">
+              <type>
+                <string length="255" />
+              </type>
+            </variable>
+          </inputVars>
+          <tempVars>
+            <variable name="LenA">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="Idx">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </tempVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>LenA := STR_LEN(A);
+IF LenA != STR_LEN(B) THEN
+RETURN false;
+        END_IF;
+FOR Idx := 0 TO LenA - 1 BY 1 DO
+IF STR_ORD(STR_CHAR_AT(A, Idx)) != STR_ORD(STR_CHAR_AT(B, Idx)) THEN
+RETURN false;
+            END_IF;
+        END_FOR;
+RETURN true;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="IsDigitOrd" pouType="function">
+        <interface>
+          <returnType>
+            <BOOL />
+          </returnType>
+          <inputVars>
+            <variable name="Code">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </inputVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>RETURN (Code &gt;= 48) AND (Code &lt;= 57);</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="IsSpaceOrd" pouType="function">
+        <interface>
+          <returnType>
+            <BOOL />
+          </returnType>
+          <inputVars>
+            <variable name="Code">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </inputVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>RETURN (Code == 32) OR (Code == 9) OR (Code == 13) OR (Code == 10);</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="ToLowerOrd" pouType="function">
+        <interface>
+          <returnType>
+            <DINT />
+          </returnType>
+          <inputVars>
+            <variable name="Code">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </inputVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>IF (Code &gt;= 65) AND (Code &lt;= 90) THEN
+RETURN Code + 32;
+        END_IF;
+RETURN Code;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="SubStr" pouType="function">
+        <interface>
+          <returnType>
+            <string length="255" />
+          </returnType>
+          <inputVars>
+            <variable name="S">
+              <type>
+                <string length="255" />
+              </type>
+            </variable>
+            <variable name="StartIdx">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="Count">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </inputVars>
+          <tempVars>
+            <variable name="Total">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="EndIdx">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="Idx">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="Acc">
+              <type>
+                <string length="255" />
+              </type>
+            </variable>
+          </tempVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>Total := STR_LEN(S);
+IF (StartIdx &lt; 0) OR (Count &lt;= 0) OR (StartIdx &gt;= Total) THEN
+RETURN "";
+        END_IF;
+EndIdx := StartIdx + Count;
+IF EndIdx &gt; Total THEN
+EndIdx := Total;
+        END_IF;
+Acc := "";
+FOR Idx := StartIdx TO EndIdx - 1 BY 1 DO
+Acc := STR_CONCAT(Acc, STR_CHAR_AT(S, Idx));
+        END_FOR;
+RETURN Acc;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="TrimAscii" pouType="function">
+        <interface>
+          <returnType>
+            <string length="255" />
+          </returnType>
+          <inputVars>
+            <variable name="S">
+              <type>
+                <string length="255" />
+              </type>
+            </variable>
+          </inputVars>
+          <tempVars>
+            <variable name="Total">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="LeftIdx">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="RightIdx">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </tempVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>Total := STR_LEN(S);
+LeftIdx := 0;
+WHILE (LeftIdx &lt; Total) AND IsSpaceOrd(STR_ORD(STR_CHAR_AT(S, LeftIdx))) DO
+LeftIdx := LeftIdx + 1;
+        END_WHILE;
+RightIdx := Total - 1;
+WHILE (RightIdx &gt;= LeftIdx) AND IsSpaceOrd(STR_ORD(STR_CHAR_AT(S, RightIdx))) DO
+RightIdx := RightIdx - 1;
+        END_WHILE;
+IF RightIdx &lt; LeftIdx THEN
+RETURN "";
+        END_IF;
+RETURN SubStr(S, LeftIdx, RightIdx - LeftIdx + 1);</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="FindCrLf" pouType="function">
+        <interface>
+          <returnType>
+            <DINT />
+          </returnType>
+          <inputVars>
+            <variable name="S">
+              <type>
+                <string length="255" />
+              </type>
+            </variable>
+            <variable name="FromIdx">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </inputVars>
+          <tempVars>
+            <variable name="Total">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="Idx">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="StartPos">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </tempVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>Total := STR_LEN(S);
+StartPos := FromIdx;
+IF StartPos &lt; 0 THEN
+StartPos := 0;
+        END_IF;
+IF Total &lt; 2 THEN
+RETURN -1;
+        END_IF;
+FOR Idx := StartPos TO Total - 2 BY 1 DO
+IF (STR_ORD(STR_CHAR_AT(S, Idx)) == 13) AND (STR_ORD(STR_CHAR_AT(S, Idx + 1)) == 10) THEN
+RETURN Idx;
+            END_IF;
+        END_FOR;
+RETURN -1;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="FindHdrEnd" pouType="function">
+        <interface>
+          <returnType>
+            <DINT />
+          </returnType>
+          <inputVars>
+            <variable name="S">
+              <type>
+                <string length="255" />
+              </type>
+            </variable>
+          </inputVars>
+          <tempVars>
+            <variable name="Total">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="Idx">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </tempVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>Total := STR_LEN(S);
+IF Total &lt; 4 THEN
+RETURN -1;
+        END_IF;
+FOR Idx := 0 TO Total - 4 BY 1 DO
+IF (STR_ORD(STR_CHAR_AT(S, Idx)) == 13)
+                AND (STR_ORD(STR_CHAR_AT(S, Idx + 1)) == 10)
+                AND (STR_ORD(STR_CHAR_AT(S, Idx + 2)) == 13)
+                AND (STR_ORD(STR_CHAR_AT(S, Idx + 3)) == 10) THEN
+RETURN Idx;
+            END_IF;
+        END_FOR;
+RETURN -1;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="FindCharCode" pouType="function">
+        <interface>
+          <returnType>
+            <DINT />
+          </returnType>
+          <inputVars>
+            <variable name="S">
+              <type>
+                <string length="255" />
+              </type>
+            </variable>
+            <variable name="Code">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="FromIdx">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </inputVars>
+          <tempVars>
+            <variable name="Total">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="Idx">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="StartPos">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </tempVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>Total := STR_LEN(S);
+StartPos := FromIdx;
+IF StartPos &lt; 0 THEN
+StartPos := 0;
+        END_IF;
+FOR Idx := StartPos TO Total - 1 BY 1 DO
+IF STR_ORD(STR_CHAR_AT(S, Idx)) == Code THEN
+RETURN Idx;
+            END_IF;
+        END_FOR;
+RETURN -1;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="DintToAscii" pouType="function">
+        <interface>
+          <returnType>
+            <string length="32" />
+          </returnType>
+          <inputVars>
+            <variable name="Val">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </inputVars>
+          <tempVars>
+            <variable name="Work">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="Neg">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="Digit">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="Acc">
+              <type>
+                <string length="32" />
+              </type>
+            </variable>
+          </tempVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>IF Val == 0 THEN
+RETURN "0";
+        END_IF;
+Neg := Val &lt; 0;
+Work := Val;
+IF Neg THEN
+Work := -Work;
+        END_IF;
+Acc := "";
+WHILE Work &gt; 0 DO
+Digit := Work MOD 10;
+Acc := STR_CONCAT(STR_CHAR_AT("0123456789", Digit), Acc);
+Work := Work / 10;
+        END_WHILE;
+IF Neg THEN
+Acc := STR_CONCAT("-", Acc);
+        END_IF;
+RETURN Acc;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="FormatTenths" pouType="function">
+        <interface>
+          <returnType>
+            <string length="32" />
+          </returnType>
+          <inputVars>
+            <variable name="Val">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </inputVars>
+          <tempVars>
+            <variable name="Work">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="Whole">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="Frac">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="OutStr">
+              <type>
+                <string length="32" />
+              </type>
+            </variable>
+          </tempVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>OutStr := "";
+Work := Val;
+IF Work &lt; 0 THEN
+OutStr := "-";
+Work := -Work;
+        END_IF;
+Whole := Work / 10;
+Frac := Work MOD 10;
+OutStr := STR_CONCAT(OutStr, DintToAscii(Whole));
+OutStr := STR_CONCAT(OutStr, ".");
+OutStr := STR_CONCAT(OutStr, DintToAscii(Frac));
+RETURN OutStr;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="BoolToJson" pouType="function">
+        <interface>
+          <returnType>
+            <string length="8" />
+          </returnType>
+          <inputVars>
+            <variable name="Val">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+          </inputVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>IF Val THEN
+RETURN "true";
+        END_IF;
+RETURN "false";</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="ParseDecInt" pouType="function">
+        <interface>
+          <returnType>
+            <DINT />
+          </returnType>
+          <inputVars>
+            <variable name="S">
+              <type>
+                <string length="64" />
+              </type>
+            </variable>
+          </inputVars>
+          <tempVars>
+            <variable name="Trimmed">
+              <type>
+                <string length="64" />
+              </type>
+            </variable>
+            <variable name="Total">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="Idx">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="Code">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="Acc">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </tempVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>Trimmed := TrimAscii(S);
+Total := STR_LEN(Trimmed);
+IF (Total &lt;= 0) OR (Total &gt; 6) THEN
+RETURN -1;
+        END_IF;
+Acc := 0;
+FOR Idx := 0 TO Total - 1 BY 1 DO
+Code := STR_ORD(STR_CHAR_AT(Trimmed, Idx));
+IF NOT IsDigitOrd(Code) THEN
+RETURN -1;
+            END_IF;
+Acc := (Acc * 10) + (Code - 48);
+        END_FOR;
+RETURN Acc;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="ParseTenths" pouType="function">
+        <interface>
+          <returnType>
+            <DINT />
+          </returnType>
+          <inputVars>
+            <variable name="S">
+              <type>
+                <string length="64" />
+              </type>
+            </variable>
+          </inputVars>
+          <tempVars>
+            <variable name="Trimmed">
+              <type>
+                <string length="64" />
+              </type>
+            </variable>
+            <variable name="Total">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="Idx">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="Code">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="DotSeen">
+              <type>
+                <BOOL />
+              </type>
+            </variable>
+            <variable name="FracCount">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="IntCount">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="Acc">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </tempVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>Trimmed := TrimAscii(S);
+Total := STR_LEN(Trimmed);
+IF (Total &lt;= 0) OR (Total &gt; 8) THEN
+RETURN -1;
+        END_IF;
+DotSeen := false;
+FracCount := 0;
+IntCount := 0;
+Acc := 0;
+FOR Idx := 0 TO Total - 1 BY 1 DO
+Code := STR_ORD(STR_CHAR_AT(Trimmed, Idx));
+IF Code == 46 THEN
+IF DotSeen OR (IntCount == 0) THEN
+RETURN -1;
+                END_IF;
+DotSeen := true;
+            ELSIF IsDigitOrd(Code) THEN
+IF NOT DotSeen THEN
+IntCount := IntCount + 1;
+Acc := (Acc * 10) + (Code - 48);
+                ELSE
+FracCount := FracCount + 1;
+IF FracCount &gt; 1 THEN
+RETURN -1;
+                    END_IF;
+Acc := (Acc * 10) + (Code - 48);
+                END_IF;
+            ELSE
+RETURN -1;
+            END_IF;
+        END_FOR;
+IF DotSeen AND (FracCount == 0) THEN
+RETURN -1;
+        END_IF;
+IF NOT DotSeen THEN
+Acc := Acc * 10;
+        END_IF;
+RETURN Acc;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="IsContentLenHeader" pouType="function">
+        <interface>
+          <returnType>
+            <BOOL />
+          </returnType>
+          <inputVars>
+            <variable name="Line">
+              <type>
+                <string length="128" />
+              </type>
+            </variable>
+          </inputVars>
+          <tempVars>
+            <variable name="Target">
+              <type>
+                <string length="16" />
+              </type>
+            </variable>
+            <variable name="Idx">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </tempVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>IF STR_LEN(Line) &lt; 15 THEN
+RETURN false;
+        END_IF;
+Target := "content-length:";
+FOR Idx := 0 TO 14 BY 1 DO
+IF ToLowerOrd(STR_ORD(STR_CHAR_AT(Line, Idx))) != STR_ORD(STR_CHAR_AT(Target, Idx)) THEN
+RETURN false;
+            END_IF;
+        END_FOR;
+RETURN true;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="ExtractContentLength" pouType="function">
+        <interface>
+          <returnType>
+            <DINT />
+          </returnType>
+          <inputVars>
+            <variable name="HdrBlock">
+              <type>
+                <string length="255" />
+              </type>
+            </variable>
+            <variable name="FirstLineEnd">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </inputVars>
+          <tempVars>
+            <variable name="Cursor">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="NextCr">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="HdrLen">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="Line">
+              <type>
+                <string length="128" />
+              </type>
+            </variable>
+            <variable name="Parsed">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="LineEnd">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </tempVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>HdrLen := STR_LEN(HdrBlock);
+Cursor := FirstLineEnd + 2;
+WHILE Cursor &lt; HdrLen DO
+NextCr := FindCrLf(HdrBlock, Cursor);
+IF NextCr &lt; 0 THEN
+LineEnd := HdrLen;
+            ELSE
+LineEnd := NextCr;
+            END_IF;
+Line := SubStr(HdrBlock, Cursor, LineEnd - Cursor);
+IF IsContentLenHeader(Line) THEN
+Parsed := ParseDecInt(SubStr(Line, 15, STR_LEN(Line) - 15));
+IF Parsed &lt; 0 THEN
+RETURN -2;
+                END_IF;
+RETURN Parsed;
+            END_IF;
+Cursor := LineEnd + 2;
+        END_WHILE;
+RETURN -1;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="StatusReason" pouType="function">
+        <interface>
+          <returnType>
+            <string length="32" />
+          </returnType>
+          <inputVars>
+            <variable name="Code">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </inputVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>IF Code == 200 THEN
+RETURN "200 OK";
+        ELSIF Code == 400 THEN
+RETURN "400 Bad Request";
+        ELSIF Code == 404 THEN
+RETURN "404 Not Found";
+        ELSIF Code == 405 THEN
+RETURN "405 Method Not Allowed";
+        ELSIF Code == 409 THEN
+RETURN "409 Conflict";
+        END_IF;
+RETURN "500 Internal Error";</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="CrLfStr" pouType="function">
+        <interface>
+          <returnType>
+            <string length="4" />
+          </returnType>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>RETURN "\r\n";</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="EmitHttpResponse" pouType="function">
+        <interface>
+          <returnType>
+            <DINT />
+          </returnType>
+          <inputVars>
+            <variable name="Code">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="Body">
+              <type>
+                <string length="255" />
+              </type>
+            </variable>
+            <variable name="AllowHdr">
+              <type>
+                <string length="16" />
+              </type>
+            </variable>
+          </inputVars>
+          <tempVars>
+            <variable name="Head">
+              <type>
+                <string length="160" />
+              </type>
+            </variable>
+            <variable name="LenVal">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="Nl">
+              <type>
+                <string length="4" />
+              </type>
+            </variable>
+          </tempVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>Nl := CrLfStr();
+LenVal := STR_LEN(Body);
+HttpStatus := Code;
+ResponseBody := Body;
+BodyLen := LenVal;
+ResponseReady := true;
+Head := STR_CONCAT("HTTP/1.1 ", StatusReason(Code));
+Head := STR_CONCAT(Head, Nl);
+Head := STR_CONCAT(Head, "Content-Type: application/json");
+Head := STR_CONCAT(Head, Nl);
+Head := STR_CONCAT(Head, "Content-Length: ");
+Head := STR_CONCAT(Head, DintToAscii(LenVal));
+Head := STR_CONCAT(Head, Nl);
+Head := STR_CONCAT(Head, "Cache-Control: no-store");
+Head := STR_CONCAT(Head, Nl);
+IF STR_LEN(AllowHdr) &gt; 0 THEN
+Head := STR_CONCAT(Head, "Allow: ");
+Head := STR_CONCAT(Head, AllowHdr);
+Head := STR_CONCAT(Head, Nl);
+        END_IF;
+Head := STR_CONCAT(Head, Nl);
+ResponseHead := Head;
+RETURN Code;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="BuildTelemetryJson" pouType="function">
+        <interface>
+          <returnType>
+            <string length="255" />
+          </returnType>
+          <inputVars>
+            <variable name="UptimeMs">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </inputVars>
+          <tempVars>
+            <variable name="Json">
+              <type>
+                <string length="255" />
+              </type>
+            </variable>
+          </tempVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>Json := "{\"temperature_c\":";
+Json := STR_CONCAT(Json, FormatTenths(TempTenths));
+Json := STR_CONCAT(Json, ",\"pressure_bar\":");
+Json := STR_CONCAT(Json, FormatTenths(PressTenths));
+Json := STR_CONCAT(Json, ",\"setpoint_c\":");
+Json := STR_CONCAT(Json, FormatTenths(SetpointTenths));
+Json := STR_CONCAT(Json, ",\"pump_enabled\":");
+Json := STR_CONCAT(Json, BoolToJson(PumpEnabled));
+Json := STR_CONCAT(Json, ",\"safety_lockout\":");
+Json := STR_CONCAT(Json, BoolToJson(SafetyLockout));
+Json := STR_CONCAT(Json, ",\"uptime_ms\":");
+Json := STR_CONCAT(Json, DintToAscii(UptimeMs));
+Json := STR_CONCAT(Json, ",\"request_count\":");
+Json := STR_CONCAT(Json, DintToAscii(RequestCount));
+Json := STR_CONCAT(Json, "}");
+RETURN Json;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="ClearResponseOutputs" pouType="function">
+        <interface>
+          <returnType>
+            <DINT />
+          </returnType>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>ResponseReady := false;
+HttpStatus := 0;
+BodyLen := 0;
+ResponseHead := "";
+ResponseBody := "";
+RETURN 0;</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="AppendTcpChunk" pouType="function">
+        <interface>
+          <returnType>
+            <DINT />
+          </returnType>
+          <inputVars>
+            <variable name="Chunk">
+              <type>
+                <string length="128" />
+              </type>
+            </variable>
+          </inputVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>IF (STR_LEN(TcpRxBuf) + STR_LEN(Chunk)) &gt; 255 THEN
+RxOverflow := true;
+        ELSE
+TcpRxBuf := STR_CONCAT(TcpRxBuf, Chunk);
+        END_IF;
+RETURN STR_LEN(TcpRxBuf);</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="GetTcpBufLen" pouType="function">
+        <interface>
+          <returnType>
+            <DINT />
+          </returnType>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>RETURN STR_LEN(TcpRxBuf);</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="ProcessHttpBuffer" pouType="function">
+        <interface>
+          <returnType>
+            <DINT />
+          </returnType>
+          <inputVars>
+            <variable name="CurMs">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </inputVars>
+          <tempVars>
+            <variable name="HdrEnd">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="LineEnd">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="ReqLine">
+              <type>
+                <string length="128" />
+              </type>
+            </variable>
+            <variable name="Sp1">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="Sp2">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="Sp3">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="HttpMethod">
+              <type>
+                <string length="16" />
+              </type>
+            </variable>
+            <variable name="Path">
+              <type>
+                <string length="64" />
+              </type>
+            </variable>
+            <variable name="Version">
+              <type>
+                <string length="16" />
+              </type>
+            </variable>
+            <variable name="ContentLen">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="BodyStart">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="AvailBody">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="Body">
+              <type>
+                <string length="128" />
+              </type>
+            </variable>
+            <variable name="ParsedSp">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+            <variable name="JsonBody">
+              <type>
+                <string length="255" />
+              </type>
+            </variable>
+            <variable name="Dummy">
+              <type>
+                <DINT />
+              </type>
+            </variable>
+          </tempVars>
+        </interface>
+        <body>
+          <ST>
+            <xhtml:p>IF RxOverflow THEN
+TcpRxBuf := "";
+RxOverflow := false;
+RequestCount := RequestCount + 1;
+RETURN EmitHttpResponse(400, "{\"error\":\"bad_request\"}", "");
+        END_IF;
+
+HdrEnd := FindHdrEnd(TcpRxBuf);
+IF HdrEnd &lt; 0 THEN
+Dummy := ClearResponseOutputs();
+RETURN 0;
+        END_IF;
+
+LineEnd := FindCrLf(TcpRxBuf, 0);
+IF (LineEnd &lt; 0) OR (LineEnd &gt; HdrEnd) THEN
+LineEnd := HdrEnd;
+        END_IF;
+ReqLine := SubStr(TcpRxBuf, 0, LineEnd);
+Sp1 := FindCharCode(ReqLine, 32, 0);
+Sp2 := -1;
+IF Sp1 &gt;= 0 THEN
+Sp2 := FindCharCode(ReqLine, 32, Sp1 + 1);
+        END_IF;
+Sp3 := -1;
+IF Sp2 &gt;= 0 THEN
+Sp3 := FindCharCode(ReqLine, 32, Sp2 + 1);
+        END_IF;
+
+IF (Sp1 &lt;= 0) OR (Sp2 &lt;= Sp1 + 1) OR (Sp3 &gt;= 0) THEN
+TcpRxBuf := "";
+RequestCount := RequestCount + 1;
+RETURN EmitHttpResponse(400, "{\"error\":\"bad_request\"}", "");
+        END_IF;
+
+HttpMethod := SubStr(ReqLine, 0, Sp1);
+Path := SubStr(ReqLine, Sp1 + 1, Sp2 - Sp1 - 1);
+Version := SubStr(ReqLine, Sp2 + 1, STR_LEN(ReqLine) - Sp2 - 1);
+IF (NOT StrEquals(Version, "HTTP/1.1")) AND (NOT StrEquals(Version, "HTTP/1.0")) THEN
+TcpRxBuf := "";
+RequestCount := RequestCount + 1;
+RETURN EmitHttpResponse(400, "{\"error\":\"bad_request\"}", "");
+        END_IF;
+
+ContentLen := ExtractContentLength(SubStr(TcpRxBuf, 0, HdrEnd), LineEnd);
+IF ContentLen == -2 THEN
+TcpRxBuf := "";
+RequestCount := RequestCount + 1;
+RETURN EmitHttpResponse(400, "{\"error\":\"bad_request\"}", "");
+        END_IF;
+IF ContentLen &lt; 0 THEN
+ContentLen := 0;
+        END_IF;
+
+BodyStart := HdrEnd + 4;
+AvailBody := STR_LEN(TcpRxBuf) - BodyStart;
+IF AvailBody &lt; ContentLen THEN
+Dummy := ClearResponseOutputs();
+RETURN 0;
+        END_IF;
+
+Body := TrimAscii(SubStr(TcpRxBuf, BodyStart, ContentLen));
+TcpRxBuf := SubStr(TcpRxBuf, BodyStart + ContentLen, STR_LEN(TcpRxBuf) - (BodyStart + ContentLen));
+RequestCount := RequestCount + 1;
+
+IF StrEquals(Path, "/api/telemetry") THEN
+IF NOT StrEquals(HttpMethod, "GET") THEN
+RETURN EmitHttpResponse(405, "{\"error\":\"method_not_allowed\"}", "GET");
+            END_IF;
+JsonBody := BuildTelemetryJson(CurMs);
+RETURN EmitHttpResponse(200, JsonBody, "");
+        END_IF;
+
+IF StrEquals(Path, "/api/pump") THEN
+IF NOT StrEquals(HttpMethod, "POST") THEN
+RETURN EmitHttpResponse(405, "{\"error\":\"method_not_allowed\"}", "POST");
+            END_IF;
+IF StrEquals(Body, "on") OR StrEquals(Body, "state=on") THEN
+IF SafetyLockout THEN
+PumpEnabled := false;
+RETURN EmitHttpResponse(409, "{\"error\":\"safety_lockout\"}", "");
+                END_IF;
+PumpEnabled := true;
+RETURN EmitHttpResponse(200, "{\"pump_enabled\":true}", "");
+            ELSIF StrEquals(Body, "off") OR StrEquals(Body, "state=off") THEN
+PumpEnabled := false;
+RETURN EmitHttpResponse(200, "{\"pump_enabled\":false}", "");
+            ELSE
+RETURN EmitHttpResponse(400, "{\"error\":\"invalid_pump_cmd\"}", "");
+            END_IF;
+        END_IF;
+
+IF StrEquals(Path, "/api/setpoint") THEN
+IF NOT StrEquals(HttpMethod, "POST") THEN
+RETURN EmitHttpResponse(405, "{\"error\":\"method_not_allowed\"}", "POST");
+            END_IF;
+ParsedSp := ParseTenths(Body);
+IF (ParsedSp &lt; 150) OR (ParsedSp &gt; 600) THEN
+RETURN EmitHttpResponse(400, "{\"error\":\"invalid_setpoint\"}", "");
+            END_IF;
+SetpointTenths := ParsedSp;
+JsonBody := STR_CONCAT("{\"setpoint_c\":", STR_CONCAT(FormatTenths(SetpointTenths), "}"));
+RETURN EmitHttpResponse(200, JsonBody, "");
+        END_IF;
+
+IF StrEquals(Path, "/api/reset") THEN
+IF NOT StrEquals(HttpMethod, "POST") THEN
+RETURN EmitHttpResponse(405, "{\"error\":\"method_not_allowed\"}", "POST");
+            END_IF;
+IF STR_LEN(Body) &gt; 0 THEN
+RETURN EmitHttpResponse(400, "{\"error\":\"bad_request\"}", "");
+            END_IF;
+IF (TempTenths &gt;= 850) OR ExtFault THEN
+PumpEnabled := false;
+RETURN EmitHttpResponse(409, "{\"error\":\"fault_active\"}", "");
+            END_IF;
+SafetyLockout := false;
+PumpEnabled := false;
+RETURN EmitHttpResponse(200, "{\"safety_lockout\":false,\"pump_enabled\":false}", "");
+        END_IF;
+
+RETURN EmitHttpResponse(404, "{\"error\":\"not_found\"}", "");</xhtml:p>
+          </ST>
+        </body>
+      </pou>
+      <pou name="OB_MAIN" pouType="program">
+        <interface>
+          <localVars>
+            <variable name="NowMs">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+            <variable name="TempTenths">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="245" />
+              </initialValue>
+            </variable>
+            <variable name="PressTenths">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="32" />
+              </initialValue>
+            </variable>
+            <variable name="ExtFault">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="RxChunkValid">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="RxChunk">
+              <type>
+                <string length="128" />
+              </type>
+              <initialValue>
+                <simpleValue value="" />
+              </initialValue>
+            </variable>
+            <variable name="PumpEnabled">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="PumpOutput">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="SetpointTenths">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="250" />
+              </initialValue>
+            </variable>
+            <variable name="SafetyLockout">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="RequestCount">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+            <variable name="ResponseReady">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="HttpStatus">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+            <variable name="BodyLen">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+            <variable name="HttpErrorLight">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="ResponseHead">
+              <type>
+                <string length="160" />
+              </type>
+              <initialValue>
+                <simpleValue value="" />
+              </initialValue>
+            </variable>
+            <variable name="ResponseBody">
+              <type>
+                <string length="255" />
+              </type>
+              <initialValue>
+                <simpleValue value="" />
+              </initialValue>
+            </variable>
+            <variable name="TcpRxBuf">
+              <type>
+                <string length="255" />
+              </type>
+              <initialValue>
+                <simpleValue value="" />
+              </initialValue>
+            </variable>
+            <variable name="RxOverflow">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="BufLenNow">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+            <variable name="HasPendingRx">
+              <type>
+                <BOOL />
+              </type>
+              <initialValue>
+                <simpleValue value="FALSE" />
+              </initialValue>
+            </variable>
+            <variable name="DummyVal">
+              <type>
+                <DINT />
+              </type>
+              <initialValue>
+                <simpleValue value="0" />
+              </initialValue>
+            </variable>
+          </localVars>
+        </interface>
+        <body>
+          <LD>
+            <leftPowerRail localId="1" executionOrderId="1" width="10" height="1160">
+              <position x="20" y="30" />
+              <connectionPointOut formalParameter="out">
+                <relPosition x="10" y="20" />
+              </connectionPointOut>
+            </leftPowerRail>
+            <inVariable localId="2" executionOrderId="2" width="120" height="24">
+              <position x="90" y="82" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>TempTenths</expression>
+            </inVariable>
+            <inVariable localId="3" executionOrderId="3" width="120" height="24">
+              <position x="90" y="110" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>850</expression>
+            </inVariable>
+            <block localId="4" executionOrderId="4" typeName="GE" width="110" height="80">
+              <position x="230" y="50" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="1" formalParameter="out" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN1">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="2" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN2">
+                  <connectionPointIn>
+                    <relPosition x="0" y="58" />
+                    <connection refLocalId="3" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="110" y="18" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <contact localId="5" executionOrderId="5" width="40" height="24" negated="false">
+              <position x="90" y="95" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="1" formalParameter="out" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>ExtFault</variable>
+            </contact>
+            <coil localId="6" executionOrderId="6" width="40" height="24" negated="false" storage="set">
+              <position x="390" y="50" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="4" formalParameter="OUT" />
+                <connection refLocalId="5" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>SafetyLockout</variable>
+            </coil>
+            <contact localId="7" executionOrderId="7" width="40" height="24" negated="false">
+              <position x="90" y="160" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="1" formalParameter="out" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>SafetyLockout</variable>
+            </contact>
+            <coil localId="8" executionOrderId="8" width="40" height="24" negated="false" storage="reset">
+              <position x="180" y="160" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="7" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>PumpEnabled</variable>
+            </coil>
+            <contact localId="9" executionOrderId="9" width="40" height="24" negated="false">
+              <position x="90" y="270" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="1" formalParameter="out" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>RxChunkValid</variable>
+            </contact>
+            <inVariable localId="10" executionOrderId="10" width="120" height="24">
+              <position x="180" y="298" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>RxChunk</expression>
+            </inVariable>
+            <block localId="11" executionOrderId="11" typeName="AppendTcpChunk" width="140" height="78">
+              <position x="320" y="270" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="9" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="Chunk">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="10" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="ENO">
+                  <connectionPointOut>
+                    <relPosition x="140" y="18" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="38" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="12" executionOrderId="12" width="120" height="24">
+              <position x="480" y="302" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="11" formalParameter="OUT" />
+              </connectionPointIn>
+              <expression>BufLenNow</expression>
+            </outVariable>
+            <block localId="13" executionOrderId="13" typeName="GetTcpBufLen" width="140" height="70">
+              <position x="230" y="380" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="1" formalParameter="out" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="ENO">
+                  <connectionPointOut>
+                    <relPosition x="140" y="18" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="38" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="14" executionOrderId="14" width="120" height="24">
+              <position x="390" y="412" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="13" formalParameter="OUT" />
+              </connectionPointIn>
+              <expression>BufLenNow</expression>
+            </outVariable>
+            <inVariable localId="15" executionOrderId="15" width="120" height="24">
+              <position x="90" y="522" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>BufLenNow</expression>
+            </inVariable>
+            <inVariable localId="16" executionOrderId="16" width="120" height="24">
+              <position x="90" y="550" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>0</expression>
+            </inVariable>
+            <block localId="17" executionOrderId="17" typeName="GT" width="110" height="80">
+              <position x="230" y="490" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="1" formalParameter="out" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN1">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="15" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN2">
+                  <connectionPointIn>
+                    <relPosition x="0" y="58" />
+                    <connection refLocalId="16" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="110" y="18" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <contact localId="18" executionOrderId="18" width="40" height="24" negated="false">
+              <position x="90" y="535" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="1" formalParameter="out" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>RxOverflow</variable>
+            </contact>
+            <coil localId="19" executionOrderId="19" width="40" height="24" negated="false">
+              <position x="390" y="490" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="17" formalParameter="OUT" />
+                <connection refLocalId="18" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>HasPendingRx</variable>
+            </coil>
+            <contact localId="20" executionOrderId="20" width="40" height="24" negated="true">
+              <position x="90" y="600" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="1" formalParameter="out" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>HasPendingRx</variable>
+            </contact>
+            <block localId="21" executionOrderId="21" typeName="ClearResponseOutputs" width="140" height="70">
+              <position x="320" y="600" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="20" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="ENO">
+                  <connectionPointOut>
+                    <relPosition x="140" y="18" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="38" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="22" executionOrderId="22" width="120" height="24">
+              <position x="480" y="632" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="21" formalParameter="OUT" />
+              </connectionPointIn>
+              <expression>DummyVal</expression>
+            </outVariable>
+            <contact localId="23" executionOrderId="23" width="40" height="24" negated="false">
+              <position x="90" y="710" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="1" formalParameter="out" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>HasPendingRx</variable>
+            </contact>
+            <inVariable localId="24" executionOrderId="24" width="120" height="24">
+              <position x="180" y="738" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>NowMs</expression>
+            </inVariable>
+            <block localId="25" executionOrderId="25" typeName="ProcessHttpBuffer" width="140" height="78">
+              <position x="320" y="710" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="23" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="CurMs">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="24" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="ENO">
+                  <connectionPointOut>
+                    <relPosition x="140" y="18" />
+                  </connectionPointOut>
+                </variable>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="140" y="38" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="26" executionOrderId="26" width="120" height="24">
+              <position x="480" y="742" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="25" formalParameter="OUT" />
+              </connectionPointIn>
+              <expression>HttpStatus</expression>
+            </outVariable>
+            <inVariable localId="27" executionOrderId="27" width="120" height="24">
+              <position x="90" y="852" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>HttpStatus</expression>
+            </inVariable>
+            <inVariable localId="28" executionOrderId="28" width="120" height="24">
+              <position x="90" y="880" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>0</expression>
+            </inVariable>
+            <block localId="29" executionOrderId="29" typeName="NE" width="110" height="80">
+              <position x="230" y="820" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="1" formalParameter="out" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN1">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="27" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN2">
+                  <connectionPointIn>
+                    <relPosition x="0" y="58" />
+                    <connection refLocalId="28" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="110" y="18" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <coil localId="30" executionOrderId="30" width="40" height="24" negated="false">
+              <position x="370" y="820" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="29" formalParameter="OUT" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>ResponseReady</variable>
+            </coil>
+            <contact localId="31" executionOrderId="31" width="40" height="24" negated="false">
+              <position x="90" y="930" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="1" formalParameter="out" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>PumpEnabled</variable>
+            </contact>
+            <contact localId="32" executionOrderId="32" width="40" height="24" negated="true">
+              <position x="180" y="930" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="31" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>SafetyLockout</variable>
+            </contact>
+            <coil localId="33" executionOrderId="33" width="40" height="24" negated="false">
+              <position x="270" y="930" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="32" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>PumpOutput</variable>
+            </coil>
+            <contact localId="34" executionOrderId="34" width="40" height="24" negated="false">
+              <position x="90" y="1040" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="1" formalParameter="out" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>ResponseReady</variable>
+            </contact>
+            <inVariable localId="35" executionOrderId="35" width="120" height="24">
+              <position x="180" y="1072" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>HttpStatus</expression>
+            </inVariable>
+            <inVariable localId="36" executionOrderId="36" width="120" height="24">
+              <position x="180" y="1100" />
+              <connectionPointOut>
+                <relPosition x="120" y="12" />
+              </connectionPointOut>
+              <expression>400</expression>
+            </inVariable>
+            <block localId="37" executionOrderId="37" typeName="GE" width="110" height="80">
+              <position x="320" y="1040" />
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn>
+                    <relPosition x="0" y="18" />
+                    <connection refLocalId="34" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN1">
+                  <connectionPointIn>
+                    <relPosition x="0" y="38" />
+                    <connection refLocalId="35" />
+                  </connectionPointIn>
+                </variable>
+                <variable formalParameter="IN2">
+                  <connectionPointIn>
+                    <relPosition x="0" y="58" />
+                    <connection refLocalId="36" />
+                  </connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables />
+              <outputVariables>
+                <variable formalParameter="OUT">
+                  <connectionPointOut>
+                    <relPosition x="110" y="18" />
+                  </connectionPointOut>
+                </variable>
+              </outputVariables>
+            </block>
+            <coil localId="38" executionOrderId="38" width="40" height="24" negated="false">
+              <position x="460" y="1040" />
+              <connectionPointIn>
+                <relPosition x="0" y="12" />
+                <connection refLocalId="37" formalParameter="OUT" />
+              </connectionPointIn>
+              <connectionPointOut>
+                <relPosition x="40" y="12" />
+              </connectionPointOut>
+              <variable>HttpErrorLight</variable>
+            </coil>
+            <rightPowerRail localId="39" executionOrderId="39" width="10" height="1160">
+              <position x="660" y="30" />
+              <connectionPointIn>
+                <relPosition x="0" y="20" />
+                <connection refLocalId="6" />
+                <connection refLocalId="8" />
+                <connection refLocalId="11" formalParameter="ENO" />
+                <connection refLocalId="13" formalParameter="ENO" />
+                <connection refLocalId="19" />
+                <connection refLocalId="21" formalParameter="ENO" />
+                <connection refLocalId="25" formalParameter="ENO" />
+                <connection refLocalId="30" />
+                <connection refLocalId="33" />
+                <connection refLocalId="38" />
+              </connectionPointIn>
+            </rightPowerRail>
+          </LD>
+        </body>
+      </pou>
+    </pous>
+  </types>
+  <instances>
+    <configurations />
+  </instances>
+</project>
